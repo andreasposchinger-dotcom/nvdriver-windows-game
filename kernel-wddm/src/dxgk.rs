@@ -46,6 +46,7 @@ impl Drop for GspLockGuard<'_> {
         self.lock.store(0, Ordering::Release);
     }
 }
+use crate::disp_channel::DispChannelManager;
 use crate::gsp_session::GspRuntimeSession;
 use crate::hw_exec::HwExecManager;
 use crate::klog;
@@ -312,6 +313,7 @@ pub struct WddmAdapterContext {
     pub d3d_q_tail: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
+    pub disp_channel: *mut DispChannelManager,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
     pub gsp_lock: AtomicU32,
@@ -1901,6 +1903,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.d3d_q_tail = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
         c.hw_exec = HwExecManager::alloc_uninit();
+        c.disp_channel = DispChannelManager::alloc_uninit();
         c.adapter = GpuAdapter::new_added();
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
@@ -2231,6 +2234,26 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                     klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
                 }
             }
+            // Allocate the NvDisplay core (0xca7d) + window (0xca7e) pushbuffer channels
+            // through the live GSP-RM session (0x2080_0a58 + GSP_RM_ALLOC). PASSIVE_LEVEL
+            // under gsp_lock; failure is non-fatal for compute (display DDIs stay software).
+            if gsp.ready
+                && !ctx.disp_channel.is_null()
+                && !nv_win_core::gpu::display::is_display_fused_off(ctx.adapter.pci_device_id)
+            {
+                let _disp_gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                let dc = unsafe { &mut *ctx.disp_channel };
+                let res = unsafe {
+                    dc.allocate_live(gsp, &mut ctx.bar0_map, ctx.hw_exec, identity.arch_family)
+                };
+                klog::record(
+                    b"DispInit",
+                    u64::from(res.0),
+                    u64::from(u8::from(dc.ready)),
+                    0,
+                    0,
+                );
+            }
             // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
             // (D3DKMTLock2 on the local segment) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
             let b1_lo_before = ctx.bar0_map.read32(0x00b8_0f60);
@@ -2330,6 +2353,19 @@ unsafe extern "system" fn dxgk_ddi_stop_device(miniport_device_context: Pvoid) -
         unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, gsp_opt, &mut ctx.bar0_map) };
         ctx.hw_exec = core::ptr::null_mut();
     }
+    // Release display channels (GSP-RM free + pushbuffer free) while GSP-RM is still live.
+    if !ctx.disp_channel.is_null() {
+        let dc = unsafe { &mut *ctx.disp_channel };
+        if dc.ready && !ctx.gsp_session.is_null() {
+            let gsp = unsafe { &mut *ctx.gsp_session };
+            if gsp.ready {
+                let _disp_gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+                unsafe { dc.release_live(gsp, &mut ctx.bar0_map) };
+            }
+        }
+        unsafe { DispChannelManager::destroy(ctx.disp_channel) };
+        ctx.disp_channel = core::ptr::null_mut();
+    }
     if !ctx.gsp_session.is_null() {
         unsafe { (*ctx.gsp_session).stop_live(&mut ctx.bar0_map) };
     }
@@ -2355,6 +2391,10 @@ unsafe extern "system" fn dxgk_ddi_remove_device(miniport_device_context: Pvoid)
     if !ctx.hw_exec.is_null() {
         unsafe { HwExecManager::teardown_and_free(ctx.hw_exec, None, &mut ctx.bar0_map) };
         ctx.hw_exec = core::ptr::null_mut();
+    }
+    if !ctx.disp_channel.is_null() {
+        unsafe { DispChannelManager::destroy(ctx.disp_channel) };
+        ctx.disp_channel = core::ptr::null_mut();
     }
     if !ctx.gsp_session.is_null() {
         unsafe { GspRuntimeSession::destroy(ctx.gsp_session) };

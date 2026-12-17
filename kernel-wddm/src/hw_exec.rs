@@ -524,6 +524,22 @@ impl HwExecManager {
         .ok()
     }
 
+    /// Maps a physically contiguous system buffer (e.g. a display pushbuffer ring) into the
+    /// KMD VA window of `vaspaces[va_idx]` using the same MMU helpers as the GR rings.
+    /// Returns the 64 KiB-aligned GPU VA, or `None` if the window is exhausted.
+    ///
+    /// # Safety
+    /// Caller must hold the GSP lock at PASSIVE_LEVEL with the vaspace bound (`pd_bound`).
+    #[inline(never)]
+    pub(crate) unsafe fn map_disp_buffer_va(
+        &mut self,
+        va_idx: usize,
+        phys_base: u64,
+        size: usize,
+    ) -> Option<u64> {
+        unsafe { self.alloc_and_map_gr_va(va_idx, phys_base, size, 0x1_0000) }
+    }
+
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
     /// inside `vaspaces[va_idx]`'s 254 MiB KMD GR context window (`PD0[128..254]`).
     #[inline(never)]
