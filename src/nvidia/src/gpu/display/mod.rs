@@ -2,10 +2,18 @@
 //! DCB output enumeration, EDID read, multi-monitor mode commit, primary surface & MPO3 flip,
 //! scanline tracking, VSync/CRTC interrupts, DP-AUX, VRR/G-SYNC, and HDCP.
 
+pub mod arch;
+pub mod channels;
 pub mod dcb;
 pub mod dp_aux;
 pub mod hdcp;
+pub mod kms;
+pub mod nvdisp_pushbuf;
+pub mod outputs;
+pub mod pmgr_i2c;
 pub mod vrr_gsync;
+
+pub use arch::DisplayProfile;
 
 use crate::gpu::MmioAccess;
 use dcb::{build_default_4k_edid, DcbDeviceType, DcbOutputEntry, MAX_DCB_OUTPUTS};
