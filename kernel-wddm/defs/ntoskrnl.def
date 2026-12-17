@@ -3,11 +3,13 @@ EXPORTS
     DbgPrintEx
     ExAllocatePool2
     ExFreePoolWithTag
+    IoAllocateIrp
     IoBuildDeviceIoControlRequest
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
+    IoFreeIrp
     IoGetCurrentProcess
     IoGetDeviceObjectPointer
     IofCallDriver
@@ -21,9 +23,11 @@ EXPORTS
     KeReleaseMutex
     KeInitializeEvent
     KeInitializeSpinLock
+    KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
+    KeSetEvent
     KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
@@ -32,7 +36,11 @@ EXPORTS
     MmGetPhysicalAddress
     MmMapIoSpaceEx
     MmUnmapIoSpace
+    ObReferenceObjectByHandle
     ObfDereferenceObject
+    PsCreateSystemThread
+    PsGetCurrentProcessId
+    PsTerminateSystemThread
     RtlInitUnicodeString
     IoOpenDriverRegistryKey
     RtlGetVersion

@@ -19,6 +19,45 @@ fn find_wdk_km_x64_dir() -> Option<PathBuf> {
     versions.pop().map(|v| v.join("km").join("x64"))
 }
 
+/// MSVC `lib.exe` candidates from any Visual Studio install on this host
+/// (`<VS root>\<version>\<edition>\VC\Tools\MSVC\*\bin\Hostx64\x64`), so import-library
+/// generation works even when no WDK `km` libs and no `llvm-dlltool` are on PATH.
+fn find_vs_lib_exe_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in [
+        r"C:\Program Files\Microsoft Visual Studio",
+        r"C:\Program Files (x86)\Microsoft Visual Studio",
+    ] {
+        let Ok(versions) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for version in versions.filter_map(|e| e.ok()) {
+            let Ok(editions) = std::fs::read_dir(version.path()) else {
+                continue;
+            };
+            for edition in editions.filter_map(|e| e.ok()) {
+                let msvc = edition.path().join("VC").join("Tools").join("MSVC");
+                let Ok(tools) = std::fs::read_dir(&msvc) else {
+                    continue;
+                };
+                for tool in tools.filter_map(|e| e.ok()) {
+                    let p = tool
+                        .path()
+                        .join("bin")
+                        .join("Hostx64")
+                        .join("x64")
+                        .join("lib.exe");
+                    if p.is_file() {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort();
+    candidates
+}
+
 fn generate_import_lib(def_path: &Path, out_lib: &Path) {
     let dlltool_status = Command::new("llvm-dlltool")
         .args(["-m", "i386:x86-64", "-d"])
@@ -31,20 +70,30 @@ fn generate_import_lib(def_path: &Path, out_lib: &Path) {
         return;
     }
 
-    let lib_status = Command::new("lib.exe")
-        .arg("/NOLOGO")
-        .arg("/MACHINE:X64")
-        .arg(format!("/DEF:{}", def_path.display()))
-        .arg(format!("/OUT:{}", out_lib.display()))
-        .status()
-        .expect(
-            "neither llvm-dlltool nor MSVC lib.exe succeeded for kernel import library generation",
-        );
+    // No `llvm-dlltool` on PATH: try the Visual Studio MSVC `lib.exe` installs
+    // (newest first), then a bare `lib.exe` from PATH as the last resort.
+    let mut candidates = find_vs_lib_exe_candidates();
+    candidates.reverse();
+    candidates.push(PathBuf::from("lib.exe"));
 
-    assert!(
-        lib_status.success(),
-        "lib.exe failed to generate {}",
-        out_lib.display()
+    let mut errors: Vec<String> = Vec::new();
+    for lib_exe in &candidates {
+        let status = Command::new(lib_exe)
+            .arg("/NOLOGO")
+            .arg("/MACHINE:X64")
+            .arg(format!("/DEF:{}", def_path.display()))
+            .arg(format!("/OUT:{}", out_lib.display()))
+            .status();
+        match status {
+            Ok(s) if s.success() => return,
+            Ok(s) => errors.push(format!("{} exited with {s}", lib_exe.display())),
+            Err(e) => errors.push(format!("{} could not be started: {e}", lib_exe.display())),
+        }
+    }
+
+    panic!(
+        "neither llvm-dlltool nor MSVC lib.exe succeeded for kernel import library generation: {}",
+        errors.join("; ")
     );
 }
 
