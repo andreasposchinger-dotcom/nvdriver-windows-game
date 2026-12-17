@@ -3068,6 +3068,11 @@ pub struct DxgkEnumPivot {
 }
 const _: () = assert!(size_of::<DxgkEnumPivot>() == 8);
 
+/// `DXGK_ENUM_PIVOT_TYPE` (km d3dkmddi.h).
+pub const DXGK_ENUM_PIVOT_TYPE_UNINITIALIZED: u32 = 0;
+pub const DXGK_ENUM_PIVOT_TYPE_SOURCE: u32 = 1;
+pub const DXGK_ENUM_PIVOT_TYPE_TARGET: u32 = 2;
+
 /// `DXGKARG_ENUMVIDPNCOFUNCMODALITY` (km d3dkmddi.h; the `_CONST` in/out variant
 /// passed to `DxgkDdiEnumVidPnCofuncModality` has the same layout). No `_2`/`_3`
 /// variants exist in the 26100 header.

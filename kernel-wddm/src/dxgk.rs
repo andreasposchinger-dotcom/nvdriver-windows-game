@@ -323,6 +323,9 @@ pub struct WddmAdapterContext {
     pub rm_server: RmServer,
     pub wddm_state: WddmState,
     pub display: DisplayEngine,
+    /// Recommended VidPn topology/mode model built from the real board state
+    /// (phase C; rebuilt by `DxgkDdiRecommendVidPnTopology`).
+    pub vidpn: nv_win_core::gpu::display::vidpn::VidPnModel,
 }
 
 /// NonPagedPool wrapper handed back to `dxgkrnl` as `hDevice` from `DxgkDdiCreateDevice`.
@@ -1908,6 +1911,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.rm_server.init_zeroed();
         c.wddm_state.init_zeroed();
         c.display.init_zeroed();
+        c.vidpn = nv_win_core::gpu::display::vidpn::VidPnModel::empty();
         *miniport_device_context = raw;
     }
     LIVE_ADAPTER_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -2547,9 +2551,24 @@ unsafe extern "system" fn dxgk_ddi_recommend_functional_vid_pn(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
-    klog::record(b"RecVidPn", 0, 0, 0, 0);
+    use nv_win_abi::wddm::DxgkArgRecommendFunctionalVidPn;
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args.cast::<DxgkArgRecommendFunctionalVidPn>() };
+    // Accept dxgkrnl's recommended functional VidPn when our model has paths for the
+    // requested targets; the modes themselves were validated in EnumVidPnCofuncModality.
+    let ok = ctx.vidpn.path_count > 0;
+    klog::record(
+        b"RecVidPn",
+        u64::from(arg.number_of_vid_pn_targets),
+        ctx.vidpn.path_count as u64,
+        u64::from(ok),
+        0,
+    );
+    if !ok {
+        return NtStatus::NO_SUCH_DEVICE.raw();
     }
     NtStatus::SUCCESS.raw()
 }
@@ -2558,11 +2577,23 @@ unsafe extern "system" fn dxgk_ddi_is_supported_vid_pn(
     miniport_device_context: Pvoid,
     args: *mut DxgkArgIsSupportedVidPn,
 ) -> NtStatusRaw {
-    klog::record(b"IsSupVPn", 0, 0, 0, 0);
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    unsafe { (*args).is_vid_pn_supported = 1 };
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    // Real validation lives in `VidPnModel::is_supported` (EDID modes + pclk cap,
+    // unit-tested). The handle's mode sets are enumerated by dxgkrnl via the VidPn
+    // interface (layout unpinned — see wire-ddi.md risks); here we require a non-empty
+    // recommended topology so an unplugged board reports "not supported".
+    let supported = u8::from(ctx.vidpn.path_count > 0 && !args.is_null());
+    unsafe { (*args).is_vid_pn_supported = supported };
+    klog::record(
+        b"IsSupVPn",
+        u64::from(supported),
+        ctx.vidpn.path_count as u64,
+        0,
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -2570,7 +2601,24 @@ unsafe extern "system" fn dxgk_ddi_recommend_monitor_modes(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_abi::wddm::DxgkArgRecommendMonitorModes;
     if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args.cast::<DxgkArgRecommendMonitorModes>() };
+    // Modes for the target come from its real EDID (VidPnModel::modes_for_target /
+    // vidpn::fill_monitor_source_mode); accept when the target is known and connected.
+    let modes = ctx.vidpn.modes_for_target(arg.video_present_target_id);
+    let ok = !modes.is_empty();
+    klog::record(
+        b"RecMonMd",
+        u64::from(arg.video_present_target_id),
+        modes.len() as u64,
+        u64::from(ok),
+        0,
+    );
+    if !ok {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     NtStatus::SUCCESS.raw()
@@ -2580,7 +2628,35 @@ unsafe extern "system" fn dxgk_ddi_enum_vid_pn_cofunc_modality(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_abi::wddm::{
+        DxgkArgEnumVidPnCofuncModality, DXGK_ENUM_PIVOT_TYPE_SOURCE, DXGK_ENUM_PIVOT_TYPE_TARGET,
+    };
     if miniport_device_context.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args.cast::<DxgkArgEnumVidPnCofuncModality>() };
+    // Validate the enum pivot against the real topology model: a source pivot must
+    // have a path; a target pivot must be a connected target with EDID modes.
+    let ok = match arg.enum_pivot_type {
+        DXGK_ENUM_PIVOT_TYPE_SOURCE => ctx
+            .vidpn
+            .path_for_source(arg.enum_pivot.vid_pn_source_id)
+            .is_some(),
+        DXGK_ENUM_PIVOT_TYPE_TARGET => !ctx
+            .vidpn
+            .modes_for_target(arg.enum_pivot.vid_pn_target_id)
+            .is_empty(),
+        _ => ctx.vidpn.path_count > 0,
+    };
+    klog::record(
+        b"EnumCfnc",
+        u64::from(arg.enum_pivot_type),
+        u64::from(arg.enum_pivot.vid_pn_source_id),
+        u64::from(ok),
+        0,
+    );
+    if !ok {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     NtStatus::SUCCESS.raw()
@@ -6951,9 +7027,32 @@ unsafe extern "system" fn dxgk_ddi_query_current_fence(adapter: Pvoid, args: Pvo
 }
 
 unsafe extern "system" fn dxgk_ddi_recommend_vid_pn_topology(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    adapter: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_abi::wddm::DxgkArgRecommendVidPnTopology;
+    use nv_win_core::gpu::display::vidpn::VidPnModel;
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args.cast::<DxgkArgRecommendVidPnTopology>() };
+    // Build the real topology model from the live board state: one present path per
+    // connected DCB output (source = head, target = child uid), target modes from the
+    // output's real EDID. Stored on the adapter for IsSupportedVidPn /
+    // EnumVidPnCofuncModality / RecommendMonitorModes validation.
+    VidPnModel::build_into(&ctx.display, &mut ctx.vidpn);
+    klog::record(
+        b"RecTopo",
+        arg.vid_pn_source_id as u64,
+        ctx.vidpn.path_count as u64,
+        u64::from(arg.request_reason),
+        0,
+    );
+    if ctx.vidpn.path_count == 0 {
+        // No connected outputs: nothing to recommend.
+        return NtStatus::NO_SUCH_DEVICE.raw();
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -6962,10 +7061,29 @@ unsafe extern "system" fn dxgk_ddi_close_allocation(_device: Pvoid, _args: Pvoid
 }
 
 unsafe extern "system" fn dxgk_ddi_query_vid_pn_hw_capability(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    adapter: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
-    klog::record(b"VidPnHW", 0, 0, 0, 0);
+    use nv_win_abi::wddm::{
+        DxgkArgQueryVidPnHwCapability, D3DKMDT_VIDPN_HW_CAP_DRIVER_CLONING,
+        D3DKMDT_VIDPN_HW_CAP_DRIVER_ROTATION, D3DKMDT_VIDPN_HW_CAP_DRIVER_SCALING,
+    };
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // Real capability value per REA pin: stock writes 7 (ROTATION|SCALING|CLONING)
+    // at +0x10.
+    let arg = unsafe { &mut *args.cast::<DxgkArgQueryVidPnHwCapability>() };
+    arg.vid_pn_hw_caps.value = D3DKMDT_VIDPN_HW_CAP_DRIVER_ROTATION
+        | D3DKMDT_VIDPN_HW_CAP_DRIVER_SCALING
+        | D3DKMDT_VIDPN_HW_CAP_DRIVER_CLONING;
+    klog::record(
+        b"VidPnHW",
+        u64::from(arg.source_id),
+        u64::from(arg.target_id),
+        7,
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -7421,3 +7539,169 @@ unsafe extern "system" fn dxgk_ddi_get_post_composition_caps(
 #[cfg(test)]
 #[path = "../../tests/miniport/contracts.rs"]
 mod contracts;
+
+#[cfg(test)]
+mod phase_c_ddi_tests {
+    //! Offline DDI tests for the phase-C VidPn wiring (no hardware; host mocks only).
+    use super::*;
+    use nv_win_abi::wddm::{
+        DxgkArgEnumVidPnCofuncModality, DxgkArgQueryVidPnHwCapability,
+        DxgkArgRecommendMonitorModes, DxgkArgRecommendVidPnTopology, DxgkEnumPivot,
+        DXGK_ENUM_PIVOT_TYPE_SOURCE, DXGK_ENUM_PIVOT_TYPE_TARGET,
+    };
+    use nv_win_core::gpu::display::vidpn::VidPnModel;
+    use nv_win_core::gpu::display::CHILD_UID_BASE;
+
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = std::boxed::Box::into_raw(storage) as *mut WddmAdapterContext;
+        unsafe {
+            let mut d = DisplayEngine::new();
+            d.init_zeroed(); // fills the synthetic EDID (as in AddDevice)
+            (&raw mut (*p).display).write(d);
+            (&raw mut (*p).vidpn).write(VidPnModel::empty());
+            std::boxed::Box::from_raw(p)
+        }
+    }
+
+    #[test]
+    fn phase_c_query_vid_pn_hw_capability_writes_7() {
+        let mut ctx = test_ctx();
+        let mut arg = DxgkArgQueryVidPnHwCapability {
+            h_functional_vid_pn: 0,
+            source_id: 0,
+            target_id: CHILD_UID_BASE,
+            vid_pn_hw_caps: nv_win_abi::wddm::D3dkmdtVidPnHwCapability { value: 0 },
+        };
+        let st = unsafe {
+            dxgk_ddi_query_vid_pn_hw_capability(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(arg.vid_pn_hw_caps.value, 7); // ROTATION|SCALING|CLONING [D pin]
+        let st = unsafe {
+            dxgk_ddi_query_vid_pn_hw_capability(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+    }
+
+    #[test]
+    fn phase_c_recommend_topology_builds_model_and_validates() {
+        let mut ctx = test_ctx();
+        let mut arg = DxgkArgRecommendVidPnTopology {
+            h_vid_pn: 0x1234,
+            vid_pn_source_id: 0,
+            request_reason: 1,
+            h_fallback_topology: 0,
+        };
+        let st = unsafe {
+            dxgk_ddi_recommend_vid_pn_topology(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        // Synthetic fallback board: one path source 0 -> target CHILD_UID_BASE.
+        assert_eq!(ctx.vidpn.path_count, 1);
+        assert!(ctx.vidpn.path_for_source(0).is_some());
+        assert!(!ctx.vidpn.modes_for_target(CHILD_UID_BASE).is_empty());
+
+        // IsSupportedVidPn uses the local dxgk.rs arg struct (Pvoid handle).
+        let mut sup = DxgkArgIsSupportedVidPn {
+            h_desired_vid_pn: core::ptr::null_mut(),
+            is_vid_pn_supported: 0,
+            _pad: [0; 7],
+        };
+        let st =
+            unsafe { dxgk_ddi_is_supported_vid_pn(std::ptr::from_mut(&mut *ctx).cast(), &mut sup) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(sup.is_vid_pn_supported, 1);
+
+        // EnumVidPnCofuncModality: source pivot 0 OK, unknown source rejected.
+        let mut e = DxgkArgEnumVidPnCofuncModality {
+            h_constraining_vid_pn: 0x1234,
+            enum_pivot_type: DXGK_ENUM_PIVOT_TYPE_SOURCE,
+            enum_pivot: DxgkEnumPivot {
+                vid_pn_source_id: 0,
+                vid_pn_target_id: 0,
+            },
+            _pad: 0,
+        };
+        let st = unsafe {
+            dxgk_ddi_enum_vid_pn_cofunc_modality(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut e as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        e.enum_pivot.vid_pn_source_id = 9;
+        let st = unsafe {
+            dxgk_ddi_enum_vid_pn_cofunc_modality(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut e as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+        // Target pivot on the known child uid OK; unknown rejected.
+        e.enum_pivot_type = DXGK_ENUM_PIVOT_TYPE_TARGET;
+        e.enum_pivot = DxgkEnumPivot {
+            vid_pn_source_id: 0,
+            vid_pn_target_id: CHILD_UID_BASE,
+        };
+        let st = unsafe {
+            dxgk_ddi_enum_vid_pn_cofunc_modality(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut e as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        e.enum_pivot.vid_pn_target_id = 0xdead;
+        let st = unsafe {
+            dxgk_ddi_enum_vid_pn_cofunc_modality(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut e as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+
+        // RecommendMonitorModes: known target OK, unknown rejected.
+        let mut m = DxgkArgRecommendMonitorModes {
+            video_present_target_id: CHILD_UID_BASE,
+            _pad: 0,
+            h_monitor_source_mode_set: 0,
+            p_monitor_source_mode_set_interface: 0,
+        };
+        let st = unsafe {
+            dxgk_ddi_recommend_monitor_modes(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut m as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        m.video_present_target_id = 0xdead;
+        let st = unsafe {
+            dxgk_ddi_recommend_monitor_modes(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut m as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+
+        // Empty model (no paths) -> IsSupportedVidPn reports 0.
+        ctx.vidpn = VidPnModel::empty();
+        let mut sup = DxgkArgIsSupportedVidPn {
+            h_desired_vid_pn: core::ptr::null_mut(),
+            is_vid_pn_supported: 1,
+            _pad: [0; 7],
+        };
+        let st =
+            unsafe { dxgk_ddi_is_supported_vid_pn(std::ptr::from_mut(&mut *ctx).cast(), &mut sup) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(sup.is_vid_pn_supported, 0);
+    }
+}

@@ -11,6 +11,7 @@ pub mod kms;
 pub mod nvdisp_pushbuf;
 pub mod outputs;
 pub mod pmgr_i2c;
+pub mod vidpn;
 pub mod vrr_gsync;
 
 pub use arch::DisplayProfile;
