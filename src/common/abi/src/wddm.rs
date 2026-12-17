@@ -2027,3 +2027,1651 @@ impl Wire for CommonProcessAdapterInfo {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// WDK 10.0.26100.0 VidPn / present / display DDI argument structures (Phase 2 prep)
+//
+// Provenance:
+// - All `D3DKMDT_*` / `D3DDDI_*` member types are cross-checked against the REAL
+//   on-host WDK headers `C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\
+//   shared\d3dkmdt.h` and `shared\d3dukmdt.h` (cited per item as `d3dkmdt.h:L` /
+//   `d3dukmdt.h:L`).
+// - The `DXGKARG_*` / `DXGK_*` wrappers live in the km-only headers `km\d3dkmddi.h`
+//   / `km\dispmprt.h`, which are NOT installed on this host (user-mode SDK only;
+//   no `km\` tree). Their layouts are taken from the public Microsoft WDK
+//   10.0.26100.0 header definitions as published on learn.microsoft.com (full
+//   syntax blocks) and cross-checked against repo REA
+//   (`analysis/closed-driver-621/wddm-vidpn-display.md`, `parity.md:1067-1086`)
+//   and the raw offset reads already in `kernel-wddm/src/dxgk.rs`
+//   (present `+0x00` u64 / `+0x08` u32 / `+0x6c` u32 flags; child descriptor
+//   `0x1c`; QueryConnectionChange `24` B). Items not machine-verifiable on this
+//   host are marked `verify-vs-km-header` in their doc comment.
+// - Pointer/handle-shaped fields are opaque `u64` integers per crate convention
+//   (`lib.rs`: "Pointer-shaped fields are opaque integers"); km `DECLARE_HANDLE`
+//   types (`D3DKMDT_HVIDPN` etc., `d3dkmdt.h:44-52`) are pointer-sized on x64.
+// - Evidence tags: `[A]` WDK header layout, `[D]` repo REA cross-check, `[V]`
+//   compile-time layout proofs below.
+// ---------------------------------------------------------------------------
+
+// `offset_of!` is not in the edition-2024 prelude; `size_of` is imported
+// explicitly as well so the const asserts below do not rely on prelude details.
+use core::mem::{offset_of, size_of};
+
+/// `D3DDDI_VIDEO_PRESENT_SOURCE_ID` (`d3dukmdt.h:357`).
+pub type D3ddiVideoPresentSourceId = u32;
+/// `D3DDDI_VIDEO_PRESENT_TARGET_ID` (`d3dukmdt.h:362`).
+pub type D3ddiVideoPresentTargetId = u32;
+/// `D3DKMT_HANDLE` (`d3dukmdt.h:367`).
+pub type D3dkmtHandle = u32;
+/// `D3DDDIFORMAT` (`d3dukmdt.h:796`); `D3DDDIFMT_A8R8G8B8 = 21` (`d3dukmdt.h:802`).
+pub type D3ddiFormat = u32;
+pub const D3DDDIFMT_A8R8G8B8: D3ddiFormat = 21;
+/// `D3DGPU_VIRTUAL_ADDRESS` (UINT64).
+pub type D3dgpuVirtualAddress = u64;
+/// `PHYSICAL_ADDRESS` = `LARGE_INTEGER`.
+pub type PhysicalAddress = i64;
+/// km `DECLARE_HANDLE` DDI object handles (`d3dkmdt.h:44-52`), pointer-sized on
+/// x64; modeled as opaque `u64` per crate convention.
+pub type D3dkmtHvidpn = u64;
+pub type D3dkmtHvidpnTopology = u64;
+pub type D3dkmtHvidpnSourceModeSet = u64;
+pub type D3dkmtHvidpnTargetModeSet = u64;
+pub type D3dkmtHmonitorSourceModeSet = u64;
+/// `HANDLE` / `PVOID` in km DDI args, pointer-sized on x64, opaque `u64` here.
+pub type Handle = u64;
+/// `SIZE_T` on x64.
+pub type SizeT = u64;
+/// `D3DDDI_MAX_BROADCAST_CONTEXT` (`d3dukmdt.h:2072`).
+pub const D3DDDI_MAX_BROADCAST_CONTEXT: usize = 64;
+
+/// `D3DDDI_RATIONAL` (`d3dukmdt.h:386-390`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3ddiRational {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+const _: () = assert!(size_of::<D3ddiRational>() == 8);
+const _: () = assert!(offset_of!(D3ddiRational, numerator) == 0);
+const _: () = assert!(offset_of!(D3ddiRational, denominator) == 4);
+
+/// `D3DDDI_RGBA` palette entry (4 bytes); pointer target of
+/// `DXGKARG_SETPALETTE.pPalette`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3ddiRgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+const _: () = assert!(size_of::<D3ddiRgba>() == 4);
+
+/// `POINT` (windef.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+const _: () = assert!(size_of::<Point>() == 8);
+
+/// `RECT` (windef.h) used by `DXGKARG_PRESENT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+const _: () = assert!(size_of::<Rect>() == 16);
+
+/// `D3DKMDT_VIDEO_SIGNAL_STANDARD` (`d3dkmdt.h:84-134`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVideoSignalStandard {
+    Uninitialized = 0,
+    VesaDmt = 1,
+    VesaGtf = 2,
+    VesaCvt = 3,
+    Ibm = 4,
+    Apple = 5,
+    NtscM = 6,
+    NtscJ = 7,
+    Ntsc443 = 8,
+    PalB = 9,
+    Eia861 = 25,
+    Eia861A = 26,
+    Eia861B = 27,
+    Other = 255,
+}
+
+/// `D3DKMDT_VIDPN_SOURCE_MODE_TYPE` (`d3dkmdt.h:158-166`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVidPnSourceModeType {
+    Uninitialized = 0,
+    Graphics = 1,
+    Text = 2,
+    GraphicsStereo = 3,
+    GraphicsStereoAdvancedScan = 4,
+}
+
+/// `D3DKMDT_PIXEL_VALUE_ACCESS_MODE` (`d3dkmdt.h:175-181`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtPixelValueAccessMode {
+    Uninitialized = 0,
+    Direct = 1,
+    PresetPalette = 2,
+    SettablePalette = 3,
+}
+
+/// `D3DKMDT_COLOR_BASIS` (`d3dkmdt.h:200-208`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtColorBasis {
+    Uninitialized = 0,
+    Intensity = 1,
+    Srgb = 2,
+    Scrgb = 3,
+    Ycbcr = 4,
+    Ypbpr = 5,
+}
+
+/// `D3DKMDT_MONITOR_ORIENTATION_AWARENESS` (`d3dkmdt.h:446-452`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtMonitorOrientationAwareness {
+    Uninitialized = 0,
+    None = 1,
+    Polled = 2,
+    Interruptible = 3,
+}
+
+/// `D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY` (`d3dkmdt.h:397-430`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVideoOutputTechnology {
+    Uninitialized = 0xFFFF_FFFE,
+    Other = 0xFFFF_FFFF,
+    Hd15 = 0,
+    Svideo = 1,
+    CompositeVideo = 2,
+    ComponentVideo = 3,
+    Dvi = 4,
+    Hdmi = 5,
+    Lvds = 6,
+    DJpn = 8,
+    Sdi = 9,
+    DisplayPortExternal = 10,
+    DisplayPortEmbedded = 11,
+    UdiExternal = 12,
+    UdiEmbedded = 13,
+    SdtvDongle = 14,
+    Miracast = 15,
+    IndirectWired = 16,
+    Internal = 0x8000_0000,
+}
+
+/// `DXGK_CHILD_DEVICE_HPD_AWARENESS` (`d3dkmdt.h:368-374`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DxgkChildDeviceHpdAwareness {
+    Uninitialized = 0,
+    AlwaysConnected = 1,
+    None = 2,
+    Polled = 3,
+    Interruptible = 4,
+}
+
+/// `DXGK_CHILD_DEVICE_TYPE` (dispmprt.h; `TypeVideoOutput = 1` confirmed by the
+/// `dxgk.rs:2380` child-relations writer `[D]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DxgkChildDeviceType {
+    Uninitialized = 0,
+    VideoOutput = 1,
+    Other = 2,
+    IntegratedDisplay = 3,
+    LogicalGpu = 4,
+}
+
+/// `D3DKMDT_MODE_PREFERENCE` (`d3dkmdt.h:497-503`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtModePreference {
+    Uninitialized = 0,
+    Preferred = 1,
+    NotPreferred = 2,
+}
+
+/// `D3DKMDT_MONITOR_CAPABILITIES_ORIGIN` (`d3dkmdt.h:748-755`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtMonitorCapabilitiesOrigin {
+    Uninitialized = 0,
+    DefaultMonitorProfile = 1,
+    MonitorDescriptor = 2,
+    MonitorDescriptorRegistryOverride = 3,
+    SpecificCapRegistryOverride = 4,
+    Driver = 5,
+}
+
+/// `D3DKMDT_MONITOR_DESCRIPTOR_TYPE` (`d3dkmdt.h:1254-1261`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtMonitorDescriptorType {
+    Uninitialized = 0,
+    VesaEdidV1BaseBlock = 1,
+    VesaEdidV1BlockMap = 2,
+    Other = 255,
+}
+
+/// `D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE` (`d3dkmdt.h:1249-1256`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtEnumCofuncModalityPivotType {
+    Uninitialized = 0,
+    VidPnSource = 1,
+    VidPnTarget = 2,
+    Scaling = 3,
+    Rotation = 4,
+    NoPivot = 5,
+}
+
+/// `D3DKMDT_MONITOR_CONNECTIVITY_CHECKS` (`d3dkmdt.h:1240-1245`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtMonitorConnectivityChecks {
+    Uninitialized = 0,
+    Ignore = 1,
+    Enforce = 2,
+}
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_SCALING` (`d3dkmdt.h:871-903`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVidPnPresentPathScaling {
+    Uninitialized = 0,
+    Identity = 1,
+    Centered = 2,
+    Stretched = 3,
+    AspectRatioCenteredMax = 4,
+    Custom = 5,
+    Unpinned = 254,
+    NotSpecified = 255,
+}
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_ROTATION` (`d3dkmdt.h:910-957`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVidPnPresentPathRotation {
+    Uninitialized = 0,
+    Identity = 1,
+    Rotate90 = 2,
+    Rotate180 = 3,
+    Rotate270 = 4,
+    Unpinned = 254,
+    NotSpecified = 255,
+}
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_IMPORTANCE` (`d3dkmdt.h:1060-1073`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVidPnPresentPathImportance {
+    Uninitialized = 0,
+    Primary = 1,
+    Secondary = 2,
+    Tertiary = 3,
+}
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_CONTENT` (`d3dkmdt.h:1080-1090`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVidPnPresentPathContent {
+    Uninitialized = 0,
+    Graphics = 1,
+    Video = 2,
+    NotSpecified = 255,
+}
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_COPYPROTECTION_TYPE` (`d3dkmdt.h:1091-1103`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtVidPnPresentPathCopyProtectionType {
+    Uninitialized = 0,
+    NoProtection = 1,
+    MacroVisionApsTrigger = 2,
+    MacroVisionFullSupport = 3,
+}
+
+/// `D3DKMDT_GRAPHICS_PREEMPTION_GRANULARITY` (`d3dkmdt.h:1287-1295`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtGraphicsPreemptionGranularity {
+    None = 0,
+    DmaBufferBoundary = 100,
+    PrimitiveBoundary = 200,
+    TriangleBoundary = 300,
+    PixelBoundary = 400,
+    ShaderBoundary = 500,
+}
+
+/// `D3DKMDT_COMPUTE_PREEMPTION_GRANULARITY` (`d3dkmdt.h:1298-1305`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3dkmdtComputePreemptionGranularity {
+    None = 0,
+    DmaBufferBoundary = 100,
+    DispatchBoundary = 200,
+    ThreadGroupBoundary = 300,
+    ThreadBoundary = 400,
+    ShaderBoundary = 500,
+}
+
+/// `D3DDDI_VIDEO_SIGNAL_SCANLINE_ORDERING` (`d3dukmdt.h:1162-1169`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3ddiVideoSignalScanlineOrdering {
+    Uninitialized = 0,
+    Progressive = 1,
+    InterlacedUpperFieldFirst = 2,
+    InterlacedLowerFieldFirst = 3,
+    Other = 255,
+}
+
+/// `D3DDDI_FLIPINTERVAL_TYPE` (`d3dukmdt.h:1173-1185`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum D3ddiFlipIntervalType {
+    Immediate = 0,
+    One = 1,
+    Two = 2,
+    Three = 3,
+    Four = 4,
+    ImmediateAllowTearing = 5,
+}
+
+/// `D3DDDI_COLOR_SPACE_TYPE` (`d3dukmdt.h:938-966`); used by
+/// `DXGK_SET_TIMING_PATH_INFO`.
+pub type D3ddiColorSpaceType = u32;
+pub const D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: D3ddiColorSpaceType = 0;
+pub const D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: D3ddiColorSpaceType = 12;
+pub const D3DDDI_COLOR_SPACE_CUSTOM: D3ddiColorSpaceType = 0xFFFF_FFFF;
+
+/// `DXGK_CONNECTION_STATUS` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DxgkConnectionStatus {
+    Uninitialized = 0,
+    TargetDisconnected = 1,
+    TargetConnected = 2,
+    TargetJoined = 3,
+    MonitorDisconnected = 4,
+    MonitorUnknown = 5,
+    MonitorConnected = 6,
+    LinkConfigurationStarted = 7,
+    LinkConfigurationFailed = 8,
+    LinkConfigurationSucceeded = 9,
+}
+
+/// `DXGK_DISPLAYDETECTCONTROLTYPE` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DxgkDisplayDetectControlType {
+    Uninitialized = 0,
+    PollOne = 1,
+    PollAll = 2,
+    EnableHpd = 3,
+    DisableHpd = 4,
+}
+
+/// `DXGK_RECOMMENDVIDPNTOPOLOGY_REASON` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DxgkRecommendVidPnTopologyReason {
+    Uninitialized = 0,
+    InitializationNoLkg = 1,
+    AugmentationNoLkg = 2,
+    AugmentationLkgOverride = 3,
+    InitializationLkgOverride = 4,
+}
+
+/// `DXGK_RECOMMENDFUNCTIONALVIDPN_REASON` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DxgkRecommendFunctionalVidPnReason {
+    Uninitialized = 0,
+    Hotkey = 1,
+    UserMode = 2,
+    Firmware = 3,
+}
+
+/// `D3DKMDT_2DREGION` (`d3dkmdt.h:253-258`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdt2dRegion {
+    pub cx: u32,
+    pub cy: u32,
+}
+const _: () = assert!(size_of::<D3dkmdt2dRegion>() == 8);
+const _: () = assert!(offset_of!(D3dkmdt2dRegion, cx) == 0);
+const _: () = assert!(offset_of!(D3dkmdt2dRegion, cy) == 4);
+
+/// `D3DKMDT_2DOFFSET` = `D3DKMDT_2DREGION` (`d3dkmdt.h:266`).
+pub type D3dkmdt2dOffset = D3dkmdt2dRegion;
+
+/// `D3DKMDT_COLOR_COEFF_DYNAMIC_RANGES` (`d3dkmdt.h:238-243`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtColorCoeffDynamicRanges {
+    pub first_channel: u32,
+    pub second_channel: u32,
+    pub third_channel: u32,
+    pub fourth_channel: u32,
+}
+const _: () = assert!(size_of::<D3dkmdtColorCoeffDynamicRanges>() == 0x10);
+
+/// `D3DKMDT_GRAPHICS_RENDERING_FORMAT` (`d3dkmdt.h:282-293`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtGraphicsRenderingFormat {
+    pub prim_surf_size: D3dkmdt2dRegion,
+    pub visible_region_size: D3dkmdt2dRegion,
+    pub stride: u32,
+    pub pixel_format: D3ddiFormat,
+    pub color_basis: u32,
+    pub pixel_value_access_mode: u32,
+}
+const _: () = assert!(size_of::<D3dkmdtGraphicsRenderingFormat>() == 0x20);
+const _: () = assert!(offset_of!(D3dkmdtGraphicsRenderingFormat, prim_surf_size) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtGraphicsRenderingFormat, visible_region_size) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtGraphicsRenderingFormat, stride) == 0x10);
+const _: () = assert!(offset_of!(D3dkmdtGraphicsRenderingFormat, pixel_format) == 0x14);
+const _: () = assert!(offset_of!(D3dkmdtGraphicsRenderingFormat, color_basis) == 0x18);
+const _: () = assert!(offset_of!(D3dkmdtGraphicsRenderingFormat, pixel_value_access_mode) == 0x1c);
+
+/// `D3DKMDT_VIDPN_SOURCE_MODE.Format` union (`d3dkmdt.h:336-342`): the
+/// `Graphics` arm (`D3DKMDT_GRAPHICS_RENDERING_FORMAT`, 0x20 B) is the maximum;
+/// the `Text` arm is a single u32 overlapping its start. Modeled as the max arm.
+pub type D3dkmdtVidPnSourceModeFormat = D3dkmdtGraphicsRenderingFormat;
+
+/// `D3DKMDT_VIDPN_SOURCE_MODE` (`d3dkmdt.h:325-343`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnSourceMode {
+    pub id: u32,
+    pub r#type: u32,
+    pub format: D3dkmdtVidPnSourceModeFormat,
+}
+const _: () = assert!(size_of::<D3dkmdtVidPnSourceMode>() == 0x28);
+const _: () = assert!(offset_of!(D3dkmdtVidPnSourceMode, id) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtVidPnSourceMode, r#type) == 0x04);
+const _: () = assert!(offset_of!(D3dkmdtVidPnSourceMode, format) == 0x08);
+
+/// `D3DKMDT_VIDEO_PRESENT_SOURCE` (`d3dkmdt.h:141-149`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVideoPresentSource {
+    pub id: D3ddiVideoPresentSourceId,
+    pub dw_reserved: u32,
+}
+const _: () = assert!(size_of::<D3dkmdtVideoPresentSource>() == 8);
+
+/// `D3DKMDT_VIDEO_PRESENT_TARGET` (`d3dkmdt.h:461-483`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVideoPresentTarget {
+    pub id: D3ddiVideoPresentTargetId,
+    pub video_output_technology: u32,
+    pub video_output_hpd_awareness: u32,
+    pub monitor_orientation_awareness: u32,
+    pub supports_sdtv_modes: u8,
+    pub _pad: [u8; 3],
+}
+const _: () = assert!(size_of::<D3dkmdtVideoPresentTarget>() == 0x14);
+const _: () = assert!(offset_of!(D3dkmdtVideoPresentTarget, id) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtVideoPresentTarget, video_output_technology) == 0x04);
+const _: () = assert!(offset_of!(D3dkmdtVideoPresentTarget, video_output_hpd_awareness) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtVideoPresentTarget, monitor_orientation_awareness) == 0x0c);
+const _: () = assert!(offset_of!(D3dkmdtVideoPresentTarget, supports_sdtv_modes) == 0x10);
+
+/// `D3DKMDT_VIDEO_SIGNAL_INFO` (`d3dkmdt.h:525-565`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVideoSignalInfo {
+    pub video_standard: u32,
+    pub total_size: D3dkmdt2dRegion,
+    pub active_size: D3dkmdt2dRegion,
+    pub vsync_freq: D3ddiRational,
+    pub hsync_freq: D3ddiRational,
+    pub pixel_rate: SizeT,
+    /// Union of `AdditionalSignalInfo` bitfields (ScanLineOrdering:3,
+    /// VSyncFreqDivider:6, Reserved:23) and `ScanLineOrdering`; one u32.
+    pub scan_line_ordering: u32,
+}
+// x64 layout: `PixelRate` (SIZE_T, align 8) lands at 0x28, not 0x24.
+const _: () = assert!(size_of::<D3dkmdtVideoSignalInfo>() == 0x38);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, video_standard) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, total_size) == 0x04);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, active_size) == 0x0c);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, vsync_freq) == 0x14);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, hsync_freq) == 0x1c);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, pixel_rate) == 0x28);
+const _: () = assert!(offset_of!(D3dkmdtVideoSignalInfo, scan_line_ordering) == 0x30);
+
+/// `D3DKMDT_WIRE_FORMAT_AND_PREFERENCE` union (`d3dkmdt.h:598-609`), one u32
+/// (Preference:2, Rgb:6, YCbCr444:6, YCbCr422:6, YCbCr420:6, Intensity:6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtWireFormatAndPreference {
+    pub value: u32,
+}
+pub const D3DKMDT_WIRE_FORMAT_PREFERENCE_MASK: u32 = 0x3;
+
+/// `D3DKMDT_VIDPN_TARGET_MODE` at `DXGKDDI_INTERFACE_VERSION >= WDDM2_9`
+/// (`d3dkmdt.h:612-641`); at WDDM 2.6 (our registration version) the
+/// `MinimumVSyncFreq` tail is absent and the size is 0x48.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnTargetMode {
+    pub id: u32,
+    pub video_signal_info: D3dkmdtVideoSignalInfo,
+    pub wire_format_and_preference: D3dkmdtWireFormatAndPreference,
+    pub minimum_vsync_freq: D3ddiRational,
+}
+// x64 layout: `VideoSignalInfo` has align 8 (SIZE_T `PixelRate`), so it lands at 0x08.
+const _: () = assert!(size_of::<D3dkmdtVidPnTargetMode>() == 0x50);
+const _: () = assert!(offset_of!(D3dkmdtVidPnTargetMode, id) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtVidPnTargetMode, video_signal_info) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtVidPnTargetMode, wire_format_and_preference) == 0x40);
+const _: () = assert!(offset_of!(D3dkmdtVidPnTargetMode, minimum_vsync_freq) == 0x44);
+/// Size of `D3DKMDT_VIDPN_TARGET_MODE` when compiled for WDDM <= 2.8.
+pub const D3DKMDT_VIDPN_TARGET_MODE_SIZE_WDDM2_6: usize = 0x48;
+
+/// `D3DKMDT_VIDPN_HW_CAPABILITY` (`d3dkmdt.h:730-737`); `DXGK_VIDPN_HW_CAPABILITY`
+/// is a typedef of this in km d3dkmddi.h.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnHwCapability {
+    pub value: u32,
+}
+pub const D3DKMDT_VIDPN_HW_CAP_DRIVER_ROTATION: u32 = 1 << 0;
+pub const D3DKMDT_VIDPN_HW_CAP_DRIVER_SCALING: u32 = 1 << 1;
+pub const D3DKMDT_VIDPN_HW_CAP_DRIVER_CLONING: u32 = 1 << 2;
+pub const D3DKMDT_VIDPN_HW_CAP_DRIVER_COLOR_CONVERT: u32 = 1 << 3;
+pub const D3DKMDT_VIDPN_HW_CAP_DRIVER_LINKED_ADAPTER_OUTPUT: u32 = 1 << 4;
+pub const D3DKMDT_VIDPN_HW_CAP_DRIVER_REMOTE_DISPLAY: u32 = 1 << 5;
+const _: () = assert!(size_of::<D3dkmdtVidPnHwCapability>() == 4);
+
+/// `D3DKMDT_MONITOR_SOURCE_MODE` (`d3dkmdt.h:777-797`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtMonitorSourceMode {
+    pub id: u32,
+    pub video_signal_info: D3dkmdtVideoSignalInfo,
+    pub color_basis: u32,
+    pub color_coeff_dynamic_ranges: D3dkmdtColorCoeffDynamicRanges,
+    pub origin: u32,
+    pub preference: u32,
+}
+const _: () = assert!(size_of::<D3dkmdtMonitorSourceMode>() == 0x60);
+const _: () = assert!(offset_of!(D3dkmdtMonitorSourceMode, id) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtMonitorSourceMode, video_signal_info) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtMonitorSourceMode, color_basis) == 0x40);
+const _: () = assert!(offset_of!(D3dkmdtMonitorSourceMode, color_coeff_dynamic_ranges) == 0x44);
+const _: () = assert!(offset_of!(D3dkmdtMonitorSourceMode, origin) == 0x54);
+const _: () = assert!(offset_of!(D3dkmdtMonitorSourceMode, preference) == 0x58);
+
+/// `D3DKMDT_FREQUENCY_RANGE` (`d3dkmdt.h:804-820`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtFrequencyRange {
+    pub min_vsync_freq: D3ddiRational,
+    pub max_vsync_freq: D3ddiRational,
+    pub min_hsync_freq: D3ddiRational,
+    pub max_hsync_freq: D3ddiRational,
+}
+const _: () = assert!(size_of::<D3dkmdtFrequencyRange>() == 0x20);
+
+/// `D3DKMDT_MONITOR_FREQUENCY_RANGE` (`d3dkmdt.h:834-853`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtMonitorFrequencyRange {
+    pub origin: u32,
+    pub range_limits: D3dkmdtFrequencyRange,
+    pub constraint_type: u32,
+    /// Union of `ActiveSize` (`D3DKMDT_2DREGION`) and `MaxPixelRate`
+    /// (`SIZE_T`); 8 bytes.
+    pub constraint: [u32; 2],
+}
+const _: () = assert!(size_of::<D3dkmdtMonitorFrequencyRange>() == 0x30);
+const _: () = assert!(offset_of!(D3dkmdtMonitorFrequencyRange, origin) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtMonitorFrequencyRange, range_limits) == 0x04);
+const _: () = assert!(offset_of!(D3dkmdtMonitorFrequencyRange, constraint_type) == 0x24);
+const _: () = assert!(offset_of!(D3dkmdtMonitorFrequencyRange, constraint) == 0x28);
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_SCALING_SUPPORT` (`d3dkmdt.h:1010-1017`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnPresentPathScalingSupport {
+    pub value: u32,
+}
+/// `D3DKMDT_VIDPN_PRESENT_PATH_ROTATION_SUPPORT` (`d3dkmdt.h:1022-1037`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnPresentPathRotationSupport {
+    pub value: u32,
+}
+/// `D3DKMDT_VIDPN_PRESENT_PATH_TRANSFORMATION` (`d3dkmdt.h:1041-1050`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnPresentPathTransformation {
+    pub scaling: u32,
+    pub scaling_support: D3dkmdtVidPnPresentPathScalingSupport,
+    pub rotation: u32,
+    pub rotation_support: D3dkmdtVidPnPresentPathRotationSupport,
+}
+const _: () = assert!(size_of::<D3dkmdtVidPnPresentPathTransformation>() == 0x10);
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_COPYPROTECTION_SUPPORT` (`d3dkmdt.h:1115-1121`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnPresentPathCopyProtectionSupport {
+    pub value: u32,
+}
+/// `D3DKMDT_MACROVISION_OEMCOPYPROTECTION_SIZE` (`d3dkmdt.h:1122`).
+pub const D3DKMDT_MACROVISION_OEMCOPYPROTECTION_SIZE: usize = 256;
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_COPYPROTECTION` (`d3dkmdt.h:1126-1138`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnPresentPathCopyProtection {
+    pub copy_protection_type: u32,
+    pub aps_trigger_bits: u32,
+    pub oem_copy_protection: [u8; D3DKMDT_MACROVISION_OEMCOPYPROTECTION_SIZE],
+    pub copy_protection_support: D3dkmdtVidPnPresentPathCopyProtectionSupport,
+}
+const _: () = assert!(size_of::<D3dkmdtVidPnPresentPathCopyProtection>() == 0x10c);
+
+/// `D3DKMDT_GAMMA_RAMP` (`d3dkmdt.h:1140-1158`); the `Data` union is one pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtGammaRamp {
+    pub r#type: u32,
+    pub _pad: u32,
+    pub data_size: SizeT,
+    pub data: Handle,
+}
+const _: () = assert!(size_of::<D3dkmdtGammaRamp>() == 0x18);
+const _: () = assert!(offset_of!(D3dkmdtGammaRamp, r#type) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtGammaRamp, data_size) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtGammaRamp, data) == 0x10);
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH` (`d3dkmdt.h:1169-1236`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtVidPnPresentPath {
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub vid_pn_target_id: D3ddiVideoPresentTargetId,
+    pub importance_ordinal: u32,
+    pub content_transformation: D3dkmdtVidPnPresentPathTransformation,
+    pub visible_from_active_tl_offset: D3dkmdt2dOffset,
+    pub visible_from_active_br_offset: D3dkmdt2dOffset,
+    pub vid_pn_target_color_basis: u32,
+    pub vid_pn_target_color_coeff_dynamic_ranges: D3dkmdtColorCoeffDynamicRanges,
+    pub content: u32,
+    pub copy_protection: D3dkmdtVidPnPresentPathCopyProtection,
+    pub gamma_ramp: D3dkmdtGammaRamp,
+}
+const _: () = assert!(size_of::<D3dkmdtVidPnPresentPath>() == 0x168);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, vid_pn_source_id) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, vid_pn_target_id) == 0x04);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, importance_ordinal) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, content_transformation) == 0x0c);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, visible_from_active_tl_offset) == 0x1c);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, visible_from_active_br_offset) == 0x24);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, vid_pn_target_color_basis) == 0x2c);
+const _: () = assert!(
+    offset_of!(
+        D3dkmdtVidPnPresentPath,
+        vid_pn_target_color_coeff_dynamic_ranges
+    ) == 0x30
+);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, content) == 0x40);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, copy_protection) == 0x44);
+const _: () = assert!(offset_of!(D3dkmdtVidPnPresentPath, gamma_ramp) == 0x150);
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH_INDEX` = `SIZE_T` (`d3dkmdt.h:866`).
+pub type D3dkmdtVidPnPresentPathIndex = SizeT;
+
+/// `D3DKMDT_MONITOR_DESCRIPTOR` (`d3dkmdt.h:1263-1271`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtMonitorDescriptor {
+    pub id: u32,
+    pub r#type: u32,
+    pub data_size: SizeT,
+    pub p_data: Handle,
+    pub origin: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<D3dkmdtMonitorDescriptor>() == 0x20);
+const _: () = assert!(offset_of!(D3dkmdtMonitorDescriptor, id) == 0x00);
+const _: () = assert!(offset_of!(D3dkmdtMonitorDescriptor, r#type) == 0x04);
+const _: () = assert!(offset_of!(D3dkmdtMonitorDescriptor, data_size) == 0x08);
+const _: () = assert!(offset_of!(D3dkmdtMonitorDescriptor, p_data) == 0x10);
+const _: () = assert!(offset_of!(D3dkmdtMonitorDescriptor, origin) == 0x18);
+
+/// `D3DKMDT_PREEMPTION_CAPS` (`d3dkmdt.h:1307-1311`) — the "graphics preemption
+/// limits" referenced by the mode-set interfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct D3dkmdtPreemptionCaps {
+    pub graphics_preemption_granularity: u32,
+    pub compute_preemption_granularity: u32,
+}
+const _: () = assert!(size_of::<D3dkmdtPreemptionCaps>() == 8);
+
+// ---------------------------------------------------------------------------
+// km d3dkmddi.h / dispmprt.h DXGK wrapper structures
+// ---------------------------------------------------------------------------
+
+/// `DXGK_VIDEO_OUTPUT_CAPABILITIES` (dispmprt.h) — the common arm of the
+/// `DXGK_CHILD_CAPABILITIES.Type` union.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVideoOutputCapabilities {
+    pub interface_technology: u32,
+    pub monitor_orientation_awareness: u32,
+    pub supports_sdtv_modes: u8,
+    pub _pad: [u8; 3],
+}
+const _: () = assert!(size_of::<DxgkVideoOutputCapabilities>() == 0x0c);
+
+/// `DXGK_CHILD_CAPABILITIES` (dispmprt.h): union `Type` (max arm 0x0c B,
+/// `VideoOutput` / `Other.MustBeZero` / `IntegratedDisplayChild`) followed by
+/// `HpdAwareness`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkChildCapabilities {
+    pub r#type: DxgkVideoOutputCapabilities,
+    pub hpd_awareness: u32,
+}
+const _: () = assert!(size_of::<DxgkChildCapabilities>() == 0x10);
+const _: () = assert!(offset_of!(DxgkChildCapabilities, hpd_awareness) == 0x0c);
+
+/// `DXGK_CHILD_DESCRIPTOR` (dispmprt.h) — 0x1c B; offsets match the raw writes in
+/// `dxgk.rs` `dxgk_ddi_query_child_relations` (`[D]`: Type@0, InterfaceTechnology@4,
+/// MOA@8, SupportsSdtv@0xc, HpdAwareness@0x10, AcpiUid@0x14, ChildUid@0x18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkChildDescriptor {
+    pub child_device_type: u32,
+    pub capabilities: DxgkChildCapabilities,
+    pub acpi_uid: u32,
+    pub child_uid: u32,
+}
+const _: () = assert!(size_of::<DxgkChildDescriptor>() == 0x1c);
+const _: () = assert!(offset_of!(DxgkChildDescriptor, child_device_type) == 0x00);
+const _: () = assert!(offset_of!(DxgkChildDescriptor, capabilities) == 0x04);
+const _: () = assert!(offset_of!(DxgkChildDescriptor, acpi_uid) == 0x14);
+const _: () = assert!(offset_of!(DxgkChildDescriptor, child_uid) == 0x18);
+
+/// `DXGKARG_QUERYCHILDSTATUS` (dispmprt.h) — matches the local
+/// `DxgkChildStatus` in `kernel-wddm/src/dxgk.rs:540` `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgQueryChildStatus {
+    pub r#type: u32,
+    pub child_uid: u32,
+    pub value: u8,
+    pub _pad: [u8; 7],
+}
+const _: () = assert!(size_of::<DxgkArgQueryChildStatus>() == 0x10);
+const _: () = assert!(offset_of!(DxgkArgQueryChildStatus, r#type) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgQueryChildStatus, child_uid) == 0x04);
+const _: () = assert!(offset_of!(DxgkArgQueryChildStatus, value) == 0x08);
+
+/// `DXGK_DEVICE_DESCRIPTOR` (dispmprt.h) — matches `DxgkDeviceDescriptor` in
+/// `dxgk.rs:549` `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkDeviceDescriptor {
+    pub descriptor_offset: u32,
+    pub descriptor_length: u32,
+    pub descriptor_buffer: Handle,
+}
+const _: () = assert!(size_of::<DxgkDeviceDescriptor>() == 0x10);
+const _: () = assert!(offset_of!(DxgkDeviceDescriptor, descriptor_offset) == 0x00);
+const _: () = assert!(offset_of!(DxgkDeviceDescriptor, descriptor_length) == 0x04);
+const _: () = assert!(offset_of!(DxgkDeviceDescriptor, descriptor_buffer) == 0x08);
+
+/// `DXGKARG_ISSUPPORTEDVIDPN` (d3dkmddi.h) — matches `DxgkArgIsSupportedVidPn`
+/// in `dxgk.rs:557` and REA `wddm-vidpn-display.md` `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgIsSupportedVidPn {
+    pub h_desired_vid_pn: D3dkmtHvidpn,
+    pub is_vid_pn_supported: u8,
+    pub _pad: [u8; 7],
+}
+const _: () = assert!(size_of::<DxgkArgIsSupportedVidPn>() == 0x10);
+const _: () = assert!(offset_of!(DxgkArgIsSupportedVidPn, h_desired_vid_pn) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgIsSupportedVidPn, is_vid_pn_supported) == 0x08);
+
+/// `DXGK_PRIMARYDATA` (km d3dkmddi.h) `verify-vs-km-header`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkPrimaryData {
+    pub h_allocation: Handle,
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub flags: u32,
+    pub dma_buffer_gpu_virtual_address: D3dgpuVirtualAddress,
+    pub dma_buffer_segment_id: u32,
+    pub _pad: u32,
+    pub dma_buffer_size: SizeT,
+    pub dma_buffer_physical_address: PhysicalAddress,
+}
+const _: () = assert!(size_of::<DxgkPrimaryData>() == 0x30);
+const _: () = assert!(offset_of!(DxgkPrimaryData, h_allocation) == 0x00);
+const _: () = assert!(offset_of!(DxgkPrimaryData, vid_pn_source_id) == 0x08);
+const _: () = assert!(offset_of!(DxgkPrimaryData, flags) == 0x0c);
+const _: () = assert!(offset_of!(DxgkPrimaryData, dma_buffer_gpu_virtual_address) == 0x10);
+const _: () = assert!(offset_of!(DxgkPrimaryData, dma_buffer_segment_id) == 0x18);
+const _: () = assert!(offset_of!(DxgkPrimaryData, dma_buffer_size) == 0x20);
+const _: () = assert!(offset_of!(DxgkPrimaryData, dma_buffer_physical_address) == 0x28);
+
+/// `DXGK_SETVIDPNSOURCEADDRESS_FLAGS` (km d3dkmddi.h): ModeChange:1,
+/// FlipImmediate:1, FlipOnNextVSync:1, FlipStereo:1, FlipStereoTemporaryMono:1,
+/// FlipStereoPreferRight:1, SharedPrimaryTransition:1,
+/// IndependentFlipExclusive:1, MoveFlip:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkSetVidPnSourceAddressFlags {
+    pub value: u32,
+}
+pub const DXGK_SETVIDPNSOURCEADDRESS_FLAG_MODE_CHANGE: u32 = 1 << 0;
+pub const DXGK_SETVIDPNSOURCEADDRESS_FLAG_FLIP_IMMEDIATE: u32 = 1 << 1;
+pub const DXGK_SETVIDPNSOURCEADDRESS_FLAG_FLIP_ON_NEXT_VSYNC: u32 = 1 << 2;
+
+/// `DXGKARG_SETVIDPNSOURCEADDRESS` (km d3dkmddi.h). Header fields match the
+/// local `DxgkArgSetVidPnSourceAddress` in `dxgk.rs:565` and REA
+/// `wddm-vidpn-display.md` `[D]`; `Context[1 + D3DDDI_MAX_BROADCAST_CONTEXT]` and
+/// `PrimaryData[D3DDDI_MAX_BROADCAST_CONTEXT]` make the full struct 0xe40 B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSetVidPnSourceAddress {
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub primary_segment: u32,
+    pub primary_address: PhysicalAddress,
+    pub h_allocation: Handle,
+    pub context_count: u32,
+    pub _pad: u32,
+    pub context: [Handle; 1 + D3DDDI_MAX_BROADCAST_CONTEXT],
+    pub flags: DxgkSetVidPnSourceAddressFlags,
+    pub duration: u32,
+    pub primary_data: [DxgkPrimaryData; D3DDDI_MAX_BROADCAST_CONTEXT],
+    pub driver_private_data_size: u32,
+    pub _pad2: u32,
+    pub p_driver_private_data: Handle,
+}
+const _: () = assert!(size_of::<DxgkArgSetVidPnSourceAddress>() == 0xe40);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, vid_pn_source_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, primary_segment) == 0x04);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, primary_address) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, h_allocation) == 0x10);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, context_count) == 0x18);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, context) == 0x20);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, flags) == 0x228);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, duration) == 0x22c);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, primary_data) == 0x230);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, driver_private_data_size) == 0xe30);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceAddress, p_driver_private_data) == 0xe38);
+
+/// `DXGKARG_SETVIDPNSOURCEVISIBILITY` (d3dkmddi.h) — matches
+/// `DxgkArgSetVidPnSourceVisibility` in `dxgk.rs:576` and REA `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSetVidPnSourceVisibility {
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub visible: u8,
+    pub _pad: [u8; 3],
+}
+const _: () = assert!(size_of::<DxgkArgSetVidPnSourceVisibility>() == 8);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceVisibility, vid_pn_source_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSetVidPnSourceVisibility, visible) == 0x04);
+
+/// `DXGKARG_GETSCANLINE` (d3dkmddi.h) — matches `DxgkArgGetScanLine` in
+/// `dxgk.rs:584` and REA `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgGetScanLine {
+    pub vid_pn_target_id: D3ddiVideoPresentTargetId,
+    pub in_vertical_blank: u8,
+    pub _pad: [u8; 3],
+    pub scan_line: u32,
+}
+const _: () = assert!(size_of::<DxgkArgGetScanLine>() == 0x0c);
+const _: () = assert!(offset_of!(DxgkArgGetScanLine, vid_pn_target_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgGetScanLine, in_vertical_blank) == 0x04);
+const _: () = assert!(offset_of!(DxgkArgGetScanLine, scan_line) == 0x08);
+
+/// `DXGKARG_CONTROLINTERRUPT2` (d3dkmddi.h) — matches `DxgkArgControlInterrupt2`
+/// in `dxgk.rs:595` `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgControlInterrupt2 {
+    pub interrupt_type: u32,
+    pub interrupt_state: u32,
+}
+const _: () = assert!(size_of::<DxgkArgControlInterrupt2>() == 8);
+
+/// `DXGKARG_CONTROLINTERRUPT3` (d3dkmddi.h) — matches `DxgkArgControlInterrupt3`
+/// in `dxgk.rs:604` `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgControlInterrupt3 {
+    pub interrupt_type: u32,
+    pub interrupt_state: u32,
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+}
+const _: () = assert!(size_of::<DxgkArgControlInterrupt3>() == 0x0c);
+
+/// `DXGKARG_QUERYVIDPNHWCAPABILITY` (km d3dkmddi.h). `VidPnHWCaps` at `+0x10`
+/// matches the stock-621.47 write of capability value 7 at `+0x10` `[D]`
+/// (`parity.md:749`, `141884e64 -> 141955c20`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgQueryVidPnHwCapability {
+    pub h_functional_vid_pn: D3dkmtHvidpn,
+    pub source_id: D3ddiVideoPresentSourceId,
+    pub target_id: D3ddiVideoPresentTargetId,
+    pub vid_pn_hw_caps: D3dkmdtVidPnHwCapability,
+}
+const _: () = assert!(size_of::<DxgkArgQueryVidPnHwCapability>() == 0x18);
+const _: () = assert!(offset_of!(DxgkArgQueryVidPnHwCapability, h_functional_vid_pn) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgQueryVidPnHwCapability, source_id) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgQueryVidPnHwCapability, target_id) == 0x0c);
+const _: () = assert!(offset_of!(DxgkArgQueryVidPnHwCapability, vid_pn_hw_caps) == 0x10);
+
+/// `DXGKARG_RECOMMENDVIDPNTOPOLOGY` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgRecommendVidPnTopology {
+    pub h_vid_pn: D3dkmtHvidpn,
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub request_reason: u32,
+    pub h_fallback_topology: D3dkmtHvidpnTopology,
+}
+const _: () = assert!(size_of::<DxgkArgRecommendVidPnTopology>() == 0x18);
+const _: () = assert!(offset_of!(DxgkArgRecommendVidPnTopology, h_vid_pn) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgRecommendVidPnTopology, vid_pn_source_id) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgRecommendVidPnTopology, request_reason) == 0x0c);
+const _: () = assert!(offset_of!(DxgkArgRecommendVidPnTopology, h_fallback_topology) == 0x10);
+
+/// `DXGK_VIDPNTOPOLOGY_INTERFACE` (km d3dkmddi.h) — 12 function pointers in this
+/// order: GetNumPaths, GetNumPathsFromSource, EnumPathTargetsFromSource,
+/// GetPathSourceFromTarget, AcquirePathInfo, AcquireFirstPathInfo,
+/// AcquireNextPathInfo, UpdatePathSupportInfo, ReleasePathInfo,
+/// CreateNewPathInfo, AddPath, RemovePath. Modeled as opaque slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVidPnTopologyInterface {
+    pub pfn: [Handle; 12],
+}
+const _: () = assert!(size_of::<DxgkVidPnTopologyInterface>() == 0x60);
+
+/// `DXGK_VIDPNSOURCEMODESET_INTERFACE` (km d3dkmddi.h) — 8 function pointers:
+/// GetNumModes, AcquireFirstModeInfo, AcquireNextModeInfo, AcquirePinnedModeInfo,
+/// ReleaseModeInfo, CreateNewModeInfo, AddMode, PinMode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVidPnSourceModeSetInterface {
+    pub pfn: [Handle; 8],
+}
+const _: () = assert!(size_of::<DxgkVidPnSourceModeSetInterface>() == 0x40);
+
+/// `DXGK_VIDPNTARGETMODESET_INTERFACE` (km d3dkmddi.h) — same 8 slots as the
+/// source mode set interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVidPnTargetModeSetInterface {
+    pub pfn: [Handle; 8],
+}
+const _: () = assert!(size_of::<DxgkVidPnTargetModeSetInterface>() == 0x40);
+
+/// `DXGK_VIDPN_SOURCE_MODE` (km d3dkmddi.h) — wraps `D3DKMDT_VIDPN_SOURCE_MODE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVidPnSourceMode {
+    pub video_present_source_mode: D3dkmdtVidPnSourceMode,
+}
+const _: () = assert!(size_of::<DxgkVidPnSourceMode>() == 0x28);
+
+/// `DXGK_VIDPN_TARGET_MODE` (km d3dkmddi.h) — wraps `D3DKMDT_VIDPN_TARGET_MODE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVidPnTargetMode {
+    pub video_present_target_mode: D3dkmdtVidPnTargetMode,
+}
+const _: () = assert!(size_of::<DxgkVidPnTargetMode>() == 0x50);
+
+/// `DXGK_ENUM_PIVOT` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkEnumPivot {
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub vid_pn_target_id: D3ddiVideoPresentTargetId,
+}
+const _: () = assert!(size_of::<DxgkEnumPivot>() == 8);
+
+/// `DXGKARG_ENUMVIDPNCOFUNCMODALITY` (km d3dkmddi.h; the `_CONST` in/out variant
+/// passed to `DxgkDdiEnumVidPnCofuncModality` has the same layout). No `_2`/`_3`
+/// variants exist in the 26100 header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgEnumVidPnCofuncModality {
+    pub h_constraining_vid_pn: D3dkmtHvidpn,
+    pub enum_pivot_type: u32,
+    pub enum_pivot: DxgkEnumPivot,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<DxgkArgEnumVidPnCofuncModality>() == 0x18);
+const _: () = assert!(offset_of!(DxgkArgEnumVidPnCofuncModality, h_constraining_vid_pn) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgEnumVidPnCofuncModality, enum_pivot_type) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgEnumVidPnCofuncModality, enum_pivot) == 0x0c);
+
+/// `DXGK_VIDPN_COFUNCMODALITY` (km d3dkmddi.h) `verify-vs-km-header`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkVidPnCofuncModality {
+    pub p_vid_pn_cofunc_modality_interface: Handle,
+    pub h_constraining_vid_pn: D3dkmtHvidpn,
+    pub vid_pn_present_path_index: D3dkmdtVidPnPresentPathIndex,
+}
+const _: () = assert!(size_of::<DxgkVidPnCofuncModality>() == 0x18);
+const _: () =
+    assert!(offset_of!(DxgkVidPnCofuncModality, p_vid_pn_cofunc_modality_interface) == 0x00);
+const _: () = assert!(offset_of!(DxgkVidPnCofuncModality, h_constraining_vid_pn) == 0x08);
+const _: () = assert!(offset_of!(DxgkVidPnCofuncModality, vid_pn_present_path_index) == 0x10);
+
+/// `DXGKARG_COMMITVIDPN_FLAGS` (km d3dkmddi.h): UseVidPnScaling:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgCommitVidPnFlags {
+    pub value: u32,
+}
+pub const DXGKARG_COMMITVIDPN_FLAG_USE_VID_PN_SCALING: u32 = 1 << 0;
+
+/// `DXGKARG_COMMITVIDPN` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgCommitVidPn {
+    pub h_functional_vid_pn: D3dkmtHvidpn,
+    pub affected_vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub monitor_connectivity_checks: u32,
+    pub h_primary_allocation: Handle,
+    pub flags: DxgkArgCommitVidPnFlags,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<DxgkArgCommitVidPn>() == 0x20);
+const _: () = assert!(offset_of!(DxgkArgCommitVidPn, h_functional_vid_pn) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgCommitVidPn, affected_vid_pn_source_id) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgCommitVidPn, monitor_connectivity_checks) == 0x0c);
+const _: () = assert!(offset_of!(DxgkArgCommitVidPn, h_primary_allocation) == 0x10);
+const _: () = assert!(offset_of!(DxgkArgCommitVidPn, flags) == 0x18);
+
+/// `DXGKARG_RECOMMENDFUNCTIONALVIDPN` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgRecommendFunctionalVidPn {
+    pub number_of_vid_pn_targets: u32,
+    pub _pad: u32,
+    pub p_vid_pn_target_prioritization_vector: Handle,
+    pub h_recommended_functional_vid_pn: D3dkmtHvidpn,
+    pub request_reason: u32,
+    pub _pad2: u32,
+    pub p_private_driver_data: Handle,
+    pub private_driver_data_size: u32,
+    pub _pad3: u32,
+}
+const _: () = assert!(size_of::<DxgkArgRecommendFunctionalVidPn>() == 0x30);
+const _: () =
+    assert!(offset_of!(DxgkArgRecommendFunctionalVidPn, number_of_vid_pn_targets) == 0x00);
+const _: () = assert!(
+    offset_of!(
+        DxgkArgRecommendFunctionalVidPn,
+        p_vid_pn_target_prioritization_vector
+    ) == 0x08
+);
+const _: () = assert!(
+    offset_of!(
+        DxgkArgRecommendFunctionalVidPn,
+        h_recommended_functional_vid_pn
+    ) == 0x10
+);
+const _: () = assert!(offset_of!(DxgkArgRecommendFunctionalVidPn, request_reason) == 0x18);
+const _: () = assert!(offset_of!(DxgkArgRecommendFunctionalVidPn, p_private_driver_data) == 0x20);
+const _: () =
+    assert!(offset_of!(DxgkArgRecommendFunctionalVidPn, private_driver_data_size) == 0x28);
+
+/// `DXGKARG_RECOMMENDMONITORMODES` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgRecommendMonitorModes {
+    pub video_present_target_id: D3ddiVideoPresentTargetId,
+    pub _pad: u32,
+    pub h_monitor_source_mode_set: D3dkmtHmonitorSourceModeSet,
+    pub p_monitor_source_mode_set_interface: Handle,
+}
+const _: () = assert!(size_of::<DxgkArgRecommendMonitorModes>() == 0x18);
+const _: () = assert!(offset_of!(DxgkArgRecommendMonitorModes, video_present_target_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgRecommendMonitorModes, h_monitor_source_mode_set) == 0x08);
+const _: () = assert!(
+    offset_of!(
+        DxgkArgRecommendMonitorModes,
+        p_monitor_source_mode_set_interface
+    ) == 0x10
+);
+
+/// `DXGK_MONITORSOURCEMODESET_INTERFACE` (km d3dkmddi.h) — 7 function pointers:
+/// GetNumModes, AcquirePreferredModeInfo, AcquireFirstModeInfo,
+/// AcquireNextModeInfo, CreateNewModeInfo, AddMode, ReleaseModeInfo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkMonitorSourceModeSetInterface {
+    pub pfn: [Handle; 7],
+}
+const _: () = assert!(size_of::<DxgkMonitorSourceModeSetInterface>() == 0x38);
+
+/// `DXGK_CONNECTION_CHANGE` (km d3dkmddi.h): bitfield u32 at `+0x08` is
+/// `TargetId:24 | ConnectionStatus:4 | Reserved:4`; the union at `+0x0c` is
+/// `MonitorConnect { LinkTargetType, MonitorConnectFlags }` /
+/// `TargetConnect { BaseTargetType, NewTargetId }` / `TargetJoin` (8 B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkConnectionChange {
+    pub connection_change_id: u64,
+    pub target_id_status: u32,
+    pub union_: [u32; 2],
+    pub _pad: u32,
+}
+pub const DXGK_CONNECTION_CHANGE_TARGET_ID_MASK: u32 = 0x00ff_ffff;
+pub const DXGK_CONNECTION_CHANGE_STATUS_SHIFT: u32 = 24;
+const _: () = assert!(size_of::<DxgkConnectionChange>() == 0x18);
+const _: () = assert!(offset_of!(DxgkConnectionChange, connection_change_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkConnectionChange, target_id_status) == 0x08);
+const _: () = assert!(offset_of!(DxgkConnectionChange, union_) == 0x0c);
+
+/// `DXGK_CONNECTION_USB4_INFO` (km d3dkmddi.h, WDDM 2.9+).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkConnectionUsb4Info {
+    pub dpcd_dp_in_adapter_number: u32,
+    pub dpcd_usb4_driver_id: u32,
+    pub dpcd_usb4_router_topology_id: [u8; 5],
+    pub _pad: [u8; 3],
+}
+const _: () = assert!(size_of::<DxgkConnectionUsb4Info>() == 0x10);
+
+/// `DXGKARG_QUERYCONNECTIONCHANGE` (km d3dkmddi.h). At WDDM <= 2.8 the
+/// `Usb4MonitorInfo` member is absent and the struct is 0x18 B — the 24 bytes
+/// zeroed by `dxgk_ddi_query_connection_change` (`dxgk.rs:7089`) `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgQueryConnectionChange {
+    pub connection_change: DxgkConnectionChange,
+    pub usb4_monitor_info: DxgkConnectionUsb4Info,
+}
+const _: () = assert!(size_of::<DxgkArgQueryConnectionChange>() == 0x28);
+const _: () = assert!(offset_of!(DxgkArgQueryConnectionChange, connection_change) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgQueryConnectionChange, usb4_monitor_info) == 0x18);
+/// Size of `DXGKARG_QUERYCONNECTIONCHANGE` at the registered WDDM 2.6
+/// interface version (no `Usb4MonitorInfo`).
+pub const DXGKARG_QUERYCONNECTIONCHANGE_SIZE_WDDM2_6: usize = 0x18;
+
+/// `DXGKARG_DISPLAYDETECTCONTROL` (km d3dkmddi.h) — one u32 bitfield:
+/// `TargetId:24 | Type:4 | NonDestructiveOnly:1 | Reserved:3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgDisplayDetectControl {
+    pub value: u32,
+}
+pub const DXGK_DISPLAYDETECTCONTROL_TARGET_ID_MASK: u32 = 0x00ff_ffff;
+pub const DXGK_DISPLAYDETECTCONTROL_TYPE_SHIFT: u32 = 24;
+pub const DXGK_DISPLAYDETECTCONTROL_NON_DESTRUCTIVE_ONLY: u32 = 1 << 28;
+const _: () = assert!(size_of::<DxgkArgDisplayDetectControl>() == 4);
+
+/// `DXGK_SET_TIMING_FLAGS` (km d3dkmddi.h) — currently reserved/zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkSetTimingFlags {
+    pub value: u32,
+}
+/// `DXGK_SET_TIMING_RESULTS` (km d3dkmddi.h): ConnectionStatusChanges:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkSetTimingResults {
+    pub value: u32,
+}
+pub const DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES: u32 = 1 << 0;
+
+/// `DXGK_SET_TIMING_PATH_INFO` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkSetTimingPathInfo {
+    pub vid_pn_target_id: D3ddiVideoPresentTargetId,
+    /// Union of `D3DDDI_COLOR_SPACE_TYPE` / `D3DDDI_OUTPUT_WIRE_COLOR_SPACE_TYPE`.
+    pub output_color_space: u32,
+    pub selected_wire_format: D3dkmdtWireFormatAndPreference,
+    pub input_flags: u32,
+    pub output_flags: u32,
+    pub _pad: u32,
+    pub target_state: DxgkConnectionChange,
+    /// Union of the glitch descriptor struct and `DiagnosticInfo` (u32).
+    pub diagnostic_info: u32,
+    pub _pad2: u32,
+}
+const _: () = assert!(size_of::<DxgkSetTimingPathInfo>() == 0x38);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, vid_pn_target_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, output_color_space) == 0x04);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, selected_wire_format) == 0x08);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, input_flags) == 0x0c);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, output_flags) == 0x10);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, target_state) == 0x18);
+const _: () = assert!(offset_of!(DxgkSetTimingPathInfo, diagnostic_info) == 0x30);
+
+/// `DXGKARG_SETTIMINGSFROMVIDPN` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSetTimingsFromVidPn {
+    pub h_functional_vid_pn: D3dkmtHvidpn,
+    pub set_flags: DxgkSetTimingFlags,
+    pub _pad: u32,
+    pub p_results_flags: Handle,
+    pub path_count: u32,
+    pub _pad2: u32,
+    pub p_set_timing_path_info: Handle,
+}
+const _: () = assert!(size_of::<DxgkArgSetTimingsFromVidPn>() == 0x28);
+const _: () = assert!(offset_of!(DxgkArgSetTimingsFromVidPn, h_functional_vid_pn) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSetTimingsFromVidPn, set_flags) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgSetTimingsFromVidPn, p_results_flags) == 0x10);
+const _: () = assert!(offset_of!(DxgkArgSetTimingsFromVidPn, path_count) == 0x18);
+const _: () = assert!(offset_of!(DxgkArgSetTimingsFromVidPn, p_set_timing_path_info) == 0x20);
+
+/// `DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH` (km d3dkmddi.h) — embeds
+/// `D3DKMDT_VIDPN_PRESENT_PATH` by value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgUpdateActiveVidPnPresentPath {
+    pub vid_pn_present_path_info: D3dkmdtVidPnPresentPath,
+}
+const _: () = assert!(size_of::<DxgkArgUpdateActiveVidPnPresentPath>() == 0x168);
+
+/// `DXGKARG_EXCHANGEPRESTARTINFO` (km d3dkmddi.h) `verify-vs-km-header`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgExchangePreStartInfo {
+    pub target_id: u32,
+    pub _pad: u32,
+    pub p_display_info: Handle,
+}
+const _: () = assert!(size_of::<DxgkArgExchangePreStartInfo>() == 0x10);
+const _: () = assert!(offset_of!(DxgkArgExchangePreStartInfo, target_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgExchangePreStartInfo, p_display_info) == 0x08);
+
+/// `DXGK_PRESENTFLAGS` (km d3dkmddi.h): Blt:1, ColorFill:1, Flip:1,
+/// FlipWithNoWait:1, SrcColorKey:1, DstColorKey:1, LinearToSrgb:1, Rotate:1,
+/// FlipStereo:1, FlipStereoTemporaryMono:1, FlipStereoPreferRight:1,
+/// BltStereoUseRight:1, FlipWithMultiPlaneOverlay:1, RedirectedFlip:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkPresentFlags {
+    pub value: u32,
+}
+pub const DXGK_PRESENT_FLAG_BLT: u32 = 1 << 0;
+pub const DXGK_PRESENT_FLAG_COLOR_FILL: u32 = 1 << 1;
+pub const DXGK_PRESENT_FLAG_FLIP: u32 = 1 << 2;
+pub const DXGK_PRESENT_FLAG_FLIP_WITH_NO_WAIT: u32 = 1 << 3;
+pub const DXGK_PRESENT_FLAG_REDIRECTED_FLIP: u32 = 1 << 13;
+
+/// `DXGKARG_PRESENT` (km d3dkmddi.h). Offsets match the raw reads in
+/// `dxgk_ddi_present` (`dxgk.rs:3806`: `pDmaBuffer` u64 `+0x00`, `DmaSize` u32
+/// `+0x08`, `Flags` u32 `+0x6c`) `[D]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgPresent {
+    pub p_dma_buffer: Handle,
+    pub dma_size: u32,
+    pub _pad: u32,
+    pub p_dma_buffer_private_data: Handle,
+    pub dma_buffer_private_data_size: u32,
+    pub _pad2: u32,
+    /// Union: `pAllocationList` / `pAllocationInfo` / `pPresentMultiPlaneOverlayInfo`.
+    pub p_allocation_list: Handle,
+    pub p_patch_location_list_out: Handle,
+    pub patch_location_list_out_size: u32,
+    pub multipass_offset: u32,
+    pub color: u32,
+    pub dst_rect: Rect,
+    pub src_rect: Rect,
+    pub sub_rect_cnt: u32,
+    // Natural 8-byte alignment places `p_dst_sub_rects` at 0x60 (no explicit pad).
+    pub p_dst_sub_rects: Handle,
+    pub flip_interval: u32,
+    pub flags: DxgkPresentFlags,
+    pub dma_buffer_segment_id: u32,
+    pub _pad4: u32,
+    pub dma_buffer_physical_address: PhysicalAddress,
+    pub reserved: u32,
+    pub _pad5: u32,
+    pub dma_buffer_gpu_virtual_address: D3dgpuVirtualAddress,
+    pub num_src_allocations: u32,
+    pub num_dst_allocations: u32,
+    pub private_driver_data_size: u32,
+    pub _pad6: u32,
+    pub p_private_driver_data: Handle,
+}
+const _: () = assert!(size_of::<DxgkArgPresent>() == 0xa8);
+const _: () = assert!(offset_of!(DxgkArgPresent, p_dma_buffer) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgPresent, dma_size) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgPresent, p_dma_buffer_private_data) == 0x10);
+const _: () = assert!(offset_of!(DxgkArgPresent, dma_buffer_private_data_size) == 0x18);
+const _: () = assert!(offset_of!(DxgkArgPresent, p_allocation_list) == 0x20);
+const _: () = assert!(offset_of!(DxgkArgPresent, p_patch_location_list_out) == 0x28);
+const _: () = assert!(offset_of!(DxgkArgPresent, patch_location_list_out_size) == 0x30);
+const _: () = assert!(offset_of!(DxgkArgPresent, multipass_offset) == 0x34);
+const _: () = assert!(offset_of!(DxgkArgPresent, color) == 0x38);
+const _: () = assert!(offset_of!(DxgkArgPresent, dst_rect) == 0x3c);
+const _: () = assert!(offset_of!(DxgkArgPresent, src_rect) == 0x4c);
+const _: () = assert!(offset_of!(DxgkArgPresent, sub_rect_cnt) == 0x5c);
+const _: () = assert!(offset_of!(DxgkArgPresent, p_dst_sub_rects) == 0x60);
+const _: () = assert!(offset_of!(DxgkArgPresent, flip_interval) == 0x68);
+const _: () = assert!(offset_of!(DxgkArgPresent, flags) == 0x6c);
+const _: () = assert!(offset_of!(DxgkArgPresent, dma_buffer_segment_id) == 0x70);
+const _: () = assert!(offset_of!(DxgkArgPresent, dma_buffer_physical_address) == 0x78);
+const _: () = assert!(offset_of!(DxgkArgPresent, dma_buffer_gpu_virtual_address) == 0x88);
+const _: () = assert!(offset_of!(DxgkArgPresent, num_src_allocations) == 0x90);
+const _: () = assert!(offset_of!(DxgkArgPresent, num_dst_allocations) == 0x94);
+const _: () = assert!(offset_of!(DxgkArgPresent, private_driver_data_size) == 0x98);
+const _: () = assert!(offset_of!(DxgkArgPresent, p_private_driver_data) == 0xa0);
+
+/// `DxgkDdiPresentToHwQueue` takes the same `DXGKARG_PRESENT` (`[A]`
+/// learn.microsoft.com `nc-d3dkmddi-dxgkddi_presenttohwqueue`), so the
+/// `DXGKARG_PRESENTTOHWQUEUE` name is an alias.
+pub type DxgkArgPresentToHwQueue = DxgkArgPresent;
+
+/// `DXGK_SETPOINTERPOSITIONFLAGS` (km d3dkmddi.h): Visible:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkSetPointerPositionFlags {
+    pub value: u32,
+}
+pub const DXGK_SETPOINTERPOSITION_FLAG_VISIBLE: u32 = 1 << 0;
+
+/// `DXGKARG_SETPOINTERPOSITION` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSetPointerPosition {
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub x: i32,
+    pub y: i32,
+    pub flags: DxgkSetPointerPositionFlags,
+}
+const _: () = assert!(size_of::<DxgkArgSetPointerPosition>() == 0x10);
+const _: () = assert!(offset_of!(DxgkArgSetPointerPosition, vid_pn_source_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSetPointerPosition, x) == 0x04);
+const _: () = assert!(offset_of!(DxgkArgSetPointerPosition, y) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgSetPointerPosition, flags) == 0x0c);
+
+/// `DXGK_POINTERFLAGS` (km d3dkmddi.h): Monochrome:1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkPointerFlags {
+    pub value: u32,
+}
+pub const DXGK_POINTER_FLAG_MONOCHROME: u32 = 1 << 0;
+
+/// `DXGKARG_SETPOINTERSHAPE` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSetPointerShape {
+    pub flags: DxgkPointerFlags,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub _pad: u32,
+    pub p_pixels: Handle,
+    pub x_hot: u32,
+    pub y_hot: u32,
+}
+const _: () = assert!(size_of::<DxgkArgSetPointerShape>() == 0x28);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, flags) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, width) == 0x04);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, height) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, pitch) == 0x0c);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, vid_pn_source_id) == 0x10);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, p_pixels) == 0x18);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, x_hot) == 0x20);
+const _: () = assert!(offset_of!(DxgkArgSetPointerShape, y_hot) == 0x24);
+
+/// `DXGKARG_SETPALETTE` (km d3dkmddi.h).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSetPalette {
+    pub vid_pn_source_id: D3ddiVideoPresentSourceId,
+    pub first_entry: u32,
+    pub num_entries: u32,
+    pub _pad: u32,
+    pub p_palette: Handle,
+}
+const _: () = assert!(size_of::<DxgkArgSetPalette>() == 0x18);
+const _: () = assert!(offset_of!(DxgkArgSetPalette, vid_pn_source_id) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSetPalette, first_entry) == 0x04);
+const _: () = assert!(offset_of!(DxgkArgSetPalette, num_entries) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgSetPalette, p_palette) == 0x10);
+
+/// `DXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS` (dispmprt.h) — reserved/zero.
+/// `DxgkDdiSystemDisplayEnable(MiniportDeviceContext, TargetId,
+/// pFlags, pWidth, pHeight, pColorFormat)` passes these as separate args
+/// (see `dxgk.rs:6900` signature `[D]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSystemDisplayEnableFlags {
+    pub value: u32,
+}
+const _: () = assert!(size_of::<DxgkArgSystemDisplayEnableFlags>() == 4);
+
+/// `DxgkDdiSystemDisplayWrite(MiniportDeviceContext, pSource, SourceWidth,
+/// SourceHeight, SourceStride, PositionX, PositionY)` — separate args
+/// (`dxgk.rs:6911` `[D]`); modeled as one struct for the Phase-2 caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkArgSystemDisplayWrite {
+    pub p_source: Handle,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub source_stride: u32,
+    pub pos_x: u32,
+    pub pos_y: u32,
+}
+// Size rounds up to 0x20 because of the 8-byte-aligned `p_source` pointer.
+const _: () = assert!(size_of::<DxgkArgSystemDisplayWrite>() == 0x20);
+const _: () = assert!(offset_of!(DxgkArgSystemDisplayWrite, p_source) == 0x00);
+const _: () = assert!(offset_of!(DxgkArgSystemDisplayWrite, source_width) == 0x08);
+const _: () = assert!(offset_of!(DxgkArgSystemDisplayWrite, source_height) == 0x0c);
+const _: () = assert!(offset_of!(DxgkArgSystemDisplayWrite, source_stride) == 0x10);
+const _: () = assert!(offset_of!(DxgkArgSystemDisplayWrite, pos_x) == 0x14);
+const _: () = assert!(offset_of!(DxgkArgSystemDisplayWrite, pos_y) == 0x18);
+
+/// `DXGK_DISPLAY_INFORMATION` (`d3dkmdt.h:1474-1483`) — the `DisplayInfo` out
+/// param of `DxgkDdiStopDeviceAndReleasePostDisplayOwnership`. Note: the port
+/// zeroes 0x28 B at `dxgk.rs:6886` `[D]`, 8 bytes beyond this 0x20-B struct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkDisplayInformation {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub color_format: D3ddiFormat,
+    pub physic_address: PhysicalAddress,
+    pub target_id: D3ddiVideoPresentTargetId,
+    pub acpi_id: u32,
+}
+const _: () = assert!(size_of::<DxgkDisplayInformation>() == 0x20);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, width) == 0x00);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, height) == 0x04);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, pitch) == 0x08);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, color_format) == 0x0c);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, physic_address) == 0x10);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, target_id) == 0x18);
+const _: () = assert!(offset_of!(DxgkDisplayInformation, acpi_id) == 0x1c);
+/// Bytes zeroed by the `dxgk.rs:6886` handler `[D]`.
+pub const DXGK_DISPLAY_INFORMATION_ZEROED_BY_PORT: usize = 0x28;
+
+#[cfg(test)]
+mod vidpn_tests {
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn vidpn_scalar_and_leaf_layouts() {
+        assert_eq!(size_of::<D3ddiRational>(), 8);
+        assert_eq!(offset_of!(D3ddiRational, denominator), 4);
+        assert_eq!(size_of::<D3ddiRgba>(), 4);
+        assert_eq!(size_of::<Point>(), 8);
+        assert_eq!(size_of::<Rect>(), 16);
+        assert_eq!(size_of::<D3dkmdt2dRegion>(), 8);
+        assert_eq!(size_of::<D3dkmdtColorCoeffDynamicRanges>(), 0x10);
+        assert_eq!(size_of::<D3dkmdtGraphicsRenderingFormat>(), 0x20);
+        assert_eq!(size_of::<D3dkmdtVidPnSourceMode>(), 0x28);
+        assert_eq!(size_of::<D3dkmdtVideoPresentSource>(), 8);
+        assert_eq!(size_of::<D3dkmdtVideoPresentTarget>(), 0x14);
+        assert_eq!(size_of::<D3dkmdtVideoSignalInfo>(), 0x38);
+        assert_eq!(align_of::<D3dkmdtVideoSignalInfo>(), 8);
+        assert_eq!(offset_of!(D3dkmdtVideoSignalInfo, pixel_rate), 0x28);
+        assert_eq!(size_of::<D3dkmdtVidPnTargetMode>(), 0x50);
+        assert_eq!(size_of::<D3dkmdtVidPnHwCapability>(), 4);
+        assert_eq!(size_of::<D3dkmdtMonitorSourceMode>(), 0x60);
+        assert_eq!(size_of::<D3dkmdtFrequencyRange>(), 0x20);
+        assert_eq!(size_of::<D3dkmdtMonitorFrequencyRange>(), 0x30);
+        assert_eq!(size_of::<D3dkmdtVidPnPresentPathTransformation>(), 0x10);
+        assert_eq!(size_of::<D3dkmdtVidPnPresentPathCopyProtection>(), 0x10c);
+        assert_eq!(size_of::<D3dkmdtGammaRamp>(), 0x18);
+        assert_eq!(size_of::<D3dkmdtVidPnPresentPath>(), 0x168);
+        assert_eq!(size_of::<D3dkmdtMonitorDescriptor>(), 0x20);
+        assert_eq!(size_of::<D3dkmdtPreemptionCaps>(), 8);
+    }
+
+    #[test]
+    fn dxgk_child_and_descriptor_layouts_match_dxgk_rs_raw_reads() {
+        // dxgk.rs:2380 writes child descriptor fields at these raw offsets [D].
+        assert_eq!(size_of::<DxgkChildDescriptor>(), 0x1c);
+        assert_eq!(offset_of!(DxgkChildDescriptor, child_device_type), 0x00);
+        assert_eq!(offset_of!(DxgkChildDescriptor, capabilities), 0x04);
+        assert_eq!(offset_of!(DxgkChildCapabilities, r#type), 0x00);
+        assert_eq!(
+            offset_of!(DxgkVideoOutputCapabilities, interface_technology),
+            0x00
+        );
+        assert_eq!(
+            offset_of!(DxgkVideoOutputCapabilities, monitor_orientation_awareness),
+            0x04
+        );
+        assert_eq!(
+            offset_of!(DxgkVideoOutputCapabilities, supports_sdtv_modes),
+            0x08
+        );
+        assert_eq!(offset_of!(DxgkChildCapabilities, hpd_awareness), 0x0c);
+        assert_eq!(offset_of!(DxgkChildDescriptor, acpi_uid), 0x14);
+        assert_eq!(offset_of!(DxgkChildDescriptor, child_uid), 0x18);
+
+        assert_eq!(size_of::<DxgkArgQueryChildStatus>(), 0x10);
+        assert_eq!(offset_of!(DxgkArgQueryChildStatus, value), 0x08);
+        assert_eq!(size_of::<DxgkDeviceDescriptor>(), 0x10);
+        assert_eq!(offset_of!(DxgkDeviceDescriptor, descriptor_buffer), 0x08);
+    }
+
+    #[test]
+    fn vidpn_arg_layouts() {
+        assert_eq!(size_of::<DxgkArgIsSupportedVidPn>(), 0x10);
+        assert_eq!(size_of::<DxgkArgSetVidPnSourceAddress>(), 0xe40);
+        assert_eq!(
+            offset_of!(DxgkArgSetVidPnSourceAddress, context_count),
+            0x18
+        );
+        assert_eq!(size_of::<DxgkArgSetVidPnSourceVisibility>(), 8);
+        assert_eq!(size_of::<DxgkArgGetScanLine>(), 0x0c);
+        assert_eq!(offset_of!(DxgkArgGetScanLine, scan_line), 0x08);
+        assert_eq!(size_of::<DxgkArgControlInterrupt2>(), 8);
+        assert_eq!(size_of::<DxgkArgControlInterrupt3>(), 0x0c);
+        // Stock 621.47 writes capability value 7 at +0x10 [D] parity.md:749.
+        assert_eq!(size_of::<DxgkArgQueryVidPnHwCapability>(), 0x18);
+        assert_eq!(
+            offset_of!(DxgkArgQueryVidPnHwCapability, vid_pn_hw_caps),
+            0x10
+        );
+        assert_eq!(size_of::<DxgkArgRecommendVidPnTopology>(), 0x18);
+        assert_eq!(size_of::<DxgkArgEnumVidPnCofuncModality>(), 0x18);
+        assert_eq!(offset_of!(DxgkArgEnumVidPnCofuncModality, enum_pivot), 0x0c);
+        assert_eq!(size_of::<DxgkVidPnCofuncModality>(), 0x18);
+        assert_eq!(size_of::<DxgkArgCommitVidPn>(), 0x20);
+        assert_eq!(offset_of!(DxgkArgCommitVidPn, flags), 0x18);
+        assert_eq!(size_of::<DxgkArgRecommendFunctionalVidPn>(), 0x30);
+        assert_eq!(size_of::<DxgkArgRecommendMonitorModes>(), 0x18);
+        assert_eq!(size_of::<DxgkVidPnTopologyInterface>(), 0x60);
+        assert_eq!(size_of::<DxgkVidPnSourceModeSetInterface>(), 0x40);
+        assert_eq!(size_of::<DxgkVidPnTargetModeSetInterface>(), 0x40);
+        assert_eq!(size_of::<DxgkMonitorSourceModeSetInterface>(), 0x38);
+        assert_eq!(size_of::<DxgkVidPnSourceMode>(), 0x28);
+        assert_eq!(size_of::<DxgkVidPnTargetMode>(), 0x50);
+    }
+
+    #[test]
+    fn timing_connection_and_present_layouts() {
+        assert_eq!(size_of::<DxgkConnectionChange>(), 0x18);
+        assert_eq!(size_of::<DxgkConnectionUsb4Info>(), 0x10);
+        assert_eq!(size_of::<DxgkArgQueryConnectionChange>(), 0x28);
+        assert_eq!(DXGKARG_QUERYCONNECTIONCHANGE_SIZE_WDDM2_6, 0x18); // dxgk.rs:7089 zeroes 24 B [D]
+        assert_eq!(size_of::<DxgkArgDisplayDetectControl>(), 4);
+        assert_eq!(size_of::<DxgkSetTimingPathInfo>(), 0x38);
+        assert_eq!(size_of::<DxgkArgSetTimingsFromVidPn>(), 0x28);
+        assert_eq!(size_of::<DxgkArgUpdateActiveVidPnPresentPath>(), 0x168);
+        assert_eq!(size_of::<DxgkArgExchangePreStartInfo>(), 0x10);
+        // dxgk.rs:3806 reads pDmaBuffer@0x00 (u64), DmaSize@0x08 (u32), Flags@0x6c (u32) [D].
+        assert_eq!(size_of::<DxgkArgPresent>(), 0xa8);
+        assert_eq!(offset_of!(DxgkArgPresent, p_dma_buffer), 0x00);
+        assert_eq!(offset_of!(DxgkArgPresent, dma_size), 0x08);
+        assert_eq!(offset_of!(DxgkArgPresent, flags), 0x6c);
+        assert_eq!(size_of::<DxgkArgPresentToHwQueue>(), 0xa8);
+        assert_eq!(size_of::<DxgkArgSetPointerPosition>(), 0x10);
+        assert_eq!(size_of::<DxgkArgSetPointerShape>(), 0x28);
+        assert_eq!(size_of::<DxgkArgSetPalette>(), 0x18);
+        assert_eq!(size_of::<DxgkArgSystemDisplayEnableFlags>(), 4);
+        assert_eq!(size_of::<DxgkArgSystemDisplayWrite>(), 0x20);
+        assert_eq!(offset_of!(DxgkArgSystemDisplayWrite, pos_y), 0x18);
+        assert_eq!(size_of::<DxgkDisplayInformation>(), 0x20);
+        assert_eq!(DXGK_DISPLAY_INFORMATION_ZEROED_BY_PORT, 0x28); // dxgk.rs:6886 [D]
+    }
+
+    #[test]
+    fn flag_bit_constants_match_wdk_bitfields() {
+        // D3DKMDT_VIDPN_HW_CAPABILITY: Rotation|Scaling|Cloning = 7 (stock value [D]).
+        assert_eq!(
+            D3DKMDT_VIDPN_HW_CAP_DRIVER_ROTATION
+                | D3DKMDT_VIDPN_HW_CAP_DRIVER_SCALING
+                | D3DKMDT_VIDPN_HW_CAP_DRIVER_CLONING,
+            7
+        );
+        assert_eq!(DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES, 1);
+        assert_eq!(DXGKARG_COMMITVIDPN_FLAG_USE_VID_PN_SCALING, 1);
+        assert_eq!(DXGK_PRESENT_FLAG_FLIP, 4);
+        assert_eq!(DXGK_CONNECTION_CHANGE_TARGET_ID_MASK, 0x00ff_ffff);
+        assert_eq!(DXGK_DISPLAYDETECTCONTROL_NON_DESTRUCTIVE_ONLY, 1 << 28);
+    }
+}
