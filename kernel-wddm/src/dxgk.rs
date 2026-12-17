@@ -2317,11 +2317,31 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
     unsafe { start_hw_completion_poller(ctx) };
 
+    // Real board probe at PASSIVE_LEVEL: stage the VBIOS PROM window, parse the DCB
+    // board info (outputs + CCB i2c/aux ports + HPD GPIOs), then poll every output for
+    // connect state and read its real EDID over PMGR DDC. On any failure the synthetic
+    // single-DP fallback from AddDevice stays in place.
+    {
+        let mut delay = |us: u32| unsafe { crate::nt::KeStallExecutionProcessor(us) };
+        let st = ctx
+            .display
+            .probe_board(&mut ctx.bar0_map, identity.arch_family);
+        klog::record(
+            b"DispBrd",
+            u64::from(st.0),
+            ctx.display.child_count() as u64,
+            u64::from(ctx.display.source_count() as u32),
+            0,
+        );
+        if st == nv_win_abi::NvStatus::OK {
+            ctx.display.poll_outputs(&mut ctx.bar0_map, &mut delay);
+        }
+    }
     if !number_of_video_present_sources.is_null() {
-        unsafe { *number_of_video_present_sources = 1 };
+        unsafe { *number_of_video_present_sources = ctx.display.source_count() as u32 };
     }
     if !number_of_children.is_null() {
-        unsafe { *number_of_children = 1 };
+        unsafe { *number_of_children = ctx.display.child_count() as u32 };
     }
     unsafe { klog::flush_to_file() };
     NtStatus::SUCCESS.raw()
@@ -2432,22 +2452,37 @@ unsafe extern "system" fn dxgk_ddi_query_child_relations(
     {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+    let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
+    let count = ctx.display.child_count();
+    if (child_relations_size as usize) < (count + 1) * CHILD_DESC_SIZE {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
     let buf = unsafe {
         core::slice::from_raw_parts_mut(child_relations.cast::<u8>(), child_relations_size as usize)
     };
     for b in buf.iter_mut() {
         *b = core::hint::black_box(0);
     }
-    // Entry 0: TypeVideoOutput (1), DisplayPortExternal (10), MOA_NONE (1),
-    // HpdAwarenessPolled (3), AcpiUid = 0, ChildUid = 0x100.
-    buf[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // ChildDeviceType = TypeVideoOutput
-    buf[0x04..0x08].copy_from_slice(&10u32.to_le_bytes()); // InterfaceTechnology = DisplayPortExternal
-    buf[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes()); // MonitorOrientationAwareness = D3DKMDT_MOA_NONE
-    buf[0x0c] = 0; // SupportsSdtvModes = FALSE
-    buf[0x10..0x14].copy_from_slice(&3u32.to_le_bytes()); // HpdAwareness = HpdAwarenessPolled
-    buf[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // AcpiUid = 0
-    buf[0x18..0x1c].copy_from_slice(&0x100u32.to_le_bytes()); // ChildUid = 0x100
-    klog::record(b"ChildRel", u64::from(child_relations_size), 0, 0, 0);
+    // One descriptor per real DCB board output (fallback: the single synthetic DP output),
+    // followed by the zeroed TypeUninitialized sentinel.
+    for i in 0..count {
+        let d = &mut buf[i * CHILD_DESC_SIZE..(i + 1) * CHILD_DESC_SIZE];
+        d[0x00..0x04].copy_from_slice(&1u32.to_le_bytes()); // ChildDeviceType = TypeVideoOutput
+        d[0x04..0x08].copy_from_slice(&ctx.display.interface_technology(i).to_le_bytes());
+        d[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes()); // MonitorOrientationAwareness = MOA_NONE
+        d[0x0c] = 0; // SupportsSdtvModes = FALSE
+        d[0x10..0x14].copy_from_slice(&ctx.display.hpd_awareness(i).to_le_bytes());
+        d[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // AcpiUid = 0
+        d[0x18..0x1c]
+            .copy_from_slice(&nv_win_core::gpu::display::DisplayEngine::child_uid(i).to_le_bytes());
+    }
+    klog::record(
+        b"ChildRel",
+        u64::from(child_relations_size),
+        count as u64,
+        0,
+        0,
+    );
     NtStatus::SUCCESS.raw()
 }
 
@@ -2461,11 +2496,17 @@ unsafe extern "system" fn dxgk_ddi_query_child_status(
     }
     let ctx = unsafe { &*miniport_device_context.cast::<WddmAdapterContext>() };
     let uid = unsafe { (*child_status).child_uid };
+    // Real connect state from the last board poll (HPD/DDC probe per DCB output).
     let connected = ctx
         .display
-        .heads
-        .iter()
-        .any(|h| h.target_uid == uid && h.connected);
+        .output_index_for_uid(uid)
+        .and_then(|i| ctx.display.out_connected.get(i).copied())
+        .unwrap_or_else(|| {
+            ctx.display
+                .heads
+                .iter()
+                .any(|h| h.target_uid == uid && h.connected)
+        });
     unsafe { (*child_status).value = u8::from(connected) };
     klog::record(b"ChildStat", u64::from(uid), u64::from(connected), 0, 0);
     NtStatus::SUCCESS.raw()
@@ -2491,7 +2532,12 @@ unsafe extern "system" fn dxgk_ddi_query_device_descriptor(
             desc.descriptor_length as usize,
         )
     };
-    match ctx.display.read_edid(desc.descriptor_offset as usize, out) {
+    // Real EDID from the per-output DDC cache (PMGR I2C per DCB i2c_port); the
+    // synthetic 4K EDID remains only as last-resort fallback inside read_child_edid.
+    match ctx
+        .display
+        .read_child_edid(_child_uid, desc.descriptor_offset as usize, out)
+    {
         Ok(_) => NtStatus::SUCCESS.raw(),
         Err(e) => NtStatus::from_nv_status(e).raw(),
     }
@@ -7120,19 +7166,65 @@ unsafe extern "system" fn dxgk_ddi_set_target_adjusted_colorimetry(
 }
 
 unsafe extern "system" fn dxgk_ddi_display_detect_control(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    adapter: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_abi::wddm::{DxgkArgDisplayDetectControl, DXGK_DISPLAYDETECTCONTROL_TYPE_SHIFT};
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let arg = unsafe { &*args.cast::<DxgkArgDisplayDetectControl>() };
+    let detect_type = (arg.value >> DXGK_DISPLAYDETECTCONTROL_TYPE_SHIFT) & 0xf;
+    const POLL_ONE: u32 = 1;
+    const POLL_ALL: u32 = 2;
+    if detect_type == POLL_ONE || detect_type == POLL_ALL {
+        // Real detect: re-poll all board outputs (HPD/DDC probe + EDID refresh).
+        let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+        let mut delay = |us: u32| unsafe { crate::nt::KeStallExecutionProcessor(us) };
+        ctx.display.poll_outputs(&mut ctx.bar0_map, &mut delay);
+        klog::record(
+            b"DispDet",
+            u64::from(detect_type),
+            ctx.display.child_count() as u64,
+            0,
+            0,
+        );
+    }
+    // EnableHpd/DisableHpd (3/4): HPD routing is GSP-owned on Blackwell2; accept as no-op.
     NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_query_connection_change(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
-    if !args.is_null() {
-        let out = unsafe { core::slice::from_raw_parts_mut(args.cast::<u8>(), 24) };
-        out.fill(0);
+    use nv_win_abi::wddm::{
+        DxgkArgQueryConnectionChange, DXGKARG_QUERYCONNECTIONCHANGE_SIZE_WDDM2_6,
+        DXGK_CONNECTION_CHANGE_STATUS_SHIFT, DXGK_CONNECTION_CHANGE_TARGET_ID_MASK,
+    };
+    if args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // WDDM 2.6 (registered interface): 0x18-byte arg, no Usb4MonitorInfo.
+    let out = unsafe {
+        core::slice::from_raw_parts_mut(
+            args.cast::<u8>(),
+            DXGKARG_QUERYCONNECTIONCHANGE_SIZE_WDDM2_6,
+        )
+    };
+    out.fill(0);
+    if adapter.is_null() {
+        return NtStatus::SUCCESS.raw();
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    if let Some((id, uid, status)) = ctx.display.next_connection_change() {
+        let arg = unsafe { &mut *args.cast::<DxgkArgQueryConnectionChange>() };
+        arg.connection_change.connection_change_id = id;
+        arg.connection_change.target_id_status = (status << DXGK_CONNECTION_CHANGE_STATUS_SHIFT)
+            | (uid & DXGK_CONNECTION_CHANGE_TARGET_ID_MASK);
+        arg.connection_change.union_ = [0; 2];
+        arg.connection_change._pad = 0;
+        klog::record(b"ConnChg", id, u64::from(uid), u64::from(status), 0);
     }
     NtStatus::SUCCESS.raw()
 }

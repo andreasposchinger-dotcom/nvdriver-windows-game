@@ -533,7 +533,7 @@ pub fn i2c_scdc_configure_tmds(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
@@ -662,8 +662,8 @@ mod tests {
     /// Stateful bit-bang I2C target modeling DDC EDID (`0x50`), E-DDC segment (`0x30`),
     /// and HDMI 2.0 SCDC (`0x54`) over `NV_PMGR_I2C_OVERRIDE`. Ported 1:1 from the Linux
     /// `MockBitbangBus` so the Windows driver emits the identical SCL/SDA edge sequence.
-    struct MockBitbangBus {
-        ovr_reg: u32,
+    pub(crate) struct MockBitbangBus {
+        pub(crate) ovr_reg: u32,
         prev_scl: bool,
         prev_sda: bool,
         sda_drive_low: bool,
@@ -676,17 +676,17 @@ mod tests {
         segment: u8,
         segment_writes: Vec<u8>,
         edid_offset: u8,
-        edid: [u8; 384],
+        pub(crate) edid: [u8; 384],
         scdc_reg: u8,
         scdc_writes: Vec<(u8, u8)>,
-        writes: Vec<(u32, u32)>,
-        read_only: bool,
-        default: u32,
-        poison: bool,
+        pub(crate) writes: Vec<(u32, u32)>,
+        pub(crate) read_only: bool,
+        pub(crate) default: u32,
+        pub(crate) poison: bool,
     }
 
     impl MockBitbangBus {
-        fn new(port: u32) -> Self {
+        pub(crate) fn new(port: u32) -> Self {
             Self {
                 ovr_reg: port_reg(port, OFF_OVERRIDE).unwrap(),
                 prev_scl: true,

@@ -391,14 +391,23 @@ impl BoardOutputs {
     ///   `NvStatus::INVALID_DATA`.
     /// - Skips `0xf` entries, terminates on `0xe` (EOL) or an all-zero path word.
     /// - Optionally pairs each output's `connector_index` with its connector entry.
+    #[inline(never)] // keep the ~600 B `BoardOutputs` local out of caller frames (1024 B cap)
     pub fn enumerate(image: &[u8], dcb_offset: u32) -> Result<Self, NvStatus> {
+        let mut out = Self::headless();
+        Self::enumerate_into(image, dcb_offset, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`Self::enumerate`] but writes into `out` (no by-value return copy, so
+    /// callers with a 1024 B stack-frame cap can parse directly into their field).
+    #[inline(never)]
+    pub fn enumerate_into(image: &[u8], dcb_offset: u32, out: &mut Self) -> Result<(), NvStatus> {
         let hdr = parse_dcb_header(image, dcb_offset)?;
         let connectors = parse_connector_table(image, hdr.conn_ptr);
         let entries_start = (dcb_offset as usize)
             .checked_add(hdr.hdr_len)
             .ok_or(NV_ERR_INVALID_OFFSET)?;
 
-        let mut out = Self::headless();
         let mut seen_conn_mask: u16 = 0;
 
         let mut i = 0usize;
@@ -446,7 +455,7 @@ impl BoardOutputs {
             i += 1;
         }
         out.distinct_connectors = seen_conn_mask.count_ones() as usize;
-        Ok(out)
+        Ok(())
     }
 
     /// Verifies that no enumerated output claims a head index `>= profile.max_heads`.
@@ -495,6 +504,7 @@ fn rd_u32(image: &[u8], off: usize) -> Option<u32> {
 /// Raw layout: `+0` version, `+1` hdr_len, `+2` entry_count, `+3` entry_size,
 /// `+4..6` I2C/CCB table ptr (u16), `+6..10` signature, `+10..12` GPIO table ptr
 /// (u16), `+20..22` connector table ptr (u16).
+#[inline(never)]
 pub fn parse_dcb_header(image: &[u8], dcb_offset: u32) -> Result<DcbHeader, NvStatus> {
     let off = dcb_offset as usize;
     if off >= image.len() {
@@ -530,6 +540,7 @@ pub fn parse_dcb_header(image: &[u8], dcb_offset: u32) -> Result<DcbHeader, NvSt
 
 /// Decodes the optional DCB 4.x connector table (`version`, `hdr_size`, `entry_count`, `entry_size`).
 /// Absent (`0`) or disabled (`ver == 0`) tables yield an all-empty result.
+#[inline(never)]
 pub fn parse_connector_table(
     image: &[u8],
     conn_ptr: usize,
@@ -572,6 +583,7 @@ pub fn parse_connector_table(
 
 /// Parses the DCB CCB/I2C table at `i2c_ptr` into `i2c_ports`; sets `ccb_present` when an
 /// enabled (`ver != 0`) table was present. Returns `false` on malformed/oversized tables.
+#[inline(never)]
 fn parse_ccb_table(
     image: &[u8],
     i2c_ptr: usize,
@@ -620,6 +632,7 @@ const fn hpd_slot_for_gpio_func(func: u8) -> Option<usize> {
 }
 
 /// Parses the DCB GPIO table at `gpio_ptr` into `hpd_gpios` (slots `HOTPLUG_A..G`).
+#[inline(never)]
 fn parse_gpio_table(
     image: &[u8],
     gpio_ptr: usize,
@@ -688,6 +701,10 @@ pub struct BoardDisplayInfo {
     pub hpd_gpios: [HpdGpioPin; 7],
 }
 
+// Stack-frame budget: `BoardDisplayInfo` is produced by value through `#[inline(never)]`
+// parsers; keep the struct well under the 1024 B per-frame cap.
+const _: () = assert!(size_of::<BoardDisplayInfo>() <= 768);
+
 impl BoardDisplayInfo {
     pub const fn empty() -> Self {
         Self {
@@ -704,13 +721,24 @@ impl BoardDisplayInfo {
 
     /// Parses the full board display info from `image` at `dcb_offset`
     /// (outputs + connector table + CCB/I2C table + GPIO/HPD table).
+    #[inline(never)] // ~750 B `BoardDisplayInfo` local; must not inline into `probe_board` (1024 B cap)
     pub fn parse(image: &[u8], dcb_offset: u32) -> Result<Self, NvStatus> {
-        let hdr = parse_dcb_header(image, dcb_offset)?;
         let mut info = Self::empty();
-        info.outputs = BoardOutputs::enumerate(image, dcb_offset)?;
-        info.ccb_present = parse_ccb_table(image, hdr.i2c_ptr, &mut info.i2c_ports)?;
-        parse_gpio_table(image, hdr.gpio_ptr, &mut info.hpd_gpios)?;
+        Self::parse_into(image, dcb_offset, &mut info)?;
         Ok(info)
+    }
+
+    /// Like [`Self::parse`] but writes into `out`, avoiding a by-value return copy so
+    /// `DisplayEngine::probe_board` can parse directly into `self.board` within the
+    /// 1024 B stack-frame cap. On error `out` may be partially written; callers must
+    /// only consume it after `Ok`.
+    #[inline(never)]
+    pub fn parse_into(image: &[u8], dcb_offset: u32, out: &mut Self) -> Result<(), NvStatus> {
+        let hdr = parse_dcb_header(image, dcb_offset)?;
+        BoardOutputs::enumerate_into(image, dcb_offset, &mut out.outputs)?;
+        out.ccb_present = parse_ccb_table(image, hdr.i2c_ptr, &mut out.i2c_ports)?;
+        parse_gpio_table(image, hdr.gpio_ptr, &mut out.hpd_gpios)?;
+        Ok(())
     }
 
     /// Bitmask of all enumerated display IDs (`1 << i` for `i in 0..output_count()`).
