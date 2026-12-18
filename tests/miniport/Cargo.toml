@@ -11,6 +11,11 @@ publish = false
 name = "callbacks"
 path = "../../kernel-wddm/src/lib.rs"
 
+# Offline reproducer for the 2472 bugcheck (see target/agent-notes/bug2472.md).
+[[test]]
+name = "bug2472"
+path = "bug2472.rs"
+
 [dependencies]
 nv-win-abi = { path = "../../src/common/abi" }
 nv-win-core = { path = "../../src/nvidia" }
