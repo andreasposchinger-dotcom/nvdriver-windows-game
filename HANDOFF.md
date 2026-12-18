@@ -19,6 +19,802 @@ Still stubbed/gaps for the live run: dxgkrnl-owned VidPn topology/mode-set **vta
 
 ---
 
+## 2026-12-18 08:16 UTC • Primary CE submission and receipt through the deferred worker
+
+Based on b4e2c9f, Windows p582a passed all six gates with 211 miniport tests, largest stack frame 952 bytes. Stock 621.01 software boot 20261217-224035 remains active. The 582a strict real NVIDIA comparison proved a first-slot difference in 57 of 57 eligible groups against the previous worker even though the independent core model matched. The new worker and receipt path have synthetic coverage through the WDDM callbacks. The registration and mock surface are supplied by the test. No custom hardware verification of this path.
+
+Next compare independently observed submissions to tests/miniport/primary.rs. See tools/compare_gpu_messages.md. Verify the distinct scheduler and pad resource lifetimes, physical BAR1 and VA providers, initialization and quiescence, group enable and recovery before wiring the real boot registration. Do not hot install 2472. Restore the absent scheduler override after the reference work and verify effective default scheduling before benchmarks.
+
+---
+
+## 2026-12-18 07:49:30 UTC • VFIO stock and miniport worker comparison 582a
+
+Main b4e2c9f7fdbd9f4d3ec35e170750ebd8b74301e2, clean gate581 Windows 6/6, 208 miniport. Reference 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 boot 20261217-224035, diagnostic software scheduling. Two idle windows bracketing two bounded D3D12 readbacks (lab_pair 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3). Guard guest health before and after each. Sample registered dispatch and queue fields read-only. Pipe stable input descriptors, submission fence and ticket from strict samples to a host-only callback fixture 457ee5b9958d706bd954398f9231abf7e308174d40f4ed1768ccd6127c9ffb16 with independent expected GP response. Retain counts and differences. The fixture exercises the actual deferred worker and simulates only its initial CPU and DMA storage. No custom driver load, physical completion simulation or performance claim.
+
+---
+
+## 2026-12-18 07:43 UTC • Grouped token acquisition, production comparison gap
+
+581 based on c926dbc. Real Windows gate p581b passed 6/6, 231 core, 11 comparator, 208 release miniport and stack 952. The stock software-scheduler observation 581a was before these changes. Boot 20261217-224035 remains stock 621.01, diagnostic HwSchMode override pending restoration. No performance run or custom load. New token and scheduling tests are synthetic. See parity.md 696–699 for limitations including physical ownership across contexts.
+
+Prioritize the earliest measured difference on one paging transaction from WDDM input to GPU publication and fence response. Drive the real Rust miniport submission path from independent stock observations, keeping the Rust comparison model separate. Preserve failures and coverage, discard matching payloads. The 2472 watchdog has no recovered DMA payload. A constructed fill of the same length is not a replay of that failure. Avoid another hot install. Retire mappings, verify ownership of command and semaphore buffers and prove usable hardware acknowledgement before loading a new build. Keep tracking new differences while solving the critical path.
+
+---
+
+## 2026-12-18 06:44:29 UTC • VFIO stock idle translation and teardown bindings 581a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main c926dbc7c1727680db8b32a3352f5e8984f69bbb clean validation 6/6, 206 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 06:04 UTC • Logical copy and paging queues
+
+580 on f3787c7. Idle 580aa, stock software 621.01 boot 20261217-224035, confirms cap50 and 140E4FCA0 enabled. Dedicated role 1D inherits B. E/F/10 share C here. The compact projection now uses nine roles and paging 5 rather than the full 21 and paging 16. p580a Windows passed 6/6 with 229 core, 11 comparator and 206 miniport tests, largest stack 952. Matched 7,802 synthetic stock alias plans. No custom load or timed benchmark. 2472 remains unresolved. Continue the DMA lifetime investigation at 1406613C0/140663920, then ownership and physical queue integration. The guest and stock GPU are healthy despite external network timeouts. Confirm push independently. Temporary HwSchMode override still pending restoration.
+
+---
+
+## 2026-12-18 05:18:10 UTC • VFIO stock idle alias gates and memory provider bindings 580a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main f3787c79311e610e179722ce4d54d2bc1b6974e8 clean validation 6/6, 206 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 05:16 UTC • S05 / Y13 — copy selection and paging
+
+579 on 4320c11. The two live stock D3D12 windows matched all 923 admitted paired groups, 93,895 GP entries and four independently admitted secondary responses. Also matched resident first GP and startup PB for graphics and one copy role. Stock 621.01 software scheduler boot 20261217-224035 is temporary, restore the absent HwSchMode override and confirm enabled after observations. No custom load, no performance comparison.
+
+The previous port advertised 13/14 for B/C yet transmitted engine 9 for both and forced paging ordinal 2. Queue regression red on 4320c11, corrected ordinary routes and compact fallback green. Windows p579a 6/6, stack 952, core 226, comparator 11, miniport 206. Keep historical node-2 incident reconstruction unchanged. Stock 21-role topology, dedicated 1D and additional copy roles still need population. Every injected allocation rejection leaves 96 valid PTEs in the live VA after backing drops. Resolve mapping retirement, TLB ownership and local scheduler backing, then the physical paired service submission, response and completion path before attempting custom hardware. The 2472 timeout is unresolved. Avoid reissuing the failed hot update.
+
+---
+
+## 2026-12-18 05:08:35 UTC • VFIO stock idle local VRAM provider and exported paging descriptor flags 579b
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 05:00:36 UTC • VFIO stock active engine selection and paired Rust replay 579a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two direct and copy D3D12 readbacks, bracketed by two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:57:25 UTC • VFIO stock idle Rust startup and scheduler mapping correlation 578d
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:56:56 UTC • VFIO stock idle Rust startup and scheduler mapping correlation 578c
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 4320c11fc7b9234c6cd01fd41dde36d29064cf79 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:55 UTC • S05 startup message encoder validated offline
+
+Parent 63152c004a96eb7c680dfab96371996a4884355d. Guest on the stock 621.01 software-scheduler reference boot 20261217-224035 with temporary HwSchMode 1 pending restoration to absent. No custom driver load. Do not retry the 2472 live switch. 578ba matched resident stock PB and GP for graphics and one copy channel. The active copy ring did not retain the startup packet. Old encoder red on all three isolated inputs. New core passed 10,818 stock PE comparisons and p578b Windows gates 6/6, 223 core, 11 replay, 204 miniport tests, largest frame 952. This checkpoint has no live custom parity claim.
+
+Next verify scheduler allocation mode, shared and process-specific mappings, 5080 software owner and group lifecycle before using the program in the miniport. Distinguish ordinary V20 from pending indexed notification. Preserve the paired replay gates and compare actual callback output. The 2472 timeout has no proven fix yet. See parity.md §8 for limits. Continue the mission in goal-prompt.md including matched MTT runs on Eric after stability.
+
+---
+
+## 2026-12-18 04:46:18 UTC • VFIO stock idle resident startup packet correlation 578b
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 63152c004a96eb7c680dfab96371996a4884355d clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:43:53 UTC • VFIO stock idle object programming, descriptor address and register provider offsets 578a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 63152c004a96eb7c680dfab96371996a4884355d clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:41 UTC • Local channel binding and engine selection
+
+Base d864291ea03b47d1c3dcbc8d482c56d125d476e1. This revision implements local 906F0101 on owned channel children and the unpartitioned group and channel engine gates. Discovery preserves failure and duplicate information separately from WDDM selection. 14,856 isolated PE comparisons passed. Fresh Windows 6/6, 216 core, 11 replay, 204 release miniport, 952-byte maximum frame. Discarded the earlier stale run of 208 core tests. Rebuild from fresh Cargo outputs after any guest clock rollback. SYS SHA-256 3f25c04b15d454c3b637019c361394a37a4f855e7c0e3eed8cb2261ce1555562 was compiled only.
+
+Stock remains active on VFIO boot 20261217-224035 with diagnostic HwSchMode=1, pending restoration to absent. See parity.md §8 entries 576a through 577 for live routing and software scheduling observations. No custom rerun of 2472. The 84-byte packet is missing. Its operation is unknown. The timing failure remains open.
+
+Next connect the local binding results to 140E4C840 programming and the real shared semaphore mappings, including 5080 lifetime. Confirm 140B9AE80 token source and registration, ordering of mutually exclusive scheduling controls, adapter queries and physical ownership. A matching isolated packet cannot substitute for the live submission and completion experiment.
+
+---
+
+## 2026-12-18 04:30:23 UTC • VFIO stock idle FIFO callback-bounded latency provider verification 577d
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:29:46 UTC • VFIO stock idle FIFO type 3 association and capability check 577c
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:25:35 UTC • VFIO stock idle FIFO ownership and runlist provider selection 577b
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:23:54 UTC • VFIO stock idle host RM class, engine and remap validation 577a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. One bounded idle observation, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:14:23 UTC • VFIO stock dual Rust replay with independent admission and class selection checks 576a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:12:18 UTC • VFIO stock dual Rust replay and binding and allocation timing 575a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main d864291ea03b47d1c3dcbc8d482c56d125d476e1 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 04:11 UTC • Paired secondary replay
+
+0e312f1 predecessor. Primary 573a 18 paired packets and 1,387 flushes agree, one provisional fill mismatch retained. 574a software runs on 0e312f1 included 260 separately predicted service DWORDs with zero differences and both bind aliases checked. See parity.md. 575 core isolated service writer and replay match 4,608 offline PE cases, Windows 6/6. No live custom loading. Boot 20261217-224035 621.01 software scheduler guest only, original HwSchMode absent pending restoration. Next run both Rust replays with independent queue aliases, inspect 906F0101 object bindings, take separate earlier and delayed allocation observations. 2472 remains open. Implement the owners and service protocol before issuing coupled waits.
+
+---
+
+## 2026-12-18 04:02:49 UTC • VFIO stock secondary wire and delayed allocation check 574a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 0e312f1b012402585e6941a37b0ad553d70c0532 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:59:49 UTC • VFIO stock paired primary replay and secondary discovery 573a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 0e312f1b012402585e6941a37b0ad553d70c0532 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:58 UTC • Software stock reference, primary paired synchronization
+
+479213c predecessor. 573 primary message generator and consumed-marker projection. First Windows validation 6/6, 204 release miniport and ten replay tests, largest frame 952. Differential for release-allocation state 4 matched 3,200 PE cases with synthetic inputs. See parity.md 570..573 and REA 665..667. Software scheduler 621.01 boot 20261217-224035, HwSchMode temporarily set to 1. Restore original absent override after the software diagnostics and verify dxdiag Enabled True before any benchmark. No custom installation. The 2472 timeout remains open. Keep Audiosrv disabled. Next run direct/copy active and idle controls with both primary and secondary observations. Verify counter changes independently, private state, service tokens, engine, membership and ring ownership before integrating KMD. No isolated waits without the cooperating queue.
+
+---
+
+## 2026-12-18 03:49:39 UTC • VFIO stock metadata, semaphore and token diagnostic 572a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 479213c0375939a3cd23c36b562785dd588fbc30 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:44:33 UTC • VFIO stock 96-byte and admission diagnostic 571a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 479213c0375939a3cd23c36b562785dd588fbc30 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:41:50 UTC • VFIO stock software scheduler comparison 570a
+
+Boot 20261217-224035. 621.01 image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Verified Windows main 479213c0375939a3cd23c36b562785dd588fbc30 clean validation 6/6, 204 release tests. Confirmed software scheduler reference with the temporary guest-only HwSchMode override, pending restore. Two bounded D3D12 direct/copy readbacks and two idle controls, read-only queue, method and input comparison. Fresh mapping discovery after reboot. Ephemeral pipe, aggregate and relative differences only. Health guard before and after each observation. No performance measurement or driver changes.
+
+---
+
+## 2026-12-18 03:40:18 UTC • 570 SET guest scheduling comparison
+
+Verified main 479213c0375939a3cd23c36b562785dd588fbc30, Windows clean 6/6, 204 miniport tests. Stock 621.01 SYS 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 on boot 20261217-173008, no alerts. Temporary Windows VM HwSchMode setting 1 for a separate software scheduler reference, originally absent. SET. Registration marker C:\Temp\lab_pair_sched_restore.json, restore by removing only this override with lab_schedpair -Restore and normal guest reboot. Test timeouts 120 seconds boot and 65 seconds dxdiag. Verify identity, MTT 1080p, audio stopped and disabled, no new alerts and effective scheduling. No custom install or performance comparison.
+
+---
+
+## 2026-12-18 03:38 UTC • C09b queued process invalidate, offline
+
+Base b83e45daeceae21b506a8f7526a3235f564838b9. The GB202 miniport now uses the installed external PD4 and its own CE aperture after verifying RAMIN, separately selecting the registered target and system channel. The 88-byte method stays in order through submission. Two independently varied factory comparisons of 1,920 synthetic sequences each matched 621.01, including all short returns and DMA bytes. Separate zero destination negative controls are logged in parity.md. Host and Windows release callbacks 204 each, validation 6/6, largest frame 952 bytes.
+
+Keep 621.01 on the guest. No custom binary loaded. The 2472 timeout remains open. Do not retry that hot switch. Next compare the real miniport's deferred scheduler messages to stock. Resolve descriptor reservations, initial object and semaphore ownership, PDB lifetime before SetRoot and the still missing allocated UpdatePageTable effects. The observed standard NVIDIA-owned local directory and this port's coherent external wrapper have distinct origins. No new capability advertised.
+
+---
+
+## 2026-12-18 02:56:33 UTC • VFIO stock root comparison 568a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean b83e45daeceae21b506a8f7526a3235f564838b9 passed all six validation gates, 201 miniport tests. Count bank 0 creation markers, independently sample owned update and fill kind fields, read 621.01 event bank metadata, replay independently joined DDI paging inputs using type 3 and keep post-build conditional fill comparisons separate, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:52:00 UTC • VFIO stock root comparison 567a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean b83e45daeceae21b506a8f7526a3235f564838b9 passed all six validation gates, 201 miniport tests. Read 621.01 event bank metadata, replay independently joined DDI paging inputs using type 3 and keep post-build conditional fill comparisons separate, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:50 UTC • Separate source operands from observed methods
+Base 4d5850de70357076a6a9678364c5dc119fa12bfd. Added type 3 request replay to compare_paging and verified its response and mutation tests, 8/8 on both systems. A changed root is now detected when the process root was observed separately. Miniport release tests 201 on each OS and Windows validation 6/6. Next bracket live table, flush and fill inputs and compare emitted methods using the new mode. No custom install. The 2472 timeout and RM/CE integration remain open.
+
+---
+
+## 2026-12-18 02:44 UTC • Validate the paging comparator
+Base 350029344e08363c87d196f20a5abf65aa296f16. Explicit example testing exposed the replay source rejecting the newly tracked table extent. Replaced the unreachable callback and checked actual tracking. Gate 4 now includes this target. Passed host and Windows 4/4 comparator tests, 201 miniport tests and Windows 6/6. No hardware switch. Next use independent input operands for ordered flush, table and fill replay. Resolve per-process directory provenance and tracking storage before activating CE flush in the supported hardware profile.
+
+---
+
+## 2026-12-18 02:42 UTC • Local physical UpdatePageTable dispatch
+Base 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545. Windows guest remains on stock 621.01. 564a linked stock diagnostics to GP work by CPU and GPU interval, owner and QPC. See parity.md for exact coverage and limits. Reproduced the 0/0/84 miniport construction in CPU mode with an explicitly registered process, and a rejected physical update. Stock PE offline returned 0/88/84 CPU and 192/88/84 physical with retained roots and tracking storage. Physical branch now produces 192/0/84 in the miniport fixture. No evidence that the missing 2472 bytes represented that sequence.
+Windows validation 6/6 and 201 release miniport tests on each OS. Compared 1,540 synthetic stock calls to the callback including partial progress, 179,504 DMA bytes matched. No new driver installed. Next establish retained process and tracking storage before CE flush publication, implement allocated and auxiliary table paths, compare submission and completion. Avoid the 2472 hot switch. Keep real Windows measurements separate from offline comparisons.
+
+---
+
+## 2026-12-18 02:22:16 UTC • VFIO stock root comparison 564a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:20:40 UTC • VFIO stock root comparison 563a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:16:57 UTC • VFIO stock root comparison 562a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:13:28 UTC • VFIO stock root comparison 561b
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:12:32 UTC • VFIO stock root comparison 561a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:10:41 UTC • VFIO stock root comparison 560a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean 0b45b8919c3bd0c2dfe49a5410e5f97e783e2545 passed all six validation gates, 199 miniport tests. Read 621.01 event bank metadata, count DDI paging inputs, and compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 02:09 UTC • private 00801809 query
+
+Based on dec0deb31fa297da110daac98bb0f2077f213bec. Windows 6/6, release miniport 199 tests on each host. 3,072 offline stock directory controls matched at the prepared-memory boundary (638,976 bytes), 828 association regressions matched. Scope and REA paths in parity.md C09b. Stock driver still running, boot 20261217-173008. Active 559a, 138 strict command groups with 92 invalidates and 45 conditional root matches. Next verify event bank 3 on the stock guest for independent target identity and correlate with paired DMA spans. Finish actual preparation, backing and mapping, ordered physical WDDM DMA and registered-channel delivery before retesting a custom bind. Earlier 2472 paging timeout remains unexplained. No hot install or x-no-mmap retry. Keep games under Eric.
+
+---
+
+## 2026-12-18 02:04:56 UTC • VFIO stock root comparison 559a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:58:04 UTC • VFIO stock root comparison 558a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:55:35 UTC • VFIO stock root comparison 557a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:54:03 UTC • VFIO stock root comparison 556a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:51:04 UTC • VFIO stock root comparison 555a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:49:38 UTC • VFIO stock root comparison 554a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:46:13 UTC • VFIO stock root comparison 553a
+
+Boot 20261217-173008, stock NVIDIA 621.01. Clean dec0deb31fa297da110daac98bb0f2077f213bec passed all six validation gates, 199 miniport tests. Compare passive retained process and descriptor ownership before and after bounded idle and D3D12 windows against the registered channel root, aperture and CPU-built paging traffic. No driver switch or memory writes. Discard inconsistent samples and stop on a health change.
+
+---
+
+## 2026-12-18 01:43 UTC • Private process RM messages after 58b81398731db668803ce5b747d31db620beb596
+
+Guest remains healthy stock 621.01, boot 20261217-173008. VFIO 550a paired D3D12 windows matched the offline replay for 50 strict descriptor groups, 33 groups with work bytes (three 84-byte commands). Distinguish this from live custom traffic. Open 545a and 2472. No hot install of 2472, VFIO reset or x-no-mmap.
+
+Fixed private Device 1812 ownership in the CPU core. Resource transport now preserves unique client rows, mutation, multi-owner synchronization and distinct unwind orders. External escapes remain separate. C09b in parity.md records synthetic before/after evidence, 828 handler and 1,896 resource-sequence cases. Windows validation passed 6/6. These operations still need real RM services before loading a new driver. Next verify 1809 Q from retained Device/90F1 backing, aperture and address translation versus live scheduler invalidations. Resolve local page-directory installation before reattempting paging. No new benchmark claims.
+
+---
+
+## 2026-12-18 01:24 UTC • Capture earlier in publication
+
+549a scored 20 owned pre-completion groups with exact counts, 8 held through method verification. Both strict and provisional streams matched. 550a uses the same stronger and same provisional rules against clean 58b81398731db668803ce5b747d31db620beb596 (6/6), same 173008 stock-only guest conditions. Prioritize the active record over historical linkage and omit an extra decode. Test G+22F0 format selector, shifts and default page through the verified driver structures, normalized counts only. No guest driver change. Recheck control and reader health.
+
+---
+
+## 2026-12-18 01:20 UTC • Pair 549a
+
+Clean 58b81398731db668803ce5b747d31db620beb596 passed 6/6 after push. Replay comparator rebuilt and passed 3 tests. Two-stream split passed all three controls, including injected differences confined to each set. Standard stock-only D3D12 readback pair and idle controls, active NVIDIA 621.01, boot 173008, audio disabled, normal VFIO and MTT 1080p. Test 549a adds separate pre-completion owner comparisons, observed high/cleanup cursors and VA backing predicates. No raw packets persisted. No install. Fail on an observer overrun or health alert.
+
+---
+
+## 2026-12-18 01:18 UTC • Report every completed submission
+
+On d9be242 the miniport emitted only 55 for a two-record window 49 and 55. Emulated 621.01 emitted both with both private references live. The change separates high processing from DPC-level cleanup and publishes the individual packets inside synchronization. Independent channel observation, stale channel, failed entry, post-callback error and coalesced DPC cases tested. 1,920 reference windows matched. Host and guest release miniports 199/199, 6/6 Windows validation. No monitored command was sent to the custom driver on hardware. Stock 621.01, 173008 boot remains the live reference.
+
+Continue the differential at the physical lane, with strict active lifetime cohorts. Investigate the 545a provisional descriptor mismatch and the separate missing activation chain. Current virtual submission still uses the generic suffix and per-channel completion sample for actual hardware. Keep the registered stock lane out of the live path until its backing and completion source are proven. A fix to reporting finished records cannot move a stuck GPU. No 2472 hot rebind.
+
+---
+
+## 2026-12-18 01:03 UTC • Process activation and capture ownership
+
+Typed RM activation, discovery and separate withdrawal are covered by 960 emulated transactions, packet and failure-boundary regressions, host and Windows 195/195 release miniport tests and 6/6 validation. These functions require the RM namespace, so they have not replaced Windows-only registration in the live miniport. No new driver installed. Stock 621.01 MTT 1080p boot 173008 remains healthy.
+
+547a matched 1,003 provisional scheduler replays but only 61 groups were still held before the completion stamp. Two torn copy observations were identified and excluded. The earlier 545a first-work difference remains unattributed. Continue lifetime-sensitive comparison and CM/RM owner integration. REA 140E40576 clears the private pointer during cleanup after reporting. The live port still combines phases and reports a last fence. Confirm reporting gates and failure behavior before changing it. No hot rebind of 2472.
+
+---
+
+## 2026-12-18 01:00 UTC • Capture lifetime cohorts
+
+546a rejected an overrun, no guest errors or alerts. Try 547a stock-only as in the preceding entry against 325b947afdd222788b6b1a34351f7a90df24738e (clean 6/6). Defer normalized difference reporting until after capture. Compare completion stamps and retained pointers, acknowledge P+39C continuation. No timing limit relaxed. Abort and inspect any gaps.
+
+---
+
+## 2026-12-18 00:57 UTC • Attribute 545a differences
+
+Run 546a, two idle windows and paired stock-only D3D12 readbacks, against the clean 325b947afdd222788b6b1a34351f7a90df24738e replay (verifygate539 6/6). Same stock 621.01, boot 173008, audio disabled, normal VFIO, 1080p MTT. Bound each passive read, verify health, record P+39C vs R+1D0 relation and normalized copy/descriptor differences only, retain different generations as suspect. Observer self-tests passed. No custom driver switch. Fail comparison after checking health and both bookends.
+
+---
+
+## 2026-12-18 00:51 UTC • Identify process RM owners
+
+543a matched the 90F1 handle derivation and auxiliary resources across all 1,060 active observations. The next passive pairing on the same 325b947afdd222788b6b1a34351f7a90df24738e stock 621.01 baseline checks E.v18 and the two process RM handle sets using normalized code offsets and aggregate equality predicates. Continue to keep raw owner identifiers private and reject unstable data.
+
+---
+
+## 2026-12-18 00:45 UTC • Verify activation fields
+
+542a returned four full matches including exact eight-byte payloads and statuses. Explicit cleanup succeeded. Current 325b947afdd222788b6b1a34351f7a90df24738e, clean 6/6. Stock 621.01 boot 20261217-173008. Bounded 543a passive pairing extends 540a with capability-bank, 90F1 ownership and allocation-bound predicates, never recording individual handles or addresses. No driver switch or raw traffic storage.
+
+---
+
+## 2026-12-18 00:42 UTC • Revised paired reader
+
+541a ended during local setup because the test decoder got a payload instead of a header. Zero control comparisons and no explicit free on process exit, guest health verified. Reader 542 SHA-256 DE27A1064F5AD12AFAF81620A15473B36ACFB197320469AC9399C7EED932EE46 fixed the local decode, handles setup failure through cleanup and passed its Windows offline preflight. Repeat the bounded four read-only Device pairs with this reader. Same 325b947afdd222788b6b1a34351f7a90df24738e gate, same stock driver and boot. No custom bind.
+
+---
+
+## 2026-12-18 00:41 UTC • Paired Device test
+
+Confirmed 325b947afdd222788b6b1a34351f7a90df24738e on main and clean Windows 6/6. Use the bounded stock test and reader described below on 20261217-173008. Read-only Device query, own RM handles, four patterns, actual guest CPUID, offline PCI predicates from 540a. No custom driver bind. Compare the entire eight-byte reply and status.
+
+---
+
+## 2026-12-18 00:41 UTC • Classification and startup fields
+
+Stock 621.01, boot 20261217-173008, healthy after 540a. No driver switch. Validation based on 6a54f66 plus Device classification and startup identity changes passed 6/6 and 195 miniport tests on each system. Confirm the pushed revision and clean gate before pairing the four 00800289h controls with the new offline server using stock-observed role and PCI classification inputs and fresh guest CPUID. Reader SHA-256 D9FA523A5A9C0A231C6B3B99996BB5CD288A3CF4E8804AAE15E3F7EAFEBD0D92.
+
+The extra reservation is zero on stock, exactly 512 MiB at system VA 512 MiB and 4 GiB at ordinary VA 4 GiB. Continue comparing registration, dedicated channel +390/158/2C8 and GP invalidation ownership at message level. Build 2472's paging timeout is unresolved. Do not retry its hot bind or disable QEMU memory mappings.
+
+---
+
+## 2026-12-18 00:31 UTC • Physical address reservations
+
+538a recovered full active evidence. Next 540a repeats those two stock readback windows and idle bookends with A+3C90, system and ordinary interval classification, G+E5A presence and P+54 selector. Only aggregate comparisons. Same stock 621.01 and validated checkout 6a54f666756dce2773293bd1dd0981618e85c748. Host-side red tests for the next change remain offline. No change to the installed driver.
+
+---
+
+## 2026-12-18 00:24 UTC • Registration sampling
+
+537a did not keep up after adding per-message monitor translations. Stock 621.01 verified healthy, same boot and same validated 6a54f666756dce2773293bd1dd0981618e85c748. Retry the bounded passive pairing with registration-scoped translations, per-message owner and tuple checks. Continue to reject overruns and unstable evidence.
+
+---
+
+## 2026-12-18 00:23 UTC • Active role and binding verification
+
+Stock 621.01 on 20261217-173008. 6a54f666756dce2773293bd1dd0981618e85c748 passed the six gates. All four Device controls on stock replied mode 1 versus 0 in the offline port. No alerts. Repeat the bounded 535a workload with active owner rechecks, classification and range aggregates. No custom driver installation. Continue to keep raw process data and payloads out of logs.
+
+---
+
+## 2026-12-18 00:20 UTC • Device role differential
+
+Validated reference 6a54f666756dce2773293bd1dd0981618e85c748. Stock 621.01 boot 20261217-173008 remains healthy after 534a and 535a. Both confirm local role 2, +5473 set. The next bounded test issues the read-only Device 00800289h status query on a new user-owned RM client and Device and frees them, with four initial patterns. Reader SHA-256 A031D55123BEE7A45A1EBCF651E67DCC39ECDC548E141857D4955E96BF6C28D3. No writes to settings or hardware. Compare the local results against the same input buffers. Further paired controls will verify stable per-process directory and message relationships against passive snapshots.
+
+---
+
+## 2026-12-18 00:16 UTC • stock RM role and GPU message routing
+
+At 6a54f666756dce2773293bd1dd0981618e85c748 clean 6/6 on unchanged stock 621.01 boot 20261217-173008. Same tightly bounded and paired D3D12 readbacks with idle controls. Verify the registered GPU in the stock RM manager by independent instance, mask, list and dispatch checks. Sample forwarding flags before and after. No changes to the guest configuration, no undocumented writes, no install. Keep only coverage and differences, never raw memory.
+
+---
+
+## 2026-12-18 00:14 UTC • scheduler ordering and physical root ownership
+
+Parent 6ca03c0592f2c16274aac8a481e691bad0e222b1. 532b active pair verified 1,068/1,068 invalidate tuples against the registered process list, only 188 matching the channel owner. 531b both 8 KiB target boundary and all tail samples matched the live CPU mapping. No ownership changes to the guest, no health alerts. All six Windows gates and 194 miniport tests passed after the preemption and processing-order fixes. Ticket bounds, replacement and reset have independent tests.
+
+Keep the current stock 621.01 boot 20261217-173008. Establish the per-process RM Device and 90F1 creation and release sequence for 801812h, 801809h and compare it with existing 801813h. Verify PB admission, registration, lifetime and completion jointly on the mock before the next hardware attempt. The live generic path still uses per-context fences and has no registered shared paging queue. Do not switch to an incomplete build.
+
+---
+
+## 2026-12-18 00:03 UTC • physical scheduler ownership control
+
+At 6ca03c0592f2c16274aac8a481e691bad0e222b1, clean 6/6. Unchanged healthy stock 621.01, 20261217-173008. Same bounded active readbacks and idle controls as 530a. Verify the owner mapping for the 96 reserved references and inspect expected boundary and device-index patterns at the independently registered BAR1 mapping, under pre/post identity checks. Count the retained poll field, private tags, observed completion and any exclusions. Only aggregate results may survive. No change to the running driver or VM configuration.
+
+---
+
+## 2026-12-18 00:02 UTC • ordinary table packets and counted work replay
+
+Parent 3719f2331e7c7b06745487cee964d71ddaac2709, stock 621.01 boot 20261217-173008 still healthy. Windows 6/6, 194 miniport and three explicit comparator tests passed. Two matched live D3D12 windows on 530a yielded 1,049 complete scheduler comparisons, 1,039 method groups with 2,806 commands. No conditional differences. 31 scheduler groups excluded. See parity.md for inferred operands, coverage, and the separate provider and association work.
+
+Next keep stock healthy. Establish address-space registration and lifetime of the reserved 8 KiB allocation, tracking PB, pending record, and semaphore CPU/BAR1 mapping. 140E259AB resolves the previously unexplained R+40 transitions. Verify producer to retirement against scheduled and device-facing message traces. The new table/flush types have no live caller yet. The port still requires proper hardware submission before the next cold install. Do not repeat the 2472 hot bind or alternate QEMU BAR mapping. No new games or speed claims.
+
+---
+
+## 2026-12-18 00:00 UTC • compare stock work commands
+
+Reference 3719f2331e7c7b06745487cee964d71ddaac2709 validated 6/6. Same stock boot 20261217-173008, SHA-256 3f8d33495cabeb2fa11ebdcf0b12705e9ccfb4e53005324bcd86e9dea8ba2ab4, passive matched D3D12 controls as below. Compare non-content work fields through in-memory mock using observed private table, zero-pattern fill alternatives and independent synchronization counters. Check the reserved target and provider flags. Retain aggregate coverage and differences only. No driver install or configuration change. Investigate instability before continuing.
+
+---
+
+## 2026-12-17 23:37 UTC • scheduler replay and staged range selection
+
+Main baseline 6c23494a862e06850572ba5c070a79bf5a5afa9d. This milestone adds the core encoder and a read-only comparator. Windows six gates, 194 miniport tests and explicit comparator mutation test passed. Stock 621.01 only remains installed on boot 20261217-173008. Same image and workload digests as below. No PnP change or guest alerts.
+
+First fully covered run used the record boundaries and private table to predict the PB and GP messages. 541/541 groups, 54,997 slots, 15,148 scheduling DWORDs, no differences. Repeated 536/539, 54,496 slots and 15,008 DWORDs. Three private tables had already been recycled. See parity.md C11/Y13 for the separate cohorts, excluded fields and prior failures. The ordinary CAB5 manager on this boot has vtable 140E9FB48. The scheduler's actual production issue path remains open. The 2472 timeout has not been cleared.
+
+Next, keep the healthy stock installation. Verify mode-2 stage/copy/fill, ordered sync and process-specific invalidation against the pinned 621.01 routines, then compare live measured methods independently. Verify 00801809h root ownership, record +40h, channel registration, preemption, credit refresh, actual semaphore retirement and teardown before driver activation. Use the same bounded passive observation and two readback controls as below, retaining counts and differences alone. No host or PCI reset, no x-no-mmap and no repeat hot switch. No games until safe.
+
+---
+
+## 2026-12-17 22:50 UTC • actual stock paging channel bound on the RTX 5090
+
+Validated and pushed 2e7c55378c169176f4e05d8c1fbde6493bc81f13. Boot 20261217-173008, original mappings, stock image 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Two correct readbacks, identical scheduler histograms, measured change in stock CE commands. All 161 complete groups matched addresses, tickets and endings after translating the GP and PB mappings. Confirmed D+168, the preferred CAB5 role at node 12 of 17, actual GP count 16384, 96 reserved entries, and the alternate credit sentinel. See S03/Y13 in parity.md for the active profile and limits. The four CPU targets are within BAR1. No observation of completion yet.
+
+Next, keep stock active. Before reads, verify the allocation and CPU reader in 621.01, exact page mapping, descriptor bounds, health and boot. Limit any device-memory samples to aligned 32-bit semaphore values at the REA-proven offsets. Revalidate identities and stop on ambiguity. Compare idle and repeated D3D12 control SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3. Trace GP addresses, publication, tracking, final and preemption separately. Retain counts and differences only. Classify dropped records and wrap. No GPU writes by observer, no configuration changes, no new PnP switch or games. Do not use an observed count as a production constant.
+
+---
+
+## 2026-12-17 22:35 UTC • distinguish resident messages from changed submissions
+
+4ca8495fb20fe5292a383ad72e9c9f76e34dd1eb passed all gates. Normal stock boot 20261217-173008, nvlddmkm 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. The two NVML queries returned 3. Two idle reads found 16 pages of matching method sequences, static on both scans. See W02. Next use the same validated workload and original mappings to identify changes on these pages, ticket chains and candidate descriptor bindings under repeat and idle conditions. Restrict observations to structured graphics messages, keeping aggregates and differences only. Require clean health before and after. No mode change.
+
+---
+
+## 2026-12-17 22:32 UTC • compare stock at the common command boundary
+
+cde93b7cc11cb1bd9de9d2876a2b282c0e085d9e validated and pushed. Clean boot 20261217-173008, signed NVIDIA 621.01 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4 and regular VFIO mappings verified, healthy. No independently visible R620 header versus two on 2472. Next tests are bounded read-only NVML GSP mode and the same direct/copy D3D12 readback SHA256 431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3 with process-scoped ETW and passive shared-memory inspection for REA-derived GPU descriptors. Only aggregate counts, coverage and differences may persist. Require pre/post health, actual ownership before attribution and no unverified BAR reads or mapping changes. No PnP or game testing in these samples.
+
+---
+
+## 2026-12-17 22:28 UTC • stock recovery and scope of the next message comparison
+
+Validated main d3bc2952cdd417fbfae77b0838c66e7f41bfdb07. STOP all experiments with full BAR trapping. The 2472 to 621.01 transition succeeded at PnP level but adapter enumeration timed out (193/815, WinDbg dxgkrnl!DxgkEnumAdapters2Impl). The later guest emulation stop was at 621.01 RVA 89A3AF on BAR3+525C18. Guest REA confirms an aligned eight-byte structured output field in the 89A280 family followed by larger copies. It is unsuitable for register trapping. See W02 in parity.md. Stock workload was never started. Do not attribute this to the port's original 141/116 incidents.
+
+Failed VM could not resume. After managed termination and startup with the original definition, QMP confirmed x-no-mmap false. Guest boot 20261217-172405 has expected events 41/6008, stock nvlddmkm.sys SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4, no later dump and no compositor failure. MTT 1920×1080, audio off. Next, verify the six gates, image, inactive XML hash and idle desktop. Restart only Windows normally with stock unchanged. Require a clean boot and fresh health checks before read-only queue discovery and the bounded D3D12 readback comparison. Reject absent or ambiguous queues. Compare independently observed message groups only. No Steam workload on nvrdptest. No 2472 hot reload.
+
+---
+
+## 2026-12-17 22:20 UTC • verified return to 621.01 for paired register comparison
+
+- Parent 824313f1a21049e8b9463a6d1ec788a477d27f3b. The recovered boot and two subsequent independent boots on 2472 completed CPU, firmware and real-channel checks. No new incident on boot 20261217-171407 with the temporary GPU-only VFIO override. Windows still runs 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. Historical 141/116 postmortem preserved. The hot installation *of 2472* must not be retried.
+- Next guarded, time-bounded return from that verified healthy package to the staged signed NVIDIA 32.0.16.2101, nv_dispi.inf SHA256 961550EE349921B5938B08E10768E4EE36BEEEEA78FE5A02BC8EAFC48529C15A, nvlddmkm.sys SHA256 3F8D33495CABEB2FA11EBDCF0B12705E9CCFB4E53005324BCD86E9DEA8BA2AB4. Check driver, kernel logs, compositor, MTT, audio, sessions, application and dump guards first. Check again before normal guest restart, interrupt on any new incident. Do not alter persistent libvirt settings, reset the bus or touch host power.
+- On verified stock boot, scan only for the validated queue geometry and capture one idle and up to four bounded identical readback controls with adapter-specific BAR0 observations and ETW. If queues are observable, follow the additional paired control with the original private in-memory reference. Preserve unobservable layers as unknown. The nonpersistent diagnostic mode must end before performance measurement. Compare repeated MMIO differences to polling and background variance. No raw transcript or screenshot.
+
+---
+
+## 2026-12-17 22:18 UTC • bound reused tokens and establish idle activity
+
+- Parent 2df68d50b7be0c7b70d361edb24fe93306f9033a. Guest-only diagnostic 20261217-171407. Verified signed 2472 unchanged, original inactive libvirt hash unchanged, no PnP or other configuration change. Same 73 pairs and 58 observed doorbells in each run, 39 using tokens from outside the newly sampled allocations. Host-side reference in volatile memory. 13 observed BAR0 offsets. Six differing count buckets represent three polled registers, each read and its prior unsatisfied access.
+- Next one 12-second idle interval and two SHA-verified direct/copy windows with the same gates. Bound the channel token by the observed C36F0108h RX tail through the FREE request TX head. Compare the FB flush and MMU invalidate counts and busy/skipped bits. Do not persist matching symbols, raw tokens or full traces. Stop on any incident. Guest RTC came up in host local time three hours ahead of guest UTC. No clock-based cross-system attribution.
+- On clean hardware only, prepare the separate stock run after these gates. No hot installation of the port. Restore ordinary VM mappings before measuring FPS.
+
+---
+
+## 2026-12-17 22:13 UTC • temporary VFIO register visibility
+
+- Parent dc3aea5b748802063c947a0ae90d2e79c2f34908. Clean guest boot 20261217-140953. Signed 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB unchanged. Correct post-restart readback. Extra adapter traffic during startup, including another 84-byte auxiliary descriptor. All channels observed, no incidents. Prior minidumps preserved.
+- Next clean guest-only shutdown and temporary diagnostic launch with the same identity, disk and devices. Libvirt override of x-no-mmap on GPU function 0 only. Original inactive XML SHA256 276d979bd11cddd8b871d415dc677a9ceef77e219fa3252f0413f2e06c712a49, target XML schema and translated device delta checked. Do not persist a change. Guest reports no hibernation or fast startup. The host VM storage hook must pass as-is. No forced reset, power cycle, security or boot policy change. If the override is unavailable, use original persistent definition.
+- Check health before any workload. Passive guest-specific KVM MMIO observation, aggregate register counts and in-memory token correlation, then one checked D3D12 control and replication if healthy. Only on healthy boot, MTT 1080p, correct image, audio disabled, no alerts, no competing session. Stop on unresponsiveness, new dumps or driver errors. No benchmarking with tracing. Return to the original VM definition by clean guest shutdown and ordinary launch before performance measurement. Do not re-install the crashing 2472 via PnP.
+
+---
+
+## 2026-12-17 22:09 UTC • postmortem complete enough for an independent boot control
+
+- Parent f7a2e9a090e6fb38925a5c6ddeb0baa20154a5ca. Healthy recovered guest control measured 50 GP slots on six channels with one proven 801813h binding. All six primary completion packets ended in 20010008h(0). All 73 RPCs paired and last marker and release values matched on all six channels. No new incidents. Hot-install failure cause remains open.
+- The old 41 and WER 1001 belong to the original 141/116 transition and are still inside the recovered boot's event interval. Keep these records and the crash dumps. After validation and checking no other active session, perform a normal Windows guest restart only, keeping oem363.inf 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB. No PnP switch, PCI reset, boot option or host change in this step.
+- Check the new boot ID, image, WHEA, driver event log, dumps, kernel alerts, MTT, audio and compositor. With all healthy, repeat one bounded checked direct/copy control with passive channel monitoring. Stop on any incident. Only after a verified boot and control consider the existing guarded return procedure to stock 32.0.16.2101 for direct message comparison. Never repeat the failing hot transition to the port as a control.
+
+---
+
+## 2026-12-17 22:07 UTC • check actual progress commands on 2472
+
+- Validated ba666b8f11e52b57540cc2f092b653121fe09eb1. Two 2472 controls on 20261217-002411 each returned correct pixels, all 73 firmware pairs and zero differences between the two Windows histograms and firmware shapes. Previous 141/116 records preserved. No new incident. Holding only normalized keys in memory.
+- Next one bounded lab_pair.exe test on unchanged oem363.inf 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB, with passive inspection limited to matched live channel allocations, their declared USERD, independently matched page-directory binding and owner-checked KMD GP/fence pages. No application buffers or full transcripts. Record gaps and aggregates. Run the normal display, signature, log and dump checks. Stop on any incident.
+- REA 140E546C0 separates ordinary completion at the 508h descriptor from earlier progress at 52Ch. Generic modern stock emits a release and two notification methods. Resolve exact branch parameters per engine. Do not extrapolate to crash or alter the KMD from generic evidence alone.
+
+---
+
+## 2026-12-17 22:02 UTC • P517 passive comparison
+
+- Parent 310fa09cbf24f4b06aefb9b82ef0c81143df5ff3. Running signed 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB remains the original package, with no image or configuration change. The first bounded control on the recovered boot passed and observed 73 paired firmware messages and 6 DMA ends. No new dump, alert or reset. The KVM MMIO tracepoint saw none of these direct-mapped GPU accesses.
+- New passive R620 observation helpers and 13 tests integrated. Windows 6/6 including 194 callbacks and existing LNK4216. Next run a two-sample bounded readback control using this commit after verification on main. Check driver, boot, MTT and health for each. Require an independently validated page table, empty start and stop, supported message framing and zero gaps. Compare only summary counts and differences. Hold a valid reference in memory for a subsequent stock control. No PnP transition or repeat of the crashing installation in this step.
+- REA now distinguishes ordinary progress, preempt request, reconciliation mappings, reservation publication and final PUT. Trace actual producer, semaphore visibility and acknowledgment independently. The 2472 crash cause is still open. TransferVirtual implementation is parked offline.
+
+---
+
+## 2026-12-17 21:52 UTC • bounded message comparison before further installs
+
+- Source base 3be85bddabfe91a05fd1b7646f3bd05a7cafae83. Pending TransferVirtual work remains offline and incomplete. The previous watcher's symmetric queue assumption excludes the ordinary stock geometry. Record only differences, coverage and health.
+- Guest rechecked on boot 20261217-002411, running signed oem363.inf 20.0.16.2472 SHA256 05894E9F516AFB905E219055C2CD6F8828C0BF8DC95239F9850D1938E8F05DAB from the 8ef090711833d03a0adbef2ad27edfbbe37b75b7 installation test. This is the reboot following the diagnosed hot transition 141/116. No newer watchdog observed. Node 0 fence 1 then node 2 paging fence 49 remain unexplained.
+- Plan on this boot only after gates and guard. Inspect passive VFIO BAR visibility and shared GSP queue geometry at idle. If verified, monitor one bounded D3D12 direct and copy readback lab_pair.exe (431A57038A08A257AECAE085F5DA5CC04AEAA38BE933709B13A078D8FBEAD6F3), with DxgKrnl counts and no raw transcript. Guard guest before and after. Stop on any new incident, timeout, reset or alert. No install, rebinding, forced reset or active driver edits in this step. This is a healthy-boot control, not a reproduction of hot startup.
+
+---
+
+## 2026-12-17 21:36 UTC · P515 · serialized paging dispatcher
+
+- Base cf13daa. Added admission, adapter and paging mutex order, separate stop count and call counters, event clearing and core stop/rollback/retry. WDDM 2.6. Missing local services still report errors. Relevant 621.01 dispatch and four private enumeration/transfer callers are documented in parity.md §8.
+- 12,288 controlled routes, 4,096 outer results, 4,096 stop attempts and 1,296 retries agreed. 194 callbacks per OS. Windows passed 6/6, maximum 904 bytes, existing LNK4216. Hardware status unchanged. No install.
+- Next address operation 8 TransferVirtual, especially retained charge, clipping with committed descriptor, and progress on short-buffer returns. Follow process and private context providers and pending interrupts. Unknown 2472 cause still requires diagnosis. Use Eric's desktop for games.
+
+---
+
+## 2026-12-17 21:26 UTC · P514 · ordinary FillVirtual and Discard
+
+- Base 1a85626. Implemented the fill surface, pattern conversion, packet lengths, independent size and extent, pass advancement and first-pass charging. Discard and final release now retire the adapter charge at their distinct lifetimes. See parity.md §8 for excluded optional services and owner providers.
+- Matched 19,200 controlled fills, 12,288 accounting cases, 4,096 ordinary discards. 191 callbacks per OS. Windows 6/6, maximum 904 bytes and existing LNK4216. No installation or hardware verification. 2472 remains open.
+- Next compare 14194AC50 dispatch, M+58 clear, counters, guard and 1419944A0 stop lifetime. Continue TransferVirtual, owner constructors and IRQ recovery. Do not assume the earlier 84-byte dump identifies the command type. Keep the guest on its existing driver pending diagnosis and use Eric's desktop for games.
+
+---
+
+## 2026-12-17 21:04 UTC · P513 · registered DPC handoff
+
+- Base 09d9022. Pending publication after NotifyInterrupt, DPC admission, activity across callback and clear before NotifyDpc now follow registered 621.01 1400BD4A0 → 140DF52C0 → 140E25280. The V48 private routine has different ordering. See parity.md §8.
+- 6,912 controlled DPC traces matched with supplied tracking and queue results. Three regressions fixed. Both hosts 186 callbacks, Windows 6/6, 904 bytes maximum, existing LNK4216. No live hardware test. Pending trigger and release do not establish real DMA completion or a fix for 2472.
+- Next verify FillVirtual and TransferVirtual, including private cursor, allocation metadata, multipass, byte budget, widths and outstanding service. Continue Y13 interrupt source, private DPC and reset analysis. Keep the guest on its existing driver pending diagnosis.
+
+---
+
+## 2026-12-17 20:56 UTC · P512 · preserve paging publication on retirement
+
+- Base 1f29017. Typed snapshots of paging sequence and callback survive private-buffer reuse. The channel observer processes and then cleans the proven prefix with manager-owned progress and resident NT events. No change to GP submission, semaphore observation, OS callback timing or completion eligibility.
+- Controlled 621.01 retirement and record-copy comparison passed 4,096 paired and 8,192 single-phase controls for the fields in parity.md §8. The two-record callback had zero event calls before the fix and three after it. Windows 6/6 and both hosts 183 callbacks. First candidate exceeded the PE stack limit. Final maximum 904 bytes after moving shared record construction out of the decoding frame. Existing LNK4216.
+- Still no hardware run. Investigate 2472 before loading another package. Continue with ISR and DPC receiver, queue and pending gates, mapped progress, event owner and service, then FillVirtual/TransferVirtual packet and per-adapter budget discrepancies. Steam runs only on Eric's interactive desktop. The console last showed only nvrdptest.
+
+---
+
+## 2026-12-17 20:42 UTC · P511 · paging packet state
+
+- Base fa824da. BuildPagingBuffer now preserves per-call deltas and manager sequence, uses independent context and reservation inputs, honors both semaphore formats and checks continuation ownership before writing. Private memory contains no raw callback or mapping addresses. Two synthetic regressions, including three signals → 84 bytes → virtual submit → rejected missing-channel cleanup, pass. The existing queue fixtures now run their fills through Build.
+- 12,288 signal calls and 2,144 architecture-setter cases match the compared fields offline. Seven new core tests and 182 callbacks on Linux and Windows. Windows 6/6, 952 maximum frame and existing LNK4216. No install, GPU probe or causal assignment to the old crash.
+- Next follow class-zero paging from 140E3A550 through 140E405C0, 140E400C0, 140E50410 and 1419329AA. Distinguish issued/observed paging sequences, tracking tickets, actual hardware channel progress and OS fences. Do not signal a synthetic completion. Continue the Fill and Transfer work in §8 including the distinct null-allocation packet, 32 MiB transfer limit and option path. Preserve the 2472 stop until supported by evidence, and use only Eric's interactive desktop for Steam.
+
+---
+
+## 2026-12-17 20:27 UTC · P510 · residency and descriptor ownership
+
+- Base 2320042. Replaced operation 15's unconditional resident flush for the bounded ordinary profile. Verified registration and eviction under a pinned backing and serialization of the retained address into a new Open destination. See parity.md §8 C10a for unsupported providers and differences. Never enable new notification flags on the strength of these tests.
+- 20,480 controlled comparisons, twelve new core tests and four miniport regressions. All 180 callback tests passed on host and Windows. Six Windows gates passed with largest stack 952 and preexisting LNK4216. No install or hardware probe.
+- Next trace the private paging builder through SubmitCommandVirtual and downstream publication. Recover the independent sequence, origin, capacity and progress fields. Test Build→Submit chains for an 84-byte fill and three signals. 2472 is still unexplained, with no proof the 84-byte request failed in either case. Retain the previous hardware stop and all crash evidence. Continue the provider and firmware audit in parallel. Use Eric's interactive session for any eventual Steam runs.
+
+---
+
+## 2026-12-17 20:02 UTC · P509 · ordinary allocation access and residency audit
+
+- Base 5473cdb. The miniport now uses the actual OS and negotiated provider versions for common selector and existing-system-memory rules. Core covers 1418D12A0, 1418D19F0, and both publication words and alignment from 1418D5260 with supplied caps and option inputs. The live path still publishes the existing subset of flags pending the missing providers.
+- Offline zero differences in 11,616 + 8,192 + 4,096 cases. Two callback regression tests failed on 5473cdb, pass here. 176 callbacks on host and Windows, 10 new core tests, 6/6 Windows gates, maximum frame 952, preexisting LNK4216. No install or GPU run.
+- Next use parity.md §8 C10a operation 15. 1419977C0 → 14199D760 and second-stage routing, additive multipass progress, address and segment lifecycle under the allocation lock, including failure and teardown. Follow G+2220 class 174E21 +8B8, 20800160h, dependent C19/C78 and the remaining V2E0 validation gates. Keep the 2472 incident stop in force until the implicated path and hardware state have been accounted for. Only use Eric's desktop for Steam tests.
+
+---
+
+## 2026-12-17 19:42 UTC · P508 · ordinary layout before placement
+
+- Base 6aa4753. See parity.md §8 C10a and W02. Implemented 621.01 1418D086F through the pre-query normalizer 1418CE5C0, action 12h request/alternate construction, page/size selection and instance arithmetic at the service boundary. Corrected the offline comparison to include 1418D12A0, and separated adapter mode from service availability.
+- Synthetic stock PE and Rust now agree on 4,096 normalized cases, two overlapping sets of 6,144 query cases and 4,096 controlled scaling cases. All prior placement cases rechecked. Eleven new tests, 174 callback tests on guest and host. Windows 6/6, largest frame 952, existing LNK4216. No live hardware change. No fabricated layout or placement response installed.
+- Next reconstruct capability bitmap A+1B8 / A+1AC and selector guards 1418D12A0, secondary 1418D19F0, and actual ordinary Create integration. Continue W02 early firmware policy and the 2472 paging diagnosis independently. Avoid assuming a stable device or presenting these synthetic results as a benchmark.
+
+---
+
+## 2026-12-17 19:19 UTC · P507 · post-query placement and retirement
+
+- Base 403acc8. Read parity.md §8 C10a and W02. Guest REA on 621.01, 1418CABB0, 141994550, 1418CDA20 and 1418D0DE4. Added an explicit action 13h provider boundary and allocation state to nv-win-core. It consumes real prior query results when supplied. No production RM callbacks installed.
+- Offline emulated stock with supplied query seeds, RM replies and storage compared to Rust. 2,048 previously differing private records now match, along with every B8h request. Another 6,144 lifecycle cases match at the provider boundary. Seven core regressions, 174 release miniport tests guest and host. Windows 6/6, largest frame 952, LNK4216 persists.
+- Next follow 1418CE5C0 and 1418D20E0 from ordinary constructor into 12h, including prebuilt layout and failure branches, page selection and mutations. Trace B1, W02 and 2472 paging incident in parallel. No fabricated placement IDs or inferred aperture sizes. No new hardware test. Keep Eric's interactive Windows desktop for Steam. Check session before use.
+
+---
+
+## 2026-12-17 18:52 UTC · CPU page-table update milestone after d94f3aa
+
+Read goal-prompt.md, AGENTS.md, parity.md §8 and perf/perf.md. The WDDM CPU writer now consumes progress and both banks, handles validity/zero precedence and GB202 attributes and protects the private fourth level. 3,840 no-allocation callbacks and 6,000 supplied-state traces match. The latter are offline and do not cover the production placement producer. 174 release callbacks on host and Windows, 9 added core tests, all Windows gates pass, stack 952 with LNK4216. Host evidence in mission/{orpage506,fx506,alloc506}.py, a506.rs, rerun506 and guest REA reports through window534 / b1534. Two defensive differences reject unimplemented GPU modes and unsupported large batches before writes.
+
+Next connect real B1 allocation state from 14015D260 / 140554D80 to the CPU writer. Follow 140307480, 1406E31F0, V1B8 and descriptor lifetime. Trace role-2 device info 224FCh/22800h onward to live class filtering. Continue GPU-ordered updates, root replacement, 2472 and recovery, W02 readiness and the broad sweep. No package installed. Keep the previous crash constraints and validation rules. The last guest console check showed only nvrdptest, use Eric's interactive session for games. No benchmark or TDR clearance here.
+
+---
+
+## Identity / W02 · physical instance versus device membership
+
+Based on d1f8eae. The active-device mask now comes from device membership. The Windows path keeps an E0h nonpaged owner across probe, attachment and release, and withdraws it on early failure. With an allocation failure the port propagates 51h without publishing. See parity §8 for the deliberate safety difference. Synthetic 8,960 five-query snapshots and 8,192 paired ID-information replies match stock. P504 still matches. 171 release miniport tests on the host and guest. Six Windows validation gates passed. No hardware run.
+
+Next resolve real client and GPU activity providers for 202h/205h, role-dependent child enablement and class publication from the verified per-adapter inventory. Current single-board inputs are from the previous measurement, not proof of the live transient flags. Linked groups remain open. Continue investigating the 2472 timeout and firmware ownership before binding a new kernel package.
+
+---
+
+## Identity / S06 · wire queries and WDDM registration
+
+Based on 815c309. The miniport uses the full PCI key, separates instance ownership from manager readiness and routes both GID consumers and the adapter-private query to the negotiated client UUID. A partial response cannot publish. Controls 215h, 216h and 289h validate ordinary IDs against the appropriate owner using nonpaged snapshots. Host and Windows release callbacks 170/170, guest validation 6/6, largest frame 952. Synthetic identity matrices match 24,192 stage samples, 252 manager replies, 2,880 UUID replies and 6,120 list validations. Independent tests cover malformed replies and pool balance. No live run.
+
+Next check 204h and 202h/205h against actual device-group lifetime. Confirm 140112450, 1400F6E10, 1401A3AD0 and outer retry before extending pending registration beyond the current startup attempt. Resolve indexed UUID, local RM, phase-specific status writes, context denial, shared class publication and hardware policy. Continue the 2472 TDR and DMA investigation before another bind. Results above are synthetic. Keep gameplay on Eric's MTT console.
+
+---
+
+## W02 / A · GB202 RM inventory and phase lists
+
+Based on 8d3bb8e. New gpu/inventory reproduces the 198 request schedule, 134 eligible instances, 120 entries per phase, 193 registrations and 189 initially active pairs. See parity.md §8 for matching synthetic runs, including 7,754 query, suppression and mutation cases. Host and guest callback tests 165/165. Windows validation 6/6. No hardware run. Next connect actual storage, child constructors and cleanup, filter inputs and the shared RM and KMT class publication. Pay attention to F48 being separate from F10, invalidation at 28D8 and suppression on the first lookup. OBJFUSE alone among nine reviewed constructors takes role before architecture. Keep the 2472 TDR hold until the root cause and recovery path are established.
+
+---
+
+## W02 · firmware file acquisition and ownership
+
+On top of ec1b7a5. FirmwareResources::acquire reproduces the driver-relative directory, separate role inputs, conditional log and 0/2 strict-versus-tolerant decision. 4,480 synthetic matches, callback tests 165 on each host and Windows validation 6/6. The common synchronous reader now uses stock flags, EOF validation and zeroed buffers. No file loads on real hardware in this pass. The new three-file owner awaits binding to StartDevice. The older session still uses separate staged paths. Next continue the class-table and fuse gating audit, policy provenance, role-specific hardware initialization and the 2472 recovery work documented in parity.md §8.
+
+---
+
+## W02 · PCI identity, boot probe and firmware policy
+
+On top of 0292054. The 621.01 policy and boot descriptor are separate samples. PciIdentity uses header +2 and +2E. The ordinary constructor now samples offset 4 and conditional 8F020h and retains the probe. The current live GSP entry still uses family dispatch pending file owners, platform evidence and local RM dispatch. Do not substitute a skipped client call for successful initialization. See parity.md §8 for the 38,144 synthetic comparisons, 162 callbacks per platform and 6/6 validation. Next verify driver-relative primary, raw ucode and log acquisition, then 14011FCD0 and second-stage child bring-up. Continue the 2472 pre-workload TDR investigation before hardware testing. No driver reload or hardware result at this checkpoint.
+
+---
+
+## 2026-12-17 · terminal startup failure and reset removal
+
+Removed unsupported automatic PCI resets, BAR1 test write and forced mode change. The Blackwell2 live boot path no longer publishes after a failed attempt. Verified both primary and alternate status paths and the marked-object exception in synthetic replay. 162 miniport tests on each host, Windows 6/6, largest stack 952, existing LNK4216. No deployment.
+
+Next establish the actual GB202 role and firmware policy (see parity §8), replace the legacy WPR2 preflight, check the marked-object producers and complete DMA ownership through Stop, Remove and recovery. Reads returning all ones and a halt bit still require work. No hot rebind. The 2472 crash, full sweep, physical traffic and game campaign remain open.
+
+---
+
+## 2026-12-17 · GB202 register and KGSP attempt logic
+
+Added the zero-aperture GB202 read path and per-attempt controller in the portable core. Matched 12,744 synthetic stock replays of selected calls, outcomes and mutations. Windows 6/6, largest stack 952, existing LNK4216, 160 miniport tests on Windows and Linux. No deployment.
+
+Next remove unsupported resets and BAR1 probe, enforce terminal GSP failure through the WDDM boundary and establish safe retention of DMA after failure. Resolve mapping, mode and recovery providers before enabling new live accesses. See parity.md §8. Boot postprocessing, full DMA, registry, PCI, transport, hang 2472 and all validation on the card remain open. Avoid a hot rebind.
+
+---
+
+## W02 · ordinary PCI snapshot and identity inputs, 2026-12-17
+
+AddDevice acquires BUS_INTERFACE_STANDARD and RemoveDevice drops the reference. StartDevice obtains a separate 256-byte snapshot via the WDK property and PnP path. Hardware startup now passes the complete location to the GSP encoder and derives the integer ID separately. No PCI header writes. Verified 1,496 synthetic acquisition cases and 7,168 ID/location derivations, 160 miniport tests on both hosts, Windows 6/6 and largest frame 952, LNK4216. No live deployment. Manager-wide registration, valid zero, reset, command ownership, and GSP state still open.
+
+Priority safety finding from dispatch emulation: for 41h role 1, S+868 is 140958E40. The existing stale-WPR check uses another architecture's comparison and two unsupported reset attempts. Resolve the 88A828h request path and its two predicates, 1401ABBC0 and 1401B6D90 outcomes, GSP shutdown and DMA ownership before loading. No reset or rebind. Keep 2472 investigation active. Continue the registry + PCI + DMA producer integration and full mission in parity §8.
+
+---
+
+## W02 · startup registry sources, 2026-12-17
+
+DriverEntry publishes an owned copy of the service path. The new dxgk::boot_registry::Provider resolves the adapter path and PDO at PASSIVE_LEVEL, supports registry::prepare and reads tag 0060h. 1,320 simulated provisioning lookups and 156 path cases agreed, 156 release miniport tests on both hosts. Windows validation 6/6 with the existing DriverEntry export warning. No deployment.
+
+Next implement the two bus-interface lifetimes and startup PCI snapshot. Use 1419375D0, 1418C3480, 141936B20, 141937590 and parity §8. The OS owns command/header writes. Trace the dispatch and optional fields for GSP_INIT, including 140170A80 before the GB202 92000h mirror. Integrate the registry and machine producers at the preparation point after confirming caller synchronization and lifetime. The unverified reset attempts, W02 DMA backing and 2472 investigation still precede hardware rollout.
+
+---
+
+## W02 · registry materialization, 2026-12-17
+
+The portable registry builder takes typed Windows roots, Zw query responses and owned scratch/table allocations. It agrees on 2,392 emulations of 1400F1B90 including the 40h churn path, failure order, output and all sampled resource lifetimes. Six new tests, Windows 6/6, 151 miniport tests on both systems. This remains offline. No boot or performance claim.
+
+Next wire PASSIVE_LEVEL registry and PCI providers to the new request writer. Follow the 140122B80 discovery and 140170A80 interception paths before trusting an identity value or BAR flag. Resolve DriverEntry service path lifetime, the host and optional state, GSP attempt lifetimes, W02 scatter backing and PCI reset issues. See parity §8 for evidence. Do not redeploy the 2472 failure path blindly. Use Eric’s interactive session for later Steam runs.
+
+---
+
+## W02 · R620 GSP_INIT writer, 2026-12-17
+
+Following 016c05c, gsp_boot::request covers the 621.01 request-side encoder with a caller-supplied materialized registry table. 13,136/13,136 synthetic differential cases match, including all outputs, statuses and capacity boundaries tested. Six added core tests. 151 release callback tests each host, Windows 6/6, maximum frame 952, outstanding LNK4216. No deployment.
+
+Next connect the registry-table producer, OS, address and PCI sources to the actual request and remove the old projection. 1400F1B90 sizes then recounts and fills, 1401B74A7 allocates a distinct 2000h-QWORD request. Do not mistake the zero-entry writer case for successful empty table materialization. Track PCI Command ownership, power P06, DMA backing and the 2472 crash independently. The full goal and prior precautions remain active.
+
+---
+
+## W02 · device information ownership and BAR ranges, 2026-12-17
+
+After fc5e84e, StartDevice owns copies of the complete translated resource list and registry path. It decodes the first six port/memory ranges in order and maps the entire first memory range. Rollback, stop and removal free copied data before unmapping. 1,872 capture and 384 mapping simulations passed. 151 release miniport tests per host, Windows 6/6, stack 952, LNK4216. Synthetic results only.
+
+Next follow W02 GSP_INIT from the missing host records and registry table to its producer and its users. Trace the PCI location and bus interface lifetimes before changing the startup system identity. Windows owns PCI Command. Keep any simulated writes confined to tests. Two auto-reset triggers in the old GSP retry path have no demonstrated stock counterpart yet. Do not deploy or blindly retry 2472. Continue the full sweep, DMA and firmware integration, and crash investigation in parity.md.
+
+---
+
+## W02 · device model selection, 2026-12-17
+
+After 10c525b, early QAI 29 and StartDevice share a cached per-adapter choice. The independently initialized provider drives DescribeAllocation. DriverCaps, physical adapter caps, process admission and preemption now consume the adapter model. Traced PDO versus device-path policy. 5,400 startup emulations agree. Of 2,400 early cases, 190 differ above B004h until registration and dependent capabilities can be upgraded. Zero mismatches with the same interface bound. 146 release miniport tests on each OS and Windows 6/6, stack 952, LNK4216. No deployment.
+
+Next reproduce translated resource and path ownership including partial startup rollback, all groups, ports and long lists. Trace PCI ownership before changing any config access. Then connect DMA allocation, mapping and firmware lifetimes. See parity.md §8 and retain the 2472 crash investigation, cross-boot comparison, sweep and benchmark goals. No blind rebind.
+
+---
+
+## W02 · ordered global setting reads, 2026-12-17
+
+Routing policy 5e1a361 is followed by the DriverEntry and AddDevice input change. Twelve global settings now follow the traced order, including the width retry, with results checked against 648 offline emulations. Adapter configuration has a single OS version record, used by the existing private capacity calculation as well. Windows 6/6, maximum frame 952, 144 release miniport cases on both hosts. Existing LNK4216. No new hardware work.
+
+Next implement per-device negotiation, callback loading and the real backing needed by all type-one firmware descriptors. 2B85 resolves to kind 1. Guest 10.0.26300 uses PDO software-key reads. Check old builds, startup failure, restart and linked devices separately. The constructor selects 52-bit ordinary scatter bounds for GB202. Keep the direct and tracked page representations distinct. Last deployed custom image remains 2472 with unexplained 141/116. No blind retry. Preserve safety notes and the full mission below.
+
+---
+
+## W02 · Windows allocation policy, 2026-12-17
+
+The previous stage builder is d50f705. The next change adds a tested policy in kernel-wddm/src/dma/policy.rs. Five regressions and 10,652 offline stock cases pass, 144 release callbacks on both hosts, validate_all.ps1 6/6 with maximum frame 952 and existing LNK4216. No hardware run. Last real custom image remains 2472 with 141/116 under investigation. Keep the guest on its current binding. Do not infer that routing rules establish firmware startup, rendering or recovery.
+
+Continue from parity.md §8. Wire the settings and negotiated provider into a checked Windows scatter allocator with exact width, ADL and MDL interpretation, lifetimes and failure ordering. Map kernel physical objects once. Check every bound and callback version and never fall back from refused tracking. Then use real backing with the common firmware, queue, timeout and transport producers. Continue recovery, paging, traffic comparison and the complete sweep concurrently. Before a bounded hardware attempt record exact commit, package and recovery plan here and pass the full gates. Use Eric's interactive guest session for games.
+
+---
+
+## 2026-12-17 14:59 UTC · W02 scatter-capable firmware staging core
+
+Base 12b5eba. 1401B5760, 1401B4FC0 and 1401B7244 modeled in gsp_boot/radix.rs. The allocation owner must unmap before dropping, and retain the timeout backing until after its root is gone. New builder tests pass, including 873 offline comparisons with injected pages and failures. The remaining 44 null-output probes have no matching Rust input because the Rust call returns an owned buffer. Windows validation 6/6, 139 release callback tests on Windows and Linux. No deployment.
+
+Next verify OS selection, MDL vs graphics callback PFNs and the crash-source descriptor. Then connect the new builder to the KMD and correct timeout dump and optional-page ownership. The old KMD allocator and error handling are still installed in source. Keep the 2472 investigation open, stay on the guest and use Eric for Steam.
+
+---
+
+## 2026-12-17 14:45 UTC · W02 FMC and GSP startup records
+
+Base 8e75623. 1409584C0 and 1401B8A20 now share safe record writers across KMD and tests. Fresh native inputs remain limited to known mappings, ordinary descriptors and defaults. Alternate modes, policy and other optional suppliers are verified at the writer boundary only. Synthetic boot still uses a legacy RPC peer. 13,000 offline comparisons match, with four regression tests plus 139 miniport cases, Windows gates 6/6 and max stack 952. No device change.
+
+Next resolve staging failures and lifetime at 1401B1335, 1401B4FC0 and 1401B7293, then finish the RX connection and launch dependency chain. Separate WPR crash sources from GSTC and normal firmware logs. Keep investigating 2472 and avoid any unverified rebind. Use Eric for Steam.
+
+---
+
+## 2026-12-17 14:36 UTC · W02 directional queue capacities
+
+Base 9ae7491. 621.01 1406482A0, 140648960, 1401C0A20 and 14095BD50 account for command and reply geometry and the firmware-owned header. Ordinary KMD now uses 193 PTEs for the 790,528-byte allocation and distinct 63/127 cursors. R580 keeps symmetric sizing. The safe RX connection helper is tested separately pending a full launch callback trace. Do not enable unverified encrypted or enlarged transport based on the layout alone.
+
+11,813 offline queue cases match with injected dependencies. Windows validation 6/6, 139 release miniport tests on each OS. No device change or performance evidence. Next implement verified FMC/RM record producers, GSTC lifetime and the post-launch connection/command sequence. Keep the 2472 TDR investigation open. No rebind after a crash without the hardware checks. Use Eric for Steam.
+
+---
+
+## 2026-12-17 14:19 UTC · W02 shared GB202 WPR sizing and metadata
+
+Base 70a4e05. Integrated the native size path with fresh conditional usable-FB sampling, raw loader length and preserved optional fields. The shared synthetic boot helper now needs an explicit loader and WPR inputs. Replayed 24,500 synthetic cases at 1401B6230, 140957A80 and 140957F20, including mutation and address-provider order. Four new regression tests plus updated fixtures. Windows validate_all.ps1 6/6, 952-byte largest stack, LNK4216. 138 release miniport tests on each platform. The KMD still uses default settings pending the resolver and retry lifecycle.
+
+Next W02 tasks are the paired 1401B8A20/1409584C0 firmware argument encoders, actual configuration and active timer ownership, then transaction and recovery integration. The 2472 crash remains open. No hardware run since that event. Keep exact-SHA preflight, timeout and dump rules in force.
+
+---
+
+## 2026-12-17 14:08 UTC · W02 diagnostic channel and deadline selection
+
+Base 3b2524e. Added KernelFsp selector and chunk collection, keeping the primary failure independent of diagnostic errors. Explicit deadlines check local time before the supervisor, while implicit deadlines can fall back on lookup failure. The 2,600 new synthetic replays and 28,688 preceding cases match their modeled boundaries. Windows 6/6, largest stack 952 bytes, LNK4216, 138 release callback tests on both platforms. No installation or live result.
+
+Next reproduce and port the actual 140957F20 and 140957A80 heap and retry calculations and S+A54 producer. Review enablement at 140943690, then integrate with live session ownership and thread deadlines. The earlier 2472 TDR investigation, full sweep, replay and live goals remain open. Use Eric for Steam. Preserve the hardware plan and clean validation requirements below.
+
+---
+
+## 2026-12-17 13:59 UTC · W02 launch and FSP transaction core
+
+Base 76cc704. Added safe no_std launch and transport modules under gpu/gsp_boot and gpu/fsp, plus 13 regression tests. See parity.md §8 for ordered comparisons with 621.01 executing against synthetic clocks, memory and device inputs. Windows validated 6/6, 952-byte maximum stack, existing LNK4216, 138 release miniport cases on both Windows and Linux. No new hardware runs.
+
+Next, replay the 140BB5C60/140BB5930 diagnostic exchange, finish thread timer and reservation dependencies, then integrate the verified path in gsp_session and the shared transport. Keep the strict readiness, ACTIVE and post-handoff checks. The 2472 crash and recovery investigation remains open. No blind driver rebind. Use Eric's interactive session for Steam and record a new exact-SHA hardware plan before loading.
+
+---
+
+## 2026-12-17 13:28 UTC · W04 surface controls and W02 launch review
+
+Current base dda05f0. This change adds the isolated 621.01 RM surface query and ownership of the 20800A1Ch record in surface::layout. See parity.md §8. Guest Codex with REA verified the selected class and boundaries. Synthetic stock replays matched Rust for 16,000 normalization and 16,000 alignment trials, 4,096 injected controls and 22,000 full 56-byte payloads using the selected single-GPU kind service. Windows validation passed all six gates with maximum frame 952 bytes and the prior LNK4216 warning. Five new tests and 138 Windows and host release callback tests passed. No new hardware boot.
+
+Next W02 task is to replay the changing mailbox, scratch and ACTIVE sequence through 140956fa0 and identify the GB202 dependency, timeout and OS-word suppliers. Then address retry, DMA quiescence and the unresolved 2472 recovery failure before a new bounded VFIO run. Do not infer quiescence from a poll or retry predicate. W04 still needs the internal RM pair and real configuration, context flags, workspace ownership, placement and provider wiring. No new core function is a live completion claim. Continue auditing all parity rows and retain the existing physical-test precautions and game criteria. Only use Eric's interactive session for game measurements.
+
+---
+
+## 2026-12-17 12:56 UTC · WDDM allocation references and ordinary bindings
+
+Parent ed2086b0c3a33695f748ba0125f197582b32e237. See parity.md §8 for exact limits. VidMm Open now resolves the OS ID through the size/version-checked Acquire/Release pair. Each device opening retains its backing until Close or device sweep. Allocations own metadata and usage hints. Describe and Open consume the saved surface. Stock emulation with mock providers matched 1,320 batch sequences, 2,048 writer pairs and 19,446 format/Describe cases. Host and guest passed 138 callback tests and guest validation passed 6/6 with largest stack 952 bytes. These are offline results. No new installation or hardware run.
+
+Next trace action 12h and control 20801342h, the allocation page selector and the two unique token managers. Resolve all remaining special paths. Continue W02 startup and Y15 recovery investigation before any new live test after the 2472 incident. Preserve crash evidence. Log the exact validated commit and test plan here before loading. For gaming use the Eric desktop with Steam and verify the active session and MTT 1920×1080 display. Keep audio disabled.
+
+---
+
 ## S06, W01, W02 · 2026-12-17 12:21 UTC
 
 The current milestone covers process and device admission, reservations through DxgkCbReserveGpuVirtualAddress, publication lifetime, allocation admission and R620 startup. GSP_INIT matches the 64-bit ID, checks capacity and status, decodes 47 tags, selects interface versions and publishes only after success. See parity.md §8 for addresses, independent synthetic replays and open work. Windows validation 6/6, largest frame 952, 126 callback tests. No new driver load or FPS result.

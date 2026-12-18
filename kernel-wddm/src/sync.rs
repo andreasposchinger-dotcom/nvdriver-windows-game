@@ -94,35 +94,91 @@ pub struct DispatchMutex(UnsafeCell<[u64; 7]>);
 unsafe impl Sync for DispatchMutex {}
 
 impl DispatchMutex {
-    /// Initialize exactly once after allocating the adapter. The caller
+    pub const fn uninit() -> Self {
+        Self(UnsafeCell::new([0; 7]))
+    }
+
+    /// Initialize exactly once after allocating the resident object. The caller
     /// keeps the mutex resident at this address until the last release.
     pub unsafe fn init(&self) {
         unsafe { crate::nt::KeInitializeMutex(self.0.get().cast(), 0) };
     }
 
-    /// The caller must be the passive worker or a PASSIVE_LEVEL DDI in
+    /// The caller must be a passive worker or a PASSIVE_LEVEL DDI in
     /// thread context. Never acquire under the node spinlock or at DPC.
     #[must_use]
     pub unsafe fn acquire(&self) -> Option<DispatchGuard<'_>> {
+        unsafe { Self::acquire_resident(self) }
+    }
+
+    /// The caller guarantees the same passive execution conditions as
+    /// acquire(), and keeps this embedded KMUTEX at a fixed address for
+    /// the guard lifetime. Do not retain a Rust borrow of an adapter
+    /// field across callbacks that also access the adapter.
+    #[must_use]
+    pub unsafe fn acquire_resident<'a>(mutex: *const Self) -> Option<DispatchGuard<'a>> {
+        // DispatchMutex is transparent over the native KMUTEX storage.
+        let address = mutex.cast_mut().cast();
         if SpinLock::current_irql() != crate::nt::PASSIVE_LEVEL {
             return None;
         }
-        let status = unsafe {
-            crate::nt::KeWaitForSingleObject(self.0.get().cast(), 0, 0, 0, core::ptr::null())
-        };
+        let status =
+            unsafe { crate::nt::KeWaitForSingleObject(address, 0, 0, 0, core::ptr::null()) };
         // A non-alertable kernel wait has no timeout. STATUS_ABANDONED
         // transfers ownership but the former owner's work is suspect.
         if status == 0x80 {
-            unsafe { crate::nt::KeReleaseMutex(self.0.get().cast(), 0) };
+            unsafe { crate::nt::KeReleaseMutex(address, 0) };
         }
-        (status == 0).then(|| DispatchGuard(self, core::marker::PhantomData))
+        (status == 0).then(|| DispatchGuard(address, core::marker::PhantomData))
     }
 }
 
 // A KMUTEX can be released only by the acquiring thread.
-pub struct DispatchGuard<'a>(&'a DispatchMutex, core::marker::PhantomData<*mut ()>);
+pub struct DispatchGuard<'a>(
+    crate::nt::Pvoid,
+    core::marker::PhantomData<&'a DispatchMutex>,
+);
 impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
-        unsafe { crate::nt::KeReleaseMutex(self.0 .0.get().cast(), 0) };
+        unsafe { crate::nt::KeReleaseMutex(self.0, 0) };
+    }
+}
+
+// D+50 in 140e1bb40 and 140e1bf60. A queued lock cannot be used
+// interchangeably with the ordinary adapter spinlock.
+pub struct QueuedSpinLock(UnsafeCell<KSpinLock>);
+
+// SAFETY: NT serializes every access to this word as a queued lock.
+unsafe impl Sync for QueuedSpinLock {}
+
+impl QueuedSpinLock {
+    pub const fn uninit() -> Self {
+        Self(UnsafeCell::new(0))
+    }
+    /// Initialize once, after the device has reached its final address.
+    pub unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.0.get()) };
+    }
+    /// The caller provides a distinct local for every acquisition.
+    /// The borrow pins that slot until release at DISPATCH_LEVEL. The
+    /// critical section must be resident, bounded and nonblocking.
+    #[must_use]
+    pub unsafe fn acquire<'a>(
+        &'a self,
+        handle: &'a mut core::mem::MaybeUninit<crate::nt::KLockQueueHandle>,
+    ) -> QueuedGuard<'a> {
+        let ptr = handle.as_mut_ptr();
+        unsafe { crate::nt::KeAcquireInStackQueuedSpinLock(self.0.get(), ptr) };
+        QueuedGuard(ptr, core::marker::PhantomData)
+    }
+}
+
+pub struct QueuedGuard<'a>(
+    *mut crate::nt::KLockQueueHandle,
+    core::marker::PhantomData<&'a mut crate::nt::KLockQueueHandle>,
+);
+impl Drop for QueuedGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { crate::nt::KeReleaseInStackQueuedSpinLock(self.0) };
     }
 }

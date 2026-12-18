@@ -6,14 +6,22 @@ mod allocation;
 #[cfg(test)]
 mod allocation_tests;
 mod capabilities;
+pub mod channel;
 mod classes;
 mod dma;
+pub mod groups;
+mod identity;
+pub use identity::ControlStorage;
 mod packet;
+pub mod process;
 pub mod recovery;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
 mod va_tests;
+pub mod virtualization;
+#[cfg(test)]
+mod virtualization_tests;
 /// DXGKDDI_WDDMVERSION for our registered, unlinked adapter.
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
@@ -104,6 +112,9 @@ impl RmClient {
 struct RmObjectEntry {
     in_use: bool,
     depth: u8,
+    channel_cursor: channel::Cursor,
+    engine: Option<channel::Route>,
+    channel_child: Option<channel::Object>,
     h_client: u32,
     h_parent: u32,
     h_object: u32,
@@ -116,6 +127,9 @@ impl RmObjectEntry {
     const fn empty() -> Self {
         Self {
             depth: 0,
+            channel_cursor: channel::Cursor::NEW,
+            engine: None,
+            channel_child: None,
             in_use: false,
             h_client: 0,
             h_parent: 0,
@@ -137,11 +151,23 @@ pub struct RmServer {
     next_gpu_va: u64,
     vram_total: u64,
     vram_used: u64,
-    gpu_id: u32,
+    registration: identity::Registration,
+    control_storage: Option<ControlStorage>,
     clients: [RmClient; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     spaces: va::Spaces,
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
+}
+
+/// 1400f5d35..1400f5d86 and 140123200/260. Only a zero PCI *key*
+/// takes the page number of the first translated range. A domain
+/// whose low 16 bits vanish can yield the valid public ID zero.
+pub fn registered_gpu_id(key: u64, first_address: u64) -> u32 {
+    if key == 0 {
+        (first_address >> 12) as u32
+    } else {
+        (((key >> 32) as u32) << 16) | (key as u32 & 0xffff)
+    }
 }
 
 impl RmServer {
@@ -155,7 +181,8 @@ impl RmServer {
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
-            gpu_id: 0x0100,
+            registration: identity::Registration::active(0x0100),
+            control_storage: None,
             clients: [RmClient::EMPTY; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             spaces: va::Spaces::new(),
@@ -173,14 +200,98 @@ impl RmServer {
         self.next_gpu_va = GPU_VA_BASE;
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
-        self.gpu_id = 0x0100;
+        self.registration = identity::Registration::EMPTY;
     }
 
-    /// Updates the reported adapter/GPU ID (e.g. `(pci_bus << 8)` = `0x0600` on Bus 6).
+    /// Set once for the lifetime of a kernel owner, outside control dispatch.
+    pub fn set_control_storage(&mut self, storage: ControlStorage) {
+        self.control_storage = Some(storage);
+    }
+
+    /// Supply a standalone active identity for wire-only callers.
+    /// The miniport uses register_gpu to preserve the full PCI key.
     pub fn set_gpu_id(&mut self, gpu_id: u32) {
-        if gpu_id != 0 {
-            self.gpu_id = gpu_id;
+        self.registration = identity::Registration::active(gpu_id);
+    }
+
+    /// Begin a new PCI registration before starting the device. Reusing an
+    /// adapter context must never expose the previous GPU's status or UUID.
+    pub fn register_gpu(&mut self, key: u64, first_address: u64) -> Result<(), NvStatus> {
+        let next = identity::Registration::probe(key, first_address);
+        // 14010fab0 checks for a duplicate before accepting a vacant
+        // slot. This server represents the adapter's single local owner.
+        if self.registration.id == next.id || next.id == u32::MAX {
+            return Err(NvStatus(0x17));
         }
+        self.registration = next;
+        Ok(())
+    }
+
+    pub fn device_groups(&self) -> &groups::DeviceGroups {
+        &self.registration.groups
+    }
+    pub fn device_groups_mut(&mut self) -> &mut groups::DeviceGroups {
+        &mut self.registration.groups
+    }
+
+    /// Bind an object independently of the membership table and status
+    /// record. The association is retried if the group arrives later.
+    pub fn attach_instance(&mut self, instance: u32) {
+        self.registration.attach(instance);
+    }
+
+    /// Publish the per-GPU classification only for the attached instance.
+    /// Detach and replacement both discard it, including on startup failure.
+    pub fn set_virtualization(&mut self, device: virtualization::Device) {
+        if self.registration.attached() {
+            self.registration.virtualization = Some(device);
+        }
+    }
+
+    pub fn set_gpu_properties(&mut self, properties: groups::GpuProperties) {
+        self.registration.properties = properties;
+    }
+
+    pub fn attach_gpu(&mut self) {
+        self.attach_instance(0);
+    }
+
+    pub fn detach_gpu(&mut self) {
+        self.registration.detach();
+    }
+
+    pub fn complete_gpu_init(&mut self, status: NvStatus, uuid: [u8; 16]) {
+        self.registration.complete(status, uuid);
+    }
+
+    pub fn unregister_gpu(&mut self) {
+        self.registration.remove();
+    }
+
+    #[inline(never)]
+    pub fn write_private(
+        &self,
+        identity: Option<ProbedIdentity>,
+        adapter_id: u32,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        fill_umdriver_private_with_inventory(
+            identity,
+            adapter_id,
+            self.gpu_id(),
+            &self.cpu,
+            &self.engines,
+            self.system_memory_bytes,
+            out,
+        )?;
+        // 621.01 VFIO. 275h and 2080014ah raw bytes occur exactly once
+        // at this offset in the full 621.01 private reply.
+        if out.len() == UMDRIVERPRIVATE_SIZE_621 {
+            if let Some(uuid) = self.registration.uuid() {
+                out[0x15cb..0x15db].copy_from_slice(uuid);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_cpu_info(&mut self, cpu: cpu::CpuInfo) {
@@ -192,7 +303,7 @@ impl RmServer {
     }
 
     pub const fn gpu_id(&self) -> u32 {
-        self.gpu_id
+        self.registration.id
     }
 
     /// Updates total usable VRAM reported by live GSP-RM `GspStaticConfigInfo::fb_length`.
@@ -237,6 +348,17 @@ impl RmServer {
         h_new: u32,
         class_id: u32,
     ) -> Result<u32, NvStatus> {
+        self.allocate_with_input(h_root, h_parent, h_new, class_id, None)
+    }
+
+    fn allocate_with_input(
+        &mut self,
+        h_root: u32,
+        h_parent: u32,
+        h_new: u32,
+        class_id: u32,
+        input: Option<&[u8]>,
+    ) -> Result<u32, NvStatus> {
         if matches!(
             class_id,
             rm_class::NV01_ROOT | rm_class::NV01_ROOT_NON_PRIV | rm_class::NV01_ROOT_CLIENT
@@ -244,7 +366,12 @@ impl RmServer {
             return self.alloc_root(h_new);
         }
         self.check_class(h_root, h_parent, h_new, class_id)?;
-        self.alloc_reference(h_root, h_parent, h_new, class_id)
+        let index = self.insert_object(h_root, h_parent, h_new, class_id)?;
+        if let Err(status) = self.register_channel_resource(index, input) {
+            self.release_object(index);
+            return Err(status);
+        }
+        self.finish_object(index)
     }
 
     fn alloc_reference(
@@ -339,7 +466,8 @@ impl RmServer {
     }
 
     fn release_object(&mut self, index: usize) {
-        if let Some(r) = self.objects[index].va.take() {
+        if let Some(r) = self.objects[index].va {
+            // Device +1A8 remains populated through release (1408491B0).
             self.spaces.release(r);
         }
         self.objects[index] = RmObjectEntry::empty();
@@ -725,17 +853,15 @@ impl RmServer {
         let result = if capabilities::gb202(identity)
             && matches!(h.class, rm_class::NV01_DEVICE_0 | rm_class::FERMI_VASPACE_A)
         {
-            self.check_class(h.h_root, h.h_parent, h.h_new, h.class)
-                .and_then(|()| self.insert_object(h.h_root, h.h_parent, h.h_new, h.class))
-                .and_then(|index| {
-                    if let Err(error) = self.bind_va(index, params) {
-                        self.release_object(index);
-                        return Err(error);
-                    }
-                    self.finish_object(index)
-                })
+            self.alloc_va_object(h.h_root, h.h_parent, h.h_new, h.class, params)
         } else {
-            self.alloc_object(h.h_root, h.h_parent, h.h_new, h.class)
+            self.allocate_with_input(
+                h.h_root,
+                h.h_parent,
+                h.h_new,
+                h.class,
+                capabilities::gb202(identity).then_some(params),
+            )
         };
         // 1418c4af6..4bb7 preserves hRoot and hParent, including zeros.
         // The status location moves in the extended form. Never overwrite
@@ -780,13 +906,22 @@ impl RmServer {
         ) {
             return dma::control(identity, cmd, params, Some((self, h_client, h_object)));
         }
+        if cmd == channel::GET_CLASS_ENGINE_ID && capabilities::gb202(identity) {
+            return self.channel_binding(h_client, h_object, params);
+        }
         if cmd == controls::cmd::NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 {
             return self.engines.write(params);
         }
         if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
             return self.cpu.write_control(params);
         }
-        controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
+        controls::dispatch_registered(
+            identity,
+            &self.registration,
+            self.control_storage,
+            cmd,
+            params,
+        )
     }
 
     #[inline(never)]
@@ -978,7 +1113,7 @@ impl RmServer {
                 }
                 let info = CommonProcessAdapterInfo {
                     adapter_id: 1,
-                    gpu_id: 0x0100,
+                    gpu_id: self.gpu_id(),
                     chip_id,
                     wddm_version: 0x3300,
                     flags: controls::SYSTEM_FEATURES_UNLOCKED_MASK,
@@ -1167,7 +1302,7 @@ impl RmServer {
         let mut alloc_failed = false;
         let payload = &mut buf[NVL_ESC_HEADER_BYTES..];
         match hdr.escape_id {
-            esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id, buf),
+            esc_id::KMD_QUERY_RECOVERY_STATS => return self.recovery.query(self.gpu_id(), buf),
             esc_id::KMD_ADAPTER_INFO => self.handle_kmd_adapter_info(identity, payload)?,
             esc_id::KMD_GET_REGISTRY_DWORD => {
                 if payload.len() < 12 {
@@ -1376,9 +1511,9 @@ impl RmServer {
         let mut req = NvAdminEnumAdapters::decode(&buf[..NvAdminEnumAdapters::SIZE])
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         req.adapter_ids = [0; 32];
-        if req.mode == 1 {
+        if req.mode == 1 && self.registration.attached() {
             req.adapter_count = 1;
-            req.adapter_ids[0] = self.gpu_id;
+            req.adapter_ids[0] = self.gpu_id();
         } else {
             req.adapter_count = 0;
         }
@@ -1673,12 +1808,9 @@ pub fn fill_umdriver_private_with_inventory(
             }
         }
         let pci_bus = (gpu_id >> 8) & 0xff;
-        // Non-zero 16-byte GPU UUID at `+0x15cb` (`nvdxgdmal64.dll` `0x180002bdb`).
-        const DEFAULT_UUID: [u8; 16] = [
-            0xa1, 0x69, 0xf5, 0x77, 0x17, 0x2e, 0xbb, 0xb9, 0xce, 0x7b, 0xdb, 0x1b, 0x79, 0x29,
-            0xcf, 0xa2,
-        ];
-        out[0x15cb..0x15db].copy_from_slice(&DEFAULT_UUID);
+        // No stateless UUID. The live serializer uses the registered
+        // adapter's firmware identity after writing the common fields.
+        out[0x15cb..0x15db].fill(0);
         // WDDM DDI version checked at `+0x1763` by `621.01` `nvcuda64.dll` (`cmp eax, 0x2900`).
         out[0x1763..0x1767].copy_from_slice(&0x3200u32.to_le_bytes());
         out[0x18a3..0x18a7].copy_from_slice(&0u32.to_le_bytes());
@@ -1766,7 +1898,7 @@ pub fn fill_umdriver_private_with_inventory(
             out[0xbccc..0xbcd0].copy_from_slice(&(sysmem_budget as u32).to_le_bytes());
         }
         if single_gb202 {
-            write_engine_attachments(&mut out[0x1cdb..0x3df2]);
+            write_engine_attachments(&mut out[0x1cdb..0x3df2], engines);
         } else {
             // Existing compatibility profile for other architectures.
             for node_i in 0..8usize {
@@ -1913,42 +2045,122 @@ pub fn fill_wddm_ext_caps(out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// Compact software-scheduled subset. Keep the public metadata and
-/// private table keyed by the same internal ID. 621.01 0x1419440e0,
-/// 0x1419442a0 and 0x1419444d0. Public type 7 is Overlay.
+/// Current GB202 software profile. Ordinals are local to this subset.
+/// Keep role, physical source and descriptor flags together for public
+/// metadata, private attachments and RM channel creation.
+#[derive(Clone, Copy)]
 struct EngineNode {
     id: u32,
     kind: u32,
     name: &'static [u8],
+    flags: u32,
+    attachment: u32,
+    source: u8,
 }
 
-const NODES: [EngineNode; crate::wddm_state::SCHEDULER_NODES as usize] = [
-    EngineNode {
-        id: 1,
-        kind: 1,
-        name: b"",
-    },
-    EngineNode {
-        id: 11,
-        kind: 6,
-        name: b"",
-    },
-    EngineNode {
-        id: 12,
-        kind: 6,
-        name: b"",
-    },
-    EngineNode {
-        id: 23,
-        kind: 0,
-        name: b"Graphics_1",
-    },
-    EngineNode {
-        id: 24,
-        kind: 0,
-        name: b"Compute_1",
-    },
+impl EngineNode {
+    const fn base(id: u32, kind: u32, name: &'static [u8], flags: u32, attachment: u32) -> Self {
+        Self {
+            id,
+            kind,
+            name,
+            flags,
+            attachment,
+            source: 0,
+        }
+    }
+
+    fn physical_role(self) -> u32 {
+        if matches!(self.id, 0xe..=0x10 | 0x1d) {
+            NODES[self.source as usize].id
+        } else {
+            self.id
+        }
+    }
+}
+
+// Descriptor +04 and +30 before the paging selector. The two ordinary
+// copy roles are assigned engines by the live inventory separately.
+const BASE_NODES: [EngineNode; 5] = [
+    EngineNode::base(1, 1, b"", 0x1418a, 0x1b4),
+    EngineNode::base(0xb, 6, b"", 0x1420a, 0x1b0),
+    EngineNode::base(0xc, 6, b"", 0x1420a, 0x1b0),
+    EngineNode::base(0x17, 0, b"Graphics_1", 0x1018a, 0x1b4),
+    EngineNode::base(0x18, 0, b"Compute_1", 0x1018a, 0x1a4),
 ];
+
+const COPY_ALIASES: crate::scheduler::topology::CopyAliases = {
+    use crate::scheduler::topology::{CopyAliases, CopySource};
+    let mut sources = [CopySource {
+        ordinal: u32::MAX,
+        flags: 0,
+        attachment: 0,
+    }; 3];
+    let mut i = 0;
+    while i < BASE_NODES.len() {
+        let node = BASE_NODES[i];
+        if matches!(node.id, 0xb..=0xd) {
+            sources[(node.id - 0xb) as usize] = CopySource {
+                ordinal: i as u32,
+                flags: node.flags,
+                attachment: node.attachment,
+            };
+        }
+        i += 1;
+    }
+    // 621.01 single GB202 software schedule: cap50, A+C2C.bit7
+    // clear, A+4AC8.bit0 set. No linked-adapter pruning.
+    match CopyAliases::select(BASE_NODES.len() as u32, sources, true, false, true) {
+        Some(plan) => plan,
+        None => panic!("GB202 descriptor table exceeds WDDM capacity"),
+    }
+};
+
+pub(crate) const NODE_COUNT: usize = BASE_NODES.len() + COPY_ALIASES.count();
+const NODES: [EngineNode; NODE_COUNT] = {
+    let mut nodes = [BASE_NODES[0]; NODE_COUNT];
+    let mut i = 0;
+    while i < BASE_NODES.len() {
+        nodes[i] = BASE_NODES[i];
+        i += 1;
+    }
+    while let Some(alias) = COPY_ALIASES.get(i - BASE_NODES.len()) {
+        nodes[i] = EngineNode {
+            id: alias.role,
+            flags: alias.flags,
+            attachment: alias.attachment,
+            source: alias.source as u8,
+            ..BASE_NODES[alias.source as usize]
+        };
+        i += 1;
+    }
+    nodes
+};
+
+/// The compact GB202 software profile has capabilities 25 and 50.
+/// Derive paging from the same order as the UMD and public metadata.
+/// Adding a preferred descriptor changes the lookup before fallback.
+pub(crate) const PAGING: crate::scheduler::query::Paging = {
+    let mut i = 0;
+    let mut roles = [0; NODES.len()];
+    let mut preferred = u32::MAX;
+    while i < NODES.len() {
+        roles[i] = NODES[i].id;
+        if roles[i] == 0x1d {
+            preferred = i as u32;
+        }
+        i += 1;
+    }
+    match crate::scheduler::query::Paging::select(
+        &roles,
+        preferred,
+        (1 << 25) | (1 << 50),
+        WDDM_VERSION,
+    ) {
+        Some(choice) => choice,
+        None => panic!("GB202 topology requires a paging engine"),
+    }
+};
 
 /// 1419a9830 obtains the descriptor type for the caller and every
 /// dependent node from the active inventory.
@@ -1962,26 +2174,76 @@ pub fn context_descriptor(
     ordinal: u32,
     caps: crate::scheduler::capabilities::Capabilities,
 ) -> Option<(u32, u32)> {
-    let role = NODES.get(ordinal as usize)?.id;
-    Some((role, caps.context_flags(role)?))
+    let node = NODES.get(ordinal as usize)?;
+    // 141945350 inherits bit 6 from the source. Requests still match
+    // the distinct logical role.
+    Some((node.id, caps.context_flags(node.physical_role())?))
+}
+
+/// Physical scheduling consumes the same +04 word exported to the UMD.
+/// The compact GB202 descriptors all have zero in the +08 option word.
+pub fn schedule_descriptor(ordinal: u32) -> Option<(u32, u32)> {
+    let node = NODES.get(ordinal as usize)?;
+    Some((PAGING.flags(ordinal, node.flags), 0))
+}
+
+/// Resolved engine used by all three channel allocation messages.
+/// Node ordinals are local to the advertised topology, engine IDs are
+/// public RM values. A graphics copy child uses a separate GR partner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChannelEngine {
+    Graphics,
+    Copy(u32),
+}
+
+impl ChannelEngine {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Graphics => 1,
+            Self::Copy(id) => id,
+        }
+    }
+}
+
+pub fn channel_engine(
+    ordinal: u32,
+    inventory: Option<&engines::EngineInventory>,
+) -> Option<ChannelEngine> {
+    let role = NODES.get(ordinal as usize)?.physical_role();
+    match role {
+        1 | 0x16..=0x18 | 0x24 => Some(ChannelEngine::Graphics),
+        0x0b..=0x0d => Some(ChannelEngine::Copy(inventory?.copy_map()?.ordinary(role)?)),
+        _ => None,
+    }
 }
 
 /// The parallel attachment area contains two bitmaps, one byte per
 /// ordinal and 31 records (0x141956a38..c87). Do not compact the records
 /// or copy stock ordinals. The UMD looks them up via the ID-to-ordinal
 /// map it built from +7327 (0x18021b4a7, 0x18022a445).
-fn write_engine_attachments(area: &mut [u8]) {
+fn write_engine_attachments(area: &mut [u8], engines: &engines::EngineInventory) {
     area.fill(0);
     let mut mask = 0u32;
     for (ordinal, node) in NODES.iter().enumerate() {
         // Complete nonzero DWORDs observed under software scheduling.
         // 0x141956af3..b1e ties record bit 5 to the first bitmap.
-        let (flags, engine): (u32, u32) = match node.id {
-            1 | 23 => (0x1b4, 9),
-            11 | 12 => (0x1b0, node.id + 2),
-            24 => (0x1a4, 9),
-            _ => continue,
+        let Some(route) = channel_engine(ordinal as u32, Some(engines)) else {
+            continue;
         };
+        let engine = match route {
+            ChannelEngine::Graphics => {
+                let Some(partner) = engines.gr_partners().map(|g| g.primary) else {
+                    continue;
+                };
+                if !engines.registered(engines::internal_id(partner)) {
+                    continue;
+                }
+                partner
+            }
+            ChannelEngine::Copy(id) => id,
+        };
+        area[8 + ordinal] = node.source;
+        let flags = node.attachment;
         if flags & 0x20 != 0 {
             mask |= 1 << ordinal;
         }
@@ -1995,19 +2257,23 @@ fn write_engine_attachments(area: &mut [u8]) {
 }
 
 /// GB202 R620 with hardware queues off. QueryAdapterInfo(0) on 621.01
-/// returned these flags on rows 0, 4, 5, 12 and 14. Use engine IDs for
+/// uses role-based records including the cloned copy roles. Use engine IDs for
 /// lookup, as nvwgf2umx does at 0x18021b4a7. Clear unused rows as well.
 fn write_node_table(table: &mut [u8]) {
     table.fill(0);
-    for (node, row) in NODES.iter().zip(table.as_chunks_mut::<0x28>().0.iter_mut()) {
+    for (index, (node, row)) in NODES
+        .iter()
+        .zip(table.as_chunks_mut::<0x28>().0.iter_mut())
+        .enumerate()
+    {
         row[..4].copy_from_slice(&node.id.to_le_bytes());
         row[4] = 1;
         // 0x1419443b7..c0, bit 7 in the source node flags.
-        row[0x0c] = u8::from(matches!(node.id, 1 | 23 | 24));
+        row[0x0c] = u8::from(node.flags & 0x80 != 0);
         // The software branch uses four levels on this adapter.
         row[0x14] = 4;
         // 0x1419443cd..f5, per-node bit 14 under adapter bit 45.
-        row[0x18] = u8::from(matches!(node.id, 1 | 11 | 12));
+        row[0x18] = u8::from(PAGING.flags(index as u32, node.flags) & 0x4000 != 0);
     }
     table[0x4d8..0x4dc].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
 }
@@ -2036,16 +2302,23 @@ pub fn native_preemption(
     identity: ProbedIdentity,
     settings: crate::settings::PreemptionSettings,
 ) -> crate::scheduler::capabilities::Capabilities {
+    native_preemption_for_model(identity, settings, WDDM_VERSION)
+}
+
+/// 1418B35CD reads the adapter model, independent of the callback
+/// provider's model used for page descriptors.
+pub fn native_preemption_for_model(
+    identity: ProbedIdentity,
+    settings: crate::settings::PreemptionSettings,
+    model: u32,
+) -> crate::scheduler::capabilities::Capabilities {
     let mut caps = crate::scheduler::capabilities::Capabilities::default();
     if capabilities::gb202(Some(identity)) {
-        caps.update_architecture(identity.boot_id.architecture);
-        caps.update(
-            settings,
-            WDDM_VERSION,
-            capabilities::bus_entry(0, 0),
-            false,
-            0,
+        caps.update_architecture(
+            identity.boot_id.architecture,
+            identity.boot_id.implementation,
         );
+        caps.update(settings, model, capabilities::bus_entry(0, 0), false, 0);
     }
     caps
 }
@@ -2064,6 +2337,16 @@ pub fn fill_driver_caps(
     out: &mut [u8],
     caps: crate::scheduler::capabilities::Capabilities,
     type_one_flags: Option<u32>,
+) -> Result<(), NvStatus> {
+    fill_driver_caps_for_model(out, caps, type_one_flags, WDDM_VERSION)
+}
+
+/// 1419512AF. Report the same negotiated value as WDDMDEVICECAPS.
+pub fn fill_driver_caps_for_model(
+    out: &mut [u8],
+    caps: crate::scheduler::capabilities::Capabilities,
+    type_one_flags: Option<u32>,
+    model: u32,
 ) -> Result<(), NvStatus> {
     if out.len() < 0x154 {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -2088,10 +2371,10 @@ pub fn fill_driver_caps(
     out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
     // 141951275 reads the same selection as physical adapter query 15.
     out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
-    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes = 5
+    // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes
     out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
-    // +0x150: WDDMVersion = DXGKDDI_WDDMv2_6 (0x2600, enables AllowNotZeroed + ADAPTERPERFDATA)
-    out[0x150..0x154].copy_from_slice(&WDDM_VERSION.to_le_bytes());
+    // +0x150: WDDMVersion
+    out[0x150..0x154].copy_from_slice(&model.to_le_bytes());
     if out.len() >= 0x218 {
         // 141951702 checks both the capability and a live, mapped
         // role-1 descriptor. Missing descriptor => DMA boundary.
@@ -2740,14 +3023,71 @@ mod tests {
         assert_eq!(&legacy[0x124..0x143], &[0; 31]);
     }
 
+    fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {
+        let bits = ids.iter().fold(0u64, |b, &x| b | (1 << x));
+        let mut inv = engines::EngineInventory::from_compact_mask([bits, 0]).unwrap();
+        inv.discover_associations(|cmd, p| {
+            assert_eq!(cmd, 0x2080_0147);
+            let id = partners[p[8] as usize];
+            if id != 0 {
+                p[12] = 1;
+                p[16..20].copy_from_slice(&id.to_le_bytes());
+            }
+            Ok(NvStatus::OK)
+        });
+        inv
+    }
+
+    #[test]
+    fn compact_copy_nodes_and_private_attachments_use_the_same_survivors() {
+        let inv = copy_inventory(&[1, 9, 10, 14, 52, 58], [10, 14]);
+        let mut area = [0xab; 0x2117];
+        write_engine_attachments(&mut area, &inv);
+        for (ordinal, engine) in [(1, 9), (2, 52), (5, 9), (6, 52), (7, 52), (8, 52)] {
+            let route = channel_engine(ordinal, Some(&inv)).unwrap();
+            assert_eq!(route, ChannelEngine::Copy(engine));
+            let off = 39 + ordinal as usize * 0x110 + 12;
+            assert_eq!(area[off..off + 4], route.id().to_le_bytes());
+        }
+        assert_eq!(inv.copy_map().unwrap().ordinary(13), Some(58));
+        assert_eq!(channel_engine(0, Some(&inv)), Some(ChannelEngine::Graphics));
+        assert_eq!(area[51..55], 10u32.to_le_bytes());
+        assert_eq!(channel_engine(u32::MAX, Some(&inv)), None);
+    }
+
+    #[test]
+    fn no_copy_route_before_discovery_or_when_all_engines_are_reserved() {
+        let inv = copy_inventory(&[1, 9, 14], [9, 14]);
+        for inventory in [None, Some(&engines::EngineInventory::EMPTY), Some(&inv)] {
+            assert_eq!(channel_engine(1, inventory), None);
+            assert_eq!(channel_engine(2, inventory), None);
+        }
+        let mut area = [0xab; 0x2117];
+        write_engine_attachments(&mut area, &inv);
+        assert_eq!(area[0] & 6, 0);
+        assert!(area[39 + 0x110..39 + 3 * 0x110].iter().all(|&b| b == 0));
+    }
+
     #[test]
     fn gb202_attachments_follow_the_same_ordinal_mapping_and_clear_unused_slots() {
         let mut area = vec![0xa5; 0x2118];
-        write_engine_attachments(&mut area[..0x2117]);
-        assert_eq!(&area[..4], &0x1fu32.to_le_bytes());
-        assert_eq!(&area[4..39], &[0; 35]);
-        let expected: [(u32, u32); 5] =
-            [(0x1b4, 9), (0x1b0, 13), (0x1b0, 14), (0x1b4, 9), (0x1a4, 9)];
+        let inv = copy_inventory(&[1, 9, 13, 14], [9, 0]);
+        write_engine_attachments(&mut area[..0x2117], &inv);
+        assert_eq!(&area[..4], &0x1ffu32.to_le_bytes());
+        assert_eq!(&area[4..13], &[0; 9]);
+        assert_eq!(&area[13..17], &[1, 2, 2, 2]);
+        assert_eq!(&area[17..39], &[0; 22]);
+        let expected: [(u32, u32); 9] = [
+            (0x1b4, 9),
+            (0x1b0, 13),
+            (0x1b0, 14),
+            (0x1b4, 9),
+            (0x1a4, 9),
+            (0x1a2, 13),
+            (0x1b0, 14),
+            (0x1b0, 14),
+            (0x1b0, 14),
+        ];
         for (i, entry) in area[39..0x2117].as_chunks::<0x110>().0.iter().enumerate() {
             let mut reference = [0; 0x110];
             if let Some(&(flags, engine)) = expected.get(i) {
@@ -3478,6 +3818,10 @@ mod tests {
         use controls::{cmd, NVENC_SESSIONS_UNLIMITED, P2P_CAPS_UNLOCKED_MASK};
 
         let mut srv = RmServer::new();
+        let fixture_uuid = [0x39; 16];
+        srv.register_gpu(0x600, 0x9000_0000).unwrap();
+        srv.attach_gpu();
+        srv.complete_gpu_init(NvStatus::OK, fixture_uuid);
         let boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
         let gb202 = ProbedIdentity {
             boot0: 0,
@@ -3565,7 +3909,7 @@ mod tests {
         let h_client = u32::from_le_bytes(root[0x48..0x4c].try_into().unwrap());
 
         for (c, len) in [
-            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 32usize),
+            (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 268usize),
             (cmd::NV2080_CTRL_CMD_CLK_GET_INFO, 12),
             (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS, 12),
             (cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS, 8),
@@ -3587,7 +3931,14 @@ mod tests {
             }
             .encode(&mut pkt[0x30..0x44])
             .unwrap();
+            if c == cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO {
+                pkt[0x48..0x4c].copy_from_slice(&2u32.to_le_bytes());
+            }
             srv.dispatch_nvl_escape(Some(gb202), &mut pkt).unwrap();
+            if c == cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO {
+                assert_eq!(pkt[0x4c..0x50], 16u32.to_le_bytes());
+                assert_eq!(pkt[0x50..0x60], fixture_uuid);
+            }
             let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
             assert_eq!(rsp.status, NvStatus::OK.0, "control {c:#x} failed");
         }
@@ -3665,13 +4016,14 @@ mod tests {
 
         let mut caps_raw = [0u8; 0x250];
         fill_driver_caps_baseline(&mut caps_raw).unwrap();
+        assert_eq!(&caps_raw[0x48..0x4c], &PAGING.ordinal.to_le_bytes());
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
             0x77
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x4c..0x50].try_into().unwrap()),
-            5
+            9
         );
         assert_eq!(
             u32::from_le_bytes(caps_raw[0x150..0x154].try_into().unwrap()),
@@ -3778,15 +4130,20 @@ mod tests {
     #[test]
     fn gb202_software_node_pairs_match_stock_by_engine_id() {
         let mut private = vec![0xa5; 0x4dc];
+        assert_eq!((PAGING.ordinal, PAGING.mirror), (5, Some(5)));
         write_node_table(&mut private);
-        assert_eq!(&private[0x4d8..], &5u32.to_le_bytes());
-        assert!(private[5 * 40..0x4d8].iter().all(|&b| b == 0));
-        let rows: [([u32; 10], u32, &str); 5] = [
+        assert_eq!(&private[0x4d8..], &9u32.to_le_bytes());
+        assert!(private[9 * 40..0x4d8].iter().all(|&b| b == 0));
+        let rows: [([u32; 10], u32, &str); 9] = [
             ([1, 1, 0, 1, 0, 4, 1, 0, 0, 0], 1, ""),
             ([11, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([12, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
             ([23, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Graphics_1"),
             ([24, 1, 0, 1, 0, 4, 0, 0, 0, 0], 0, "Compute_1"),
+            ([29, 1, 0, 0, 0, 4, 0, 0, 0, 0], 6, ""),
+            ([14, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([15, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
+            ([16, 1, 0, 0, 0, 4, 1, 0, 0, 0], 6, ""),
         ];
         for (i, (row, kind, name)) in rows.into_iter().enumerate() {
             let start = 40 * i;
@@ -3807,7 +4164,7 @@ mod tests {
         }
         let mut guard = [0x55; 0x4a];
         assert_eq!(
-            fill_node_metadata(5, &mut guard),
+            fill_node_metadata(9, &mut guard),
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(
@@ -3963,11 +4320,15 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(pstate), 0x0000_0001); // Bitmask 1 << 0 (P0)
 
+        let mut registered = identity::Registration::active(0x100);
+        registered.complete(NvStatus::OK, [0x3f; 16]);
         let mut gid = [0u8; 268];
         gid[4..8].copy_from_slice(&1u32.to_le_bytes()); // ASCII format
         assert_eq!(
-            controls::dispatch_rm_control(
+            controls::dispatch_registered(
                 Some(gb202),
+                &registered,
+                None,
                 cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO,
                 &mut gid
             ),
@@ -3991,6 +4352,7 @@ mod tests {
         );
 
         let mut idv2 = [0u8; 32];
+        idv2[..4].copy_from_slice(&probed[..4]);
         assert_eq!(
             controls::dispatch_rm_control(
                 Some(gb202),
@@ -4187,7 +4549,8 @@ mod tests {
         assert_eq!(map_rep.status, NvStatus::NOT_SUPPORTED.0);
 
         // 5. NV0000 attach controls & 0x2080_0406 timer correlation & 0x0000_0101 pointer preservation
-        let mut attach = [0u8; 16];
+        let mut attach = [0xffu8; 132];
+        attach[..4].copy_from_slice(&0x600u32.to_le_bytes());
         for c in [
             cmd::NV0000_CTRL_CMD_GPU_ATTACH_IDS,
             cmd::NV0000_CTRL_CMD_GPU_DETACH_IDS,
@@ -4226,3 +4589,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod channel_tests;

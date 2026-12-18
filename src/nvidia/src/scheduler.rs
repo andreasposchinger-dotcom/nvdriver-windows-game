@@ -1,8 +1,17 @@
 //! Legacy WDDM scheduler state. Each adapter owns one instance per
 //! (node, physical engine). The ISR never waits for a DISPATCH_LEVEL lock.
+pub mod bind;
 pub mod capabilities;
+pub mod copy;
+pub mod dpc;
+pub mod push;
 pub mod query;
 pub mod reset;
+pub mod ring;
+pub mod schedule;
+pub mod semaphore;
+pub mod service;
+pub mod topology;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -32,10 +41,13 @@ pub struct Preempted {
 // A request and its pending flag must be observed together. Neither zero
 // nor any other fence identifier can be reserved for the idle state.
 const PENDING: u64 = 1 << 32;
+const CLAIMED: u64 = 1 << 62;
 const DEFERRED: u64 = 1 << 63;
 
 /// 140e2d4d6..dd (+384c and +3754), 140e2e6c1..cc (+3c2c).
-/// Bits 33..62 distinguish publications. Bit 63 holds a queued request.
+/// Bits 33..61 distinguish publications. Bit 63 holds a queued request.
+/// Bit 62 reserves this generation for an acknowledgement while leaving
+/// pending visible. A new publisher never waits for the interrupt path.
 pub struct Preemption {
     request: AtomicU64,
     acknowledged: AtomicU32,
@@ -51,7 +63,7 @@ impl Preemption {
 
     fn publish(&self, id: u32, flags: u64) -> u64 {
         let next = |old: u64| {
-            let generation = ((old >> 33).wrapping_add(1) << 33) & !DEFERRED;
+            let generation = ((old >> 33).wrapping_add(1) << 33) & !(CLAIMED | DEFERRED);
             generation | flags | PENDING | u64::from(id)
         };
         next(
@@ -70,7 +82,7 @@ impl Preemption {
     }
 
     pub fn activate(&self, ticket: u64) -> bool {
-        ticket & (PENDING | DEFERRED) == (PENDING | DEFERRED)
+        ticket & (PENDING | DEFERRED | CLAIMED) == (PENDING | DEFERRED)
             && self
                 .request
                 .compare_exchange(
@@ -93,7 +105,7 @@ impl Preemption {
 
     pub fn ready(&self, source: Observation) -> Option<u32> {
         let word = self.request.load(Ordering::Acquire);
-        (word & (PENDING | DEFERRED) == PENDING)
+        (word & (PENDING | DEFERRED | CLAIMED) == PENDING)
             .then_some(word as u32)
             .filter(|id| source.newer(*id, self.acknowledged()))
     }
@@ -111,7 +123,7 @@ impl Preemption {
     ) -> Option<Preempted> {
         let original = self.request.load(Ordering::Acquire);
         if !drained
-            || original & (PENDING | DEFERRED) != PENDING
+            || original & (PENDING | DEFERRED | CLAIMED) != PENDING
             || observed != original as u32
             || !source.newer(observed, self.acknowledged())
         {
@@ -121,19 +133,34 @@ impl Preemption {
         let completed = alternate
             .filter(|value| Observation::Synchronized.newer(*value, completed))
             .unwrap_or(completed);
-        self.request
-            .compare_exchange(
-                original,
-                original & !PENDING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok()?;
-        self.acknowledged.store(observed, Ordering::Release);
+        let claimed = self.acknowledge(original, observed)?;
+        self.clear_claim(claimed);
         Some(Preempted {
             preemption: observed,
             completed,
         })
+    }
+
+    // 140e2e6c1..cc publishes the acknowledged ID before it clears
+    // pending. Do not acknowledge a generation replaced before the claim.
+    fn acknowledge(&self, original: u64, observed: u32) -> Option<u64> {
+        let claimed = original | CLAIMED;
+        self.request
+            .compare_exchange(original, claimed, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        self.acknowledged.store(observed, Ordering::Release);
+        Some(claimed)
+    }
+
+    fn clear_claim(&self, claimed: u64) {
+        // A producer that arrived after our claim owns the pending bit,
+        // even when it published the same ID. Do not consume its request.
+        let _ = self.request.compare_exchange(
+            claimed,
+            claimed & !(PENDING | DEFERRED | CLAIMED),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Bug 2472 (H3): an engine reset is not a DMA completion and not a
@@ -145,14 +172,16 @@ impl Preemption {
     /// would have activated the request is gone — the request becomes
     /// immediately observable and can still be confirmed through the
     /// normal drained-lane path once the post-reset counters agree.
-    /// `acknowledged` is never written here.
+    /// `acknowledged` is never written here. (Merge: keeps the game/main
+    /// acknowledge/clear_claim helpers above, but the reset itself keeps
+    /// the H3 fixed semantics instead of the pre-fix acknowledge-on-reset.)
     pub fn reset_engine(&self) {
         self.request.fetch_and(!DEFERRED, Ordering::AcqRel);
     }
 
     pub fn discard_pending(&self) {
         self.request
-            .fetch_and(!(PENDING | DEFERRED), Ordering::AcqRel);
+            .fetch_and(!(PENDING | DEFERRED | CLAIMED), Ordering::AcqRel);
     }
 }
 
@@ -251,7 +280,11 @@ pub struct SubmissionRecord {
     // QPC at 140e3ab22 and 140e3ae8e. Neither is a GPU timestamp.
     pub enqueue_ticks: u64,
     pub issue_ticks: u64,
+    /// R+40, exported at +28 of the 0702h diagnostic. A poll of the
+    /// current front is counted even if the sequence did not advance.
+    pub poll_count: u32,
     pub private_kind: u32,
+    pub paging: Option<crate::paging::completion::Snapshot>,
     /// Context classification X+8c. This differs from GP mode X+68.
     pub context_mode: u32,
     pub limit_ms: u32,
@@ -273,7 +306,9 @@ impl SubmissionRecord {
             status: 0,
             enqueue_ticks: 0,
             issue_ticks: 0,
+            poll_count: 0,
             private_kind: 6,
+            paging: None,
             context_mode: 0,
             limit_ms: 2000,
             channel: 0,
@@ -311,6 +346,29 @@ impl SubmissionRecord {
     }
 }
 
+/// The record callback precedes the publication of its OS fence. Cleanup
+/// sees the published fence and a separately advanced cleanup cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retirement {
+    Callback(crate::paging::completion::Phase),
+    Report,
+}
+
+/// Low phase callback and ticket store straddle the cleanup fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleanup {
+    Callback,
+    Published,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketError {
+    /// The value is behind the cursor or exceeds the applicable window.
+    Window,
+    /// There is no matching contiguous prefix in this retained queue.
+    Ownership,
+}
+
 /// Software ownership of accepted work. Retain the sequence and result
 /// separately from the adapter FIFO until the lane can retire them in
 /// order (140e39310, 140e41070..411cb, 140e405c0). These entries do
@@ -319,6 +377,9 @@ pub struct Tracking {
     state: reset::State,
     completion_ticks: u64,
     start: u32,
+    // Queue cursor one past the high pass. Unlike the hardware sequence
+    // this also includes dispatch failures with no issued DMA.
+    processed: u32,
     end: u32,
     records: [SubmissionRecord; TRACKING_LIMIT as usize],
 }
@@ -329,6 +390,7 @@ impl Tracking {
             state: reset::State::EMPTY,
             completion_ticks: 0,
             start: 0,
+            processed: 0,
             end: 0,
             records: [SubmissionRecord::new(0, 0, 0, false); TRACKING_LIMIT as usize],
         }
@@ -338,6 +400,7 @@ impl Tracking {
         self.state = reset::State::EMPTY;
         self.completion_ticks = 0;
         self.start = 0;
+        self.processed = 0;
         self.end = 0;
     }
 
@@ -438,15 +501,27 @@ impl Tracking {
             record.channel = 0;
         }
         self.start = self.end;
+        self.processed = self.end;
         self.state.processed = self.state.submitted;
         self.state.cleaned = self.state.submitted;
         self.state.outstanding = 0;
     }
 
+    /// Include accepted work waiting for dispatch and processed work
+    /// awaiting cleanup. Neither phase alone releases the dependency.
+    pub fn directories(&self) -> u64 {
+        (0..self.outstanding()).fold(0, |mask, off| {
+            let r = &self.records[Self::slot(self.start.wrapping_add(off))];
+            mask | r.paging.map_or(0, |s| s.directories)
+        })
+    }
+
     pub fn unresolved_dma(&self) -> bool {
         (0..self.outstanding()).any(|off| {
             let r = &self.records[Self::slot(self.start.wrapping_add(off))];
-            r.issued && !r.finished && r.channel != 0
+            // begin_issue can precede an exposed prefix PUT. Even before
+            // end_issue, this channel can own outstanding GPU-visible work.
+            !r.finished && r.channel != 0
         })
     }
 
@@ -474,6 +549,10 @@ impl Tracking {
             return None;
         }
         Some(&mut self.records[Self::slot(ticket)])
+    }
+
+    pub fn unprocessed_front(&self) -> Option<&SubmissionRecord> {
+        (self.processed != self.end).then(|| &self.records[Self::slot(self.processed)])
     }
 
     pub fn front(&self) -> Option<&SubmissionRecord> {
@@ -522,43 +601,235 @@ impl Tracking {
 
     pub fn retire_at(
         &mut self,
-        mut observed: impl FnMut(&SubmissionRecord) -> bool,
-        mut sample: impl FnMut() -> Option<u64>,
+        observed: impl FnMut(&SubmissionRecord) -> bool,
+        sample: impl FnMut() -> Option<u64>,
     ) -> Option<u32> {
-        let mut fence = None;
-        while let Some(&record) = self.front() {
-            // A failed intervention can leave software abort flags
-            // on a record whose DMA lifetime is still outstanding.
-            if record.flags & HOLD != 0
-                || (record.flags & (ABORTED | REJECTED) == ABORTED
-                    && record.issued
-                    && !record.finished
-                    && record.channel != 0)
+        self.retire_with(observed, sample, |_, _| {})
+    }
+
+    /// Process the observed prefix, then clean that prefix in order.
+    /// The caller owns the ring across both passes. No slot may be
+    /// reused between the high and deferred publication of that slot.
+    pub fn retire_with(
+        &mut self,
+        observed: impl FnMut(&SubmissionRecord) -> bool,
+        sample: impl FnMut() -> Option<u64>,
+        mut publish: impl FnMut(crate::paging::completion::Phase, &SubmissionRecord),
+    ) -> Option<u32> {
+        self.advance(self.outstanding(), observed, sample, |event, record, _| {
+            if let Retirement::Callback(phase) = event {
+                publish(phase, record);
+            }
+        })
+    }
+
+    /// Retire from the lane's registered completion semaphore (+508).
+    /// Call only after establishing lane and DMA lifetime. Neither an
+    /// early ticket (+52c), USERD index nor an OS fence is a valid input.
+    /// The caller owns the queue for both passes. Callbacks are synchronous
+    /// observations of the record and cursor state, never DMA writes.
+    pub fn retire_ticket(
+        &mut self,
+        source: Observation,
+        ticket: u32,
+        sample: impl FnMut() -> Option<u64>,
+        publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
+    ) -> Result<Option<u32>, TicketError> {
+        if self.state.submitted == self.state.processed {
+            return Ok(None);
+        }
+        let n = self.observe_ticket(source, ticket, |_| true)?;
+        let mut publish = publish;
+        let fence = self.process_ready(n, sample, &mut publish);
+        self.cleanup(self.pending_cleanup(), |r, s| {
+            publish(
+                Retirement::Callback(crate::paging::completion::Phase::Cleaned),
+                r,
+                s,
+            )
+        });
+        Ok(fence)
+    }
+
+    /// Validate the complete measured prefix before recording progress.
+    /// Retain the observation across a failed entry to the synchronized
+    /// callback. Only that callback may claim the process cursor. No
+    /// cleanup, timestamp or Windows notification occurs here.
+    pub fn observe_ticket(
+        &mut self,
+        source: Observation,
+        ticket: u32,
+        mut owns: impl FnMut(&SubmissionRecord) -> bool,
+    ) -> Result<u32, TicketError> {
+        let cursor = self.state.processed;
+        if self.state.submitted == cursor {
+            return Ok(0);
+        }
+        let delta = ticket.wrapping_sub(cursor);
+        // 140e25981..ab versus 140e2e7c0. Synchronized service does
+        // not increment the diagnostic. Polling charges only P+1.
+        if delta > 32 || (delta == 32 && matches!(source, Observation::Synchronized)) {
+            return Err(TicketError::Window);
+        }
+        if self
+            .unprocessed_front()
+            .is_none_or(|rec| rec.sequence != cursor.wrapping_add(1))
+        {
+            return Err(TicketError::Ownership);
+        }
+        if matches!(source, Observation::Polled) {
+            let r = &mut self.records[Self::slot(self.processed)];
+            r.poll_count = r.poll_count.wrapping_add(1);
+        }
+        if delta > self.end.wrapping_sub(self.processed) {
+            return Err(TicketError::Ownership);
+        }
+        for offset in 0..delta {
+            let r = &self.records[Self::slot(self.processed.wrapping_add(offset))];
+            if r.sequence != cursor.wrapping_add(offset + 1) || !r.issued || r.withdrawn || !owns(r)
             {
+                return Err(TicketError::Ownership);
+            }
+        }
+        self.mark(delta, |_| true);
+        Ok(delta)
+    }
+
+    /// Mark only records whose *own* channel observation has arrived.
+    /// This runs under the channel lifetime guard, before interrupt
+    /// synchronization. Retain the observation on failed entry, even if
+    /// DestroyContext subsequently drops the channel.
+    pub fn observe(&mut self, mut completed: impl FnMut(&SubmissionRecord) -> bool) {
+        for offset in 0..self.end.wrapping_sub(self.processed) {
+            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            if r.eligible() && !r.finished && !r.withdrawn && completed(r) {
+                r.finished = true;
+            }
+        }
+    }
+
+    /// The next record must be both owned and ready. In particular an
+    /// aborted descriptor may still have outstanding DMA on its channel.
+    pub fn ready(&self) -> bool {
+        self.processed != self.end && Self::can_process(&self.records[Self::slot(self.processed)])
+    }
+
+    fn can_process(r: &SubmissionRecord) -> bool {
+        if r.flags & HOLD != 0 {
+            return false;
+        }
+        if r.flags & REJECTED != 0 {
+            return true;
+        }
+        if r.flags & ABORTED != 0 {
+            return r.finished || r.channel == 0;
+        }
+        r.issued && r.finished
+    }
+
+    /// 140e40f10 and 140e405c0. Synchronized high pass. The caller
+    /// already owns this queue. Never consult a channel, acquire a lock
+    /// or signal a dispatcher event from the high callback.
+    pub fn process_ready(
+        &mut self,
+        limit: u32,
+        mut sample: impl FnMut() -> Option<u64>,
+        mut publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
+    ) -> Option<u32> {
+        use crate::paging::completion::Phase;
+        let mut fence = None;
+        for _ in 0..limit.min(self.end.wrapping_sub(self.processed)) {
+            if !self.ready() {
                 break;
             }
-            if record.flags & (ABORTED | REJECTED) == 0 {
-                if !record.eligible()
-                    || !(record.finished || (!record.withdrawn && observed(&record)))
-                {
-                    break;
-                }
-                fence = Some(record.fence);
-                self.state.last_sequence = record.sequence;
-                self.state.fence = record.fence;
-                self.state.cleanup_fence = record.fence;
-            }
+            let record = &self.records[Self::slot(self.processed)];
+            self.processed = self.processed.wrapping_add(1);
             if record.issued {
-                self.state.outstanding = self.state.outstanding.saturating_sub(1);
                 self.state.processed = record.sequence;
-                self.state.cleaned = record.sequence;
+                self.state.outstanding = self.state.outstanding.saturating_sub(1);
                 if let Some(ticks) = sample() {
                     self.completion_ticks = ticks;
                 }
             }
-            self.start = self.start.wrapping_add(1);
+            if record.eligible() {
+                publish(Retirement::Callback(Phase::Processed), record, &self.state);
+                self.state.fence = record.fence;
+                self.state.last_sequence = record.sequence;
+                fence = Some(record.fence);
+                publish(Retirement::Report, record, &self.state);
+            }
         }
         fence
+    }
+
+    pub fn pending_cleanup(&self) -> u32 {
+        self.processed.wrapping_sub(self.start)
+    }
+
+    /// 140e40b20 and 140e400c0. Independent DISPATCH_LEVEL pass.
+    /// Exclusive lane ownership serializes cleanup. Release the private
+    /// reference only after publishing both callback and cleanup fence.
+    pub fn cleanup(
+        &mut self,
+        limit: u32,
+        mut publish: impl FnMut(&SubmissionRecord, &reset::State),
+    ) {
+        self.cleanup_with(limit, |step, r, s| {
+            if step == Cleanup::Callback {
+                publish(r, s)
+            }
+        });
+    }
+
+    pub fn cleanup_with(
+        &mut self,
+        limit: u32,
+        mut publish: impl FnMut(Cleanup, &SubmissionRecord, &reset::State),
+    ) {
+        for _ in 0..limit.min(self.pending_cleanup()) {
+            let record = &mut self.records[Self::slot(self.start)];
+            if record.issued {
+                self.state.cleaned = record.sequence;
+            }
+            if record.eligible() {
+                publish(Cleanup::Callback, record, &self.state);
+                self.state.cleanup_fence = record.fence;
+                publish(Cleanup::Published, record, &self.state);
+            }
+            record.private_present = false;
+            self.start = self.start.wrapping_add(1);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        limit: u32,
+        observed: impl FnMut(&SubmissionRecord) -> bool,
+        sample: impl FnMut() -> Option<u64>,
+        mut publish: impl FnMut(Retirement, &SubmissionRecord, &reset::State),
+    ) -> Option<u32> {
+        self.mark(limit, observed);
+        let fence = self.process_ready(limit, sample, &mut publish);
+        self.cleanup(self.pending_cleanup(), |r, s| {
+            publish(
+                Retirement::Callback(crate::paging::completion::Phase::Cleaned),
+                r,
+                s,
+            )
+        });
+        fence
+    }
+
+    fn mark(&mut self, limit: u32, mut observed: impl FnMut(&SubmissionRecord) -> bool) {
+        for offset in 0..limit.min(self.end.wrapping_sub(self.processed)) {
+            let r = &mut self.records[Self::slot(self.processed.wrapping_add(offset))];
+            if r.eligible() && !r.finished && !r.withdrawn && observed(r) {
+                r.finished = true;
+            }
+            if !Self::can_process(r) {
+                break;
+            }
+        }
     }
 }
 
@@ -653,6 +924,47 @@ mod tests {
     }
 
     #[test]
+    fn acknowledgement_precedes_clear_and_cannot_consume_a_replacement() {
+        let p = Preemption::new(6);
+        p.request(7);
+        let stale = p.request.load(Ordering::Acquire);
+        p.request(7);
+        assert_eq!(p.acknowledge(stale, 7), None);
+        assert_eq!(p.acknowledged(), 6);
+        let original = p.request.load(Ordering::Acquire);
+        let claimed = p.acknowledge(original, 7).unwrap();
+        assert_eq!((p.pending(), p.acknowledged()), (Some(7), 7));
+        assert_eq!(p.ready(Observation::Polled), None);
+        let newer = p.defer(8);
+        p.clear_claim(claimed);
+        assert_eq!((p.pending(), p.acknowledged()), (Some(8), 7));
+        assert!(p.activate(newer));
+        assert!(p.confirm(Observation::Polled, 8, true, 49, None).is_some());
+        assert_eq!((p.pending(), p.acknowledged()), (None, 8));
+    }
+
+    #[test]
+    fn reset_consumes_its_claim_only_and_generation_wrap_keeps_flags_separate() {
+        let p = Preemption::new(8);
+        p.request.store(CLAIMED - 1, Ordering::Release);
+        let token = p.defer(9);
+        assert_eq!(token, DEFERRED | PENDING | 9);
+        let old = p.request.fetch_or(CLAIMED, Ordering::AcqRel);
+        assert!(!p.activate(token));
+        p.acknowledged.store(old as u32, Ordering::Release);
+        let newer = p.defer(9);
+        p.clear_claim(old | CLAIMED);
+        assert!(p.activate(newer));
+        assert_eq!(p.pending(), Some(9));
+        p.request(11);
+        p.reset_engine();
+        // Merge (bug 2472 H3): the reset never writes the acknowledged
+        // baseline and keeps the request visible; this test previously
+        // asserted the pre-fix acknowledge-on-reset behavior.
+        assert_eq!((p.pending(), p.acknowledged()), (Some(11), 9));
+    }
+
+    #[test]
     fn adapter_slots_and_worker_order_on_wrap() {
         for head in (u32::MAX - 500..=u32::MAX).chain([0, 495, 496]) {
             let mut busy = [false; DISPATCH_SLOTS];
@@ -691,6 +1003,7 @@ mod tests {
     fn failed_records_do_not_fill_fence_gaps() {
         let mut queue = Tracking::new();
         queue.start = u32::MAX;
+        queue.processed = u32::MAX;
         queue.end = u32::MAX;
         let mut first = SubmissionRecord::new(1, 48, 1, true);
         first.issued = true;

@@ -37,8 +37,27 @@ impl Access {
         self.bound.load(Ordering::Acquire)
     }
 
+    /// 14199ec34 checks the phase separately from wrapper admission.
+    pub fn active_phase(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == 0
+    }
+
     pub fn running(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == 0 && self.bound()
+        self.active_phase() && self.bound()
+    }
+
+    /// 140e252a0..2d9. Linked adapter state is independent of the
+    /// tracking pointer and the RM binding. The two phase reads on
+    /// reason one are separate. Neither consumes the exception latch.
+    pub fn dpc(&self) -> bool {
+        let reason = self.reason.load(Ordering::Acquire);
+        if reason == 1 && matches!(self.phase.load(Ordering::Acquire), 2 | 3) {
+            return false;
+        }
+        !matches!(
+            (self.phase.load(Ordering::Acquire), reason),
+            (1 | 2, 2) | (2 | 3, 3)
+        )
     }
 
     pub fn latch(&self) -> u32 {
@@ -92,6 +111,7 @@ pub(super) struct Registration {
     ranges: ProcessRanges,
     handles: u32,
     listed: bool,
+    system: bool,
     pins: u32,
 }
 impl Registration {
@@ -101,6 +121,7 @@ impl Registration {
         ranges: ProcessRanges::new(0),
         handles: 0,
         listed: false,
+        system: false,
         pins: 0,
     };
 }
@@ -186,6 +207,7 @@ impl WddmState {
             token,
             dxgk,
             ranges: ProcessRanges::new((flags & 3) as u8),
+            system: flags & 1 != 0,
             ..Registration::EMPTY
         };
         self.pin_process(index, flags & 1 != 0)
@@ -229,6 +251,16 @@ impl WddmState {
             .find_map(|(r, p)| {
                 (r.token == token && r.handles != 0 && p.in_use).then_some(p.process_handle)
             })
+    }
+
+    /// 14191cb90 copies SYSTEM into the process at +20 bit 0. A
+    /// concurrent second system registration need not occupy the cache.
+    pub fn system_mapping(&self, token: usize) -> bool {
+        token != 0
+            && self
+                .registration
+                .iter()
+                .any(|r| r.token == token && r.handles != 0 && r.system)
     }
 
     pub fn process_ranges(&self, handle: u32) -> Option<ProcessRanges> {

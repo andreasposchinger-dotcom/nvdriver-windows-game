@@ -5,6 +5,9 @@ EXPORTS
     ExFreePoolWithTag
     IoAllocateIrp
     IoBuildDeviceIoControlRequest
+    IoBuildSynchronousFsdRequest
+    IoGetAttachedDeviceReference
+    IoGetDeviceProperty
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice
@@ -16,7 +19,9 @@ EXPORTS
     IofCompleteRequest
     KeAcquireSpinLockAtDpcLevel
     KeAcquireSpinLockRaiseToDpc
+    KeAcquireInStackQueuedSpinLock
     KeBugCheckEx
+    KeClearEvent
     KeDelayExecutionThread
     KeGetCurrentIrql
     KeInitializeMutex
@@ -27,6 +32,7 @@ EXPORTS
     KeQueryUnbiasedInterruptTime
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
+    KeReleaseInStackQueuedSpinLock
     KeSetEvent
     KeWaitForSingleObject
     MmAllocateContiguousMemorySpecifyCache
@@ -34,7 +40,9 @@ EXPORTS
     MmFreeContiguousMemory
     MmFreeContiguousMemorySpecifyCache
     MmGetPhysicalAddress
+    MmMapIoSpace
     MmMapIoSpaceEx
+    RtlCmDecodeMemIoResource
     MmUnmapIoSpace
     ObReferenceObjectByHandle
     ObfDereferenceObject
@@ -42,9 +50,12 @@ EXPORTS
     PsGetCurrentProcessId
     PsTerminateSystemThread
     RtlInitUnicodeString
+    IoOpenDeviceRegistryKey
     IoOpenDriverRegistryKey
     RtlGetVersion
     ZwOpenKey
+    ZwQueryKey
+    ZwEnumerateValueKey
     ZwQueryValueKey
     ZwClose
     ZwCreateFile

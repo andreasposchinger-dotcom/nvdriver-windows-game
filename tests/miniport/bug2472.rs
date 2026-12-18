@@ -94,7 +94,12 @@ struct AdapterSim {
     head: u32,
     tail: u32,
     q: [Option<Slot>; DISPATCH_SLOTS],
-    lanes: [LaneSim; GP_LANES],
+    // Merge note: heap-allocated. game/main made SCHEDULER_NODES dynamic
+    // (rmapi::NODE_COUNT = 5 base + copy aliases), growing GP_LANES from 40
+    // to 72 and SubmissionRecord by poll_count + the paging snapshot, so a
+    // by-value [LaneSim; GP_LANES] (~764 KB) no longer fits the default 2 MB
+    // test-thread stack. Vec keeps every lane access identical.
+    lanes: std::vec::Vec<LaneSim>,
     /// Models `GspLockGuard::try_acquire(&ctx.gsp_lock)` failing inside
     /// `service_deferred_submissions` (dispatch attempt) and gating its
     /// retire loop, as in production.
@@ -115,7 +120,7 @@ impl AdapterSim {
             head: 0,
             tail: 0,
             q: [const { None }; DISPATCH_SLOTS],
-            lanes: [const { LaneSim::new() }; GP_LANES],
+            lanes: (0..GP_LANES).map(|_| LaneSim::new()).collect(),
             gsp_lock_available: true,
             hw_present: true,
             channel_missing: false,

@@ -4,7 +4,9 @@
 //! Backed in-place inside `WddmAdapterContext` (NonPagedPool) in `kernel-wddm/src/dxgk.rs`
 //! with zero kernel stack allocation.
 
+pub mod allocation;
 pub mod context;
+pub mod directory;
 pub mod publication;
 
 use crate::channels::{GpEntry, HostFormat};
@@ -14,10 +16,10 @@ use crate::gpu::rc_watchdog::RcWatchdog;
 use crate::gpu::sync_timeline::SyncTimeline;
 use crate::gpu::MmioAccess;
 use crate::mmu::{self, Aperture, Architecture, VaSpace, K4};
+use allocation::access::{State as Access, Versions};
 use nv_win_abi::NvStatus;
 
 pub const MAX_WDDM_DEVICES: usize = 64;
-pub const MAX_WDDM_ALLOCATIONS: usize = 8192;
 pub const MAX_WDDM_CONTEXTS: usize = 128;
 pub const MAX_WDDM_PROCESSES: usize = 64;
 pub const MAX_WDDM_HW_QUEUES: usize = 64;
@@ -37,6 +39,9 @@ pub fn user_channel_flags(scheduling: u32) -> (u32, u32) {
         NO_ERROR_NOTIFIER | NO_ECC_NOTIFIER,
     )
 }
+
+/// Two disjoint sets of physical copy IDs in the low availability word.
+pub(crate) const COPY_ENGINES: u64 = 0x3ff0_0000_0007_fe00;
 
 /// GR0 copy partners, one selector per runqueue on GB202.
 /// 621.01 0x14196b4f0..62d, 0x14196ca50..cce5. The pointer-bearing
@@ -69,7 +74,7 @@ impl GrPartners {
         if !control(0x2080_0170, buf) {
             return None;
         }
-        let copy = engine_bits(buf)? & 0x3ff0_0000_0007_fe00;
+        let copy = engine_bits(buf)? & COPY_ENGINES;
         let mut select = |queue: u32| {
             let p = &mut buf[..0x90];
             p.fill(0);
@@ -366,52 +371,39 @@ pub struct AllocationPolicy {
     pub alignment: u32,
 }
 
-/// Project NVIDIA private attributes onto the miniport's local and
-/// aperture segments. 621.01 0x1418ca132, 0x1418d15fb, 0x1418d1a39,
-/// 0x1418d1b07..0x1418d1bc6, 0x1418d52e7..0x1418d532e.
-/// Mixed, indexed and reserved providers require separate adapter state.
-pub fn allocation_policy(
+// Initial segment and access projection for the current two providers.
+// This path does not claim a result for unknown C19/C78, RM alignment,
+// or the later advanced placement and residency flags.
+fn allocation_policy(
     attributes: u64,
     usage: u32,
     selectors: crate::segments::Selectors,
-    nvgl: bool,
-) -> AllocationPolicy {
-    const CPU_VISIBLE: u32 = 1;
-    const CACHED: u32 = 4;
-    const EXISTING: u32 = 0x10;
-    // 621.01 0x1418d1a19 primes CpuVisible before placement restrictions.
-    // 0x1418d5372..0x1418d538a independently publishes attribute 59
-    // as FlagsWddm2.HistoryBuffer, including for aperture allocations.
-    const HISTORY_BUFFER: u32 = 0x4000;
-    let history = attributes & (1u64 << 59) != 0;
-    let history_flag = if history { HISTORY_BUFFER } else { 0 };
-    let pin_local = !nvgl && attributes & 0x400 != 0;
-    let existing = !nvgl && attributes & 0x0100_0000 != 0;
-    let sel = selectors.normalize(pin_local, existing, usage);
-    let placement = sel.resolve(attributes & (1 << 12) != 0);
-    let cached = sel.read & 0x40 != 0;
-    let no_host_access = attributes & 0x800 != 0;
-    let local_only = pin_local || usage & 0x24_0000 != 0;
-    let mut flags = history_flag;
-    if cached {
-        flags |= CACHED | CPU_VISIBLE;
-    } else if !local_only && (history || !no_host_access) {
-        flags |= CPU_VISIBLE;
-    }
-    if existing {
-        flags |= EXISTING;
-    }
-    let host_aligned = sel.read & 1 == 0 || cached;
-    AllocationPolicy {
-        placement,
+    prebuilt: bool,
+    versions: Option<Versions>,
+) -> Result<AllocationPolicy, nv_win_abi::NtStatus> {
+    let mut state = Access {
+        attributes,
+        selectors,
+        usage,
+        secondary: 0,
+        internal: (attributes as u32 >> 8) & 0x10000,
+        extension: 0,
+    };
+    state.selectors.fold();
+    state.after_admission(attributes & 0x400 != 0, versions)?;
+    state.restrict_host(None, prebuilt)?;
+    let sel = state.selectors;
+    let host_aligned = sel.read & 1 == 0 || sel.read & 0x40 != 0;
+    Ok(AllocationPolicy {
+        placement: sel.resolve(attributes & (1 << 12) != 0),
         selectors: sel,
-        flags,
-        alignment: if !nvgl && no_host_access && host_aligned {
+        flags: state.host_flags(),
+        alignment: if attributes & 0x800 != 0 && host_aligned {
             0x10000
         } else {
             0x1000
         },
-    }
+    })
 }
 
 /// Ordinary single-adapter allocation state at the placement boundary.
@@ -421,7 +413,9 @@ pub struct AllocationInput {
     pub policy: AllocationPolicy,
     // A+60 is the surface extent. A+68 includes page rounding.
     extent: u64,
-    wide: bool,
+    /// Input row count at +6a, separate from the D3D surface height.
+    pub rows: u32,
+    pub flags: u64,
     pub size: u64,
     pub width: u32,
     pub height: u32,
@@ -433,10 +427,28 @@ pub struct AllocationInput {
 impl AllocationInput {
     pub const PRIVATE_BYTES: usize = 0x24a;
 
+    /// B+60. This need not match the allocated or aligned size at B+68.
+    pub fn extent(&self) -> u64 {
+        self.extent
+    }
+
     // 1418d6130, 1418ca0ac..11f, 1418ca2ba, 1418ca528..595.
     // Validated dwords are unaligned. The size at +ce is a later
     // serialization result, never an input to the constructor maximum.
     pub fn decode(p: &mut [u8]) -> Result<Self, nv_win_abi::NtStatus> {
+        Self::decode_inner(p, None)
+    }
+
+    /// The Windows entry point supplies the actual OS and negotiated
+    /// provider version before resolving placement or allocating storage.
+    pub fn decode_for(p: &mut [u8], versions: Versions) -> Result<Self, nv_win_abi::NtStatus> {
+        Self::decode_inner(p, Some(versions))
+    }
+
+    fn decode_inner(
+        p: &mut [u8],
+        versions: Option<Versions>,
+    ) -> Result<Self, nv_win_abi::NtStatus> {
         use nv_win_abi::NtStatus;
         let selectors = crate::segments::Selectors::decode(p).ok_or(NtStatus::INVALID_PARAMETER)?;
         let word = |i: usize| u32::from_le_bytes(p[i..i + 4].try_into().unwrap());
@@ -468,7 +480,7 @@ impl AllocationInput {
             0 => 0x7810_0000,
             n => n,
         };
-        let nvgl = word(12) == 0x4e56_474c;
+        let prebuilt = word(0xee) != 0;
         if attrs & 0x180 == 0x180 && attrs & (1 << 30) == 0 {
             if layout {
                 p[0x146..0x14e].copy_from_slice(&selected.to_le_bytes());
@@ -492,9 +504,10 @@ impl AllocationInput {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         Ok(Self {
-            policy: allocation_policy(attrs, usage, selectors, nvgl),
+            policy: allocation_policy(attrs, usage, selectors, prebuilt, versions)?,
             extent: raw,
-            wide,
+            rows,
+            flags: attrs,
             size,
             width,
             height,
@@ -510,7 +523,7 @@ impl AllocationInput {
         // zero-extends the same 32-bit getter. Preserve the other field.
         p[0x10e..0x112].copy_from_slice(&self.pitch.to_le_bytes());
         let extent = self.extent as u32;
-        if self.wide {
+        if p[0x16] & 4 != 0 {
             p[0x116..0x11e].copy_from_slice(&u64::from(extent).to_le_bytes());
         } else {
             p[0x112..0x116].copy_from_slice(&extent.to_le_bytes());
@@ -559,9 +572,9 @@ impl GpContext {
 /// The per-lane submission serial and the OS completion fence are
 /// independent DWORDs. See 0x140e3a18e..0x140e3a1ed, 0x140e3a3a8..af.
 /// One lane per set affinity bit (0x141904659..67e).
-pub const GP_LANES: usize = 8 * 5;
+pub const GP_LANES: usize = 8 * SCHEDULER_NODES as usize;
 pub fn gp_lane(node: u32, adapter: u32) -> Option<usize> {
-    if node >= 5 || adapter >= 8 {
+    if node >= SCHEDULER_NODES || adapter >= 8 {
         return None;
     }
     Some((8 * node + adapter) as usize)
@@ -600,17 +613,8 @@ pub const fn gp_sync_offset(id: u32) -> usize {
 /// 621.01 0x140e30097..0x140e30120, 0x140e303bf. Reserve an
 /// entire range only if a slot will remain empty after publication.
 pub fn gp_fits(cap: u32, put: u32, get: u32, required: u32) -> bool {
-    if put >= cap || (get >= cap && get != u32::MAX) {
-        return false;
-    }
-    let free = if get == u32::MAX || get == put {
-        cap
-    } else if get > put {
-        get - put
-    } else {
-        cap - put + get
-    };
-    required < free
+    let get = if get == u32::MAX { put } else { get };
+    crate::scheduler::ring::credits(cap, put, get).is_some_and(|free| required < free)
 }
 pub const fn gp_slot_retired(assigned: u32, completed: u32) -> bool {
     assigned == 0 || completed.wrapping_sub(assigned) < 0x8000_0000
@@ -856,11 +860,11 @@ pub fn decode_inline_gp(
 }
 
 /// GpuEngineTopology for the current single-adapter miniport.
-pub const SCHEDULER_NODES: u32 = 5;
+pub const SCHEDULER_NODES: u32 = crate::rmapi::NODE_COUNT as u32;
 
 /// Current single-adapter topology. DriverCaps and PhysicalAdapterCaps
 /// both expose the same selected paging ordinal (141951275, 1419525da).
-pub const PAGING_NODE: u32 = 2;
+pub const PAGING_NODE: u32 = crate::rmapi::PAGING.ordinal;
 
 /// The adapter owner supplies these values. Keep the VPR mirror
 /// separate, since 141944e82 initializes both before querying caps.
@@ -1109,7 +1113,7 @@ impl WddmDeviceEntry {
     }
 }
 
-/// Publish a resource handle only after every allocation succeeds. The
+/// Return the first internal ID only after every allocation succeeds. The
 /// successful prefix identifies exactly the records this call owns. As in
 /// 621.01 at 0x1418c823f, release these in ascending allocation order.
 /// The failing creator must clean up any unpublished state of its own.
@@ -1162,23 +1166,6 @@ pub struct WddmAllocationEntry {
     pub format: u32,
 }
 
-impl WddmAllocationEntry {
-    const fn empty() -> Self {
-        Self {
-            in_use: false,
-            handle: 0,
-            device_handle: 0,
-            size: 0,
-            alignment: 0x1000,
-            segment_id: WDDM_SEGMENT_VRAM,
-            width: 0,
-            height: 0,
-            pitch: 0,
-            format: 0,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WddmContextEntry {
     policy: context::Policy,
@@ -1186,6 +1173,7 @@ pub struct WddmContextEntry {
     // Copied under the adapter state lock. Paging must never borrow the
     // live hardware manager or create DMA objects while updating a root.
     root_pa: u64,
+    directory: Option<directory::Binding>,
     private_pde: u64,
     gp: GpContext,
     gp_owner: u32,
@@ -1216,6 +1204,7 @@ impl WddmContextEntry {
                 parent: 0,
             },
             root_pa: 0,
+            directory: None,
             private_pde: 0,
             gp_owner: 0,
             gp_valid: false,
@@ -1257,7 +1246,6 @@ pub struct WddmState {
     pub watchdog: RcWatchdog,
     pub sync_timeline: SyncTimeline,
     devices: [WddmDeviceEntry; MAX_WDDM_DEVICES],
-    allocations: [WddmAllocationEntry; MAX_WDDM_ALLOCATIONS],
     contexts: [WddmContextEntry; MAX_WDDM_CONTEXTS],
     processes: [VaSpace; MAX_WDDM_PROCESSES],
     hw_queues: [WddmHwQueueEntry; MAX_WDDM_HW_QUEUES],
@@ -1292,7 +1280,6 @@ impl WddmState {
             watchdog: RcWatchdog::new(),
             sync_timeline: SyncTimeline::new(),
             devices: [WddmDeviceEntry::empty(); MAX_WDDM_DEVICES],
-            allocations: [WddmAllocationEntry::empty(); MAX_WDDM_ALLOCATIONS],
             contexts: [WddmContextEntry::empty(); MAX_WDDM_CONTEXTS],
             processes: [VaSpace::empty(); MAX_WDDM_PROCESSES],
             hw_queues: [WddmHwQueueEntry::empty(); MAX_WDDM_HW_QUEUES],
@@ -1373,11 +1360,6 @@ impl WddmState {
         {
             self.system_process = 0;
         }
-        for a in &mut self.allocations {
-            if a.in_use && a.device_handle == device_handle {
-                *a = WddmAllocationEntry::empty();
-            }
-        }
         for c in &mut self.contexts {
             if c.in_use && c.device_handle == device_handle {
                 if c.system {
@@ -1423,29 +1405,9 @@ impl WddmState {
             pitch: desc.pitch,
             format: desc.format,
         };
-        if let Some(slot) = self.allocations.iter_mut().find(|a| !a.in_use) {
-            *slot = entry;
-        }
+        // The caller keeps this record in the nonpaged allocation itself.
+        // Device teardown does not own the adapter's allocation reference.
         Ok(entry)
-    }
-
-    #[inline(never)]
-    pub fn describe_allocation(&self, alloc_handle: u32) -> Option<WddmAllocationEntry> {
-        self.allocations
-            .iter()
-            .find(|a| a.in_use && a.handle == alloc_handle)
-            .copied()
-    }
-
-    #[inline(never)]
-    pub fn destroy_allocation(&mut self, alloc_handle: u32) -> NvStatus {
-        for a in &mut self.allocations {
-            if a.in_use && a.handle == alloc_handle {
-                *a = WddmAllocationEntry::empty();
-                return NvStatus::OK;
-            }
-        }
-        NvStatus::OBJECT_NOT_FOUND
     }
 
     #[inline(never)]
@@ -1474,6 +1436,7 @@ impl WddmState {
             system: false,
             gp: GpContext::default(),
             root_pa: 0,
+            directory: None,
             private_pde: 0,
             gp_owner: 0,
             gp_valid: false,
@@ -1730,6 +1693,9 @@ impl WddmState {
                 .set_root_page_table(pa, Aperture::SystemCoherent)
                 .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         }
+        if self.contexts[i].root_pa != pa {
+            self.contexts[i].directory = None;
+        }
         self.contexts[i].root_pa = pa;
         self.contexts[i].private_pde = pde;
         Ok(())
@@ -1749,6 +1715,7 @@ impl WddmState {
             .find(|c| c.in_use && c.handle == context)
         {
             c.root_pa = 0;
+            c.directory = None;
             c.private_pde = 0;
         }
     }
@@ -2162,7 +2129,7 @@ mod tests {
         }
     }
 
-    fn simple_policy(attributes: u64, usage: u32, selector: u32, nvgl: bool) -> AllocationPolicy {
+    fn simple_policy(attributes: u64, usage: u32, selector: u32) -> AllocationPolicy {
         let s = selector as u8;
         allocation_policy(
             attributes,
@@ -2173,8 +2140,10 @@ mod tests {
                 preferred: s.isolate_lowest_one(),
                 explicit: 0,
             },
-            nvgl,
+            false,
+            None,
         )
+        .unwrap()
     }
 
     #[test]
@@ -2648,7 +2617,7 @@ mod tests {
             assert_eq!(completed[scheduler_node(node as u32, 0).unwrap()], *value);
         }
         assert_eq!(scheduler_node(0, 1), None);
-        assert_eq!(scheduler_node(5, 0), None);
+        assert_eq!(scheduler_node(SCHEDULER_NODES, 0), None);
         assert_eq!(scheduler_node(u32::MAX, 0), None);
     }
 
@@ -2832,7 +2801,7 @@ mod tests {
         seq[lane] = u32::MAX;
         assert_eq!(reserve_gp_sequence(&mut seq, lane), Some(0));
         assert_eq!(gp_lane(0, 8), None);
-        assert_eq!(gp_lane(5, 0), None);
+        assert_eq!(gp_lane(SCHEDULER_NODES, 0), None);
         assert_eq!(reserve_gp_sequence(&mut seq, GP_LANES), None);
         assert_ne!(gp_identity(3, 4), gp_identity(4, 4));
         assert_ne!(gp_identity(3, 4), gp_identity(3, 5));
@@ -3020,10 +2989,12 @@ mod tests {
     #[test]
     fn history_precision_requires_all_nodes_and_preserves_the_tail() {
         let mut out = [7; SCHEDULER_NODES as usize + 1];
-        assert_eq!(history_precision(&mut out[..4]), None);
-        assert_eq!(out, [7; 6]);
+        let count = SCHEDULER_NODES as usize;
+        assert_eq!(history_precision(&mut out[..count - 1]), None);
+        assert_eq!(out, [7; SCHEDULER_NODES as usize + 1]);
         assert_eq!(history_precision(&mut out), Some(()));
-        assert_eq!(out, [64, 64, 64, 64, 64, 7]);
+        assert_eq!(&out[..count], &[64; SCHEDULER_NODES as usize]);
+        assert_eq!(out[count], 7);
     }
 
     #[test]
@@ -3098,16 +3069,13 @@ mod tests {
             (1, 0x40000, 0x4000), // usage restricts CPU visibility
             (1, 0x200000, 0x4000),
         ] {
-            let policy = simple_policy(history | 0x800, usage, preference, false);
+            let policy = simple_policy(history | 0x800, usage, preference);
             assert_eq!(policy.flags, expected);
         }
-        assert_eq!(
-            simple_policy(history | 0x0100_0000, 0, 2, false).flags,
-            0x4011
-        );
-        assert_eq!(simple_policy(history, 0, 2, true).flags, 0x4001);
+        assert_eq!(simple_policy(history | 0x0100_0000, 0, 2).flags, 0x4011);
+        assert_eq!(simple_policy(history, 0, 2).flags, 0x4001);
         for bit in 0..64 {
-            let flags = simple_policy(1u64 << bit, 0, 2, false).flags;
+            let flags = simple_policy(1u64 << bit, 0, 2).flags;
             assert_eq!(flags & 0x4000 != 0, bit == 59);
         }
     }
@@ -3117,14 +3085,11 @@ mod tests {
         let surface = standard_surface(1, 1920, 1080, 32).unwrap();
         assert_eq!(surface.pitch, 7680);
         assert_eq!(surface.attributes, 0x80a);
-        let primary = simple_policy(surface.attributes, surface.usage, surface.segments, false);
+        let primary = simple_policy(surface.attributes, surface.usage, surface.segments);
         assert_eq!((primary.placement.read, primary.flags), (2, 0));
-        assert_eq!(simple_policy(0x800, 0x240000, 0x41, false).flags, 0);
-        assert_eq!(
-            simple_policy(0x800, 0x81008000, 0x40, false).placement.read,
-            1
-        );
-        assert_eq!(simple_policy(0x800, 0, 1, true).placement.preferred, 2);
+        assert_eq!(simple_policy(0x800, 0x240000, 0x41).flags, 0);
+        assert_eq!(simple_policy(0x800, 0x81008000, 0x40).placement.read, 1);
+        assert_eq!(simple_policy(0x800, 0, 1).placement.preferred, 2);
     }
 
     #[test]
@@ -3134,7 +3099,7 @@ mod tests {
         assert_eq!((stage.pitch, stage.rows), (256, 9));
         assert_eq!((shadow.pitch, shadow.rows), (128, 16));
         for surface in [stage, shadow] {
-            let policy = simple_policy(surface.attributes, surface.usage, surface.segments, false);
+            let policy = simple_policy(surface.attributes, surface.usage, surface.segments);
             assert_eq!((policy.placement.read, policy.flags), (1, 5));
         }
         assert!(standard_surface(3, u32::MAX, 1080, 32).is_none());
@@ -3170,7 +3135,9 @@ mod tests {
         assert_eq!(alloc.size, 0x2_0000);
         assert_eq!(alloc.segment_id, 2);
         assert_eq!(WDDM_SEGMENT_APERTURE, 1);
-        assert_eq!(st.describe_allocation(alloc.handle), Some(alloc));
+        let refs = allocation::References::construction();
+        assert!(refs.retain()); // adapter
+        assert!(refs.retain()); // open
 
         let ctx = st.create_context(dev, 0, 1).unwrap();
         st.record_paging_op();
@@ -3205,9 +3172,13 @@ mod tests {
         assert_eq!(st.set_power_state(9), NvStatus::INVALID_ARGUMENT);
 
         assert_eq!(st.destroy_context(ctx), NvStatus::OK);
-        assert_eq!(st.destroy_allocation(alloc.handle), NvStatus::OK);
+        assert!(!refs.release()); // unregister
+        assert!(!refs.release()); // destroy leaves the open reference
+        assert_eq!(refs.count(), 1);
+        assert!(refs.release());
+        assert!(!refs.retain());
         assert_eq!(st.destroy_device(dev), NvStatus::OK);
-        assert_eq!(st.describe_allocation(alloc.handle), None);
+        assert_eq!(refs.count(), 0);
     }
 
     #[test]

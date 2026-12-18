@@ -543,22 +543,11 @@ mod tests {
     };
     use nv_win_core::gpu::MmioAccess;
 
-    // Host-test mocks for the AtDpc-level spinlock entry points (tests/miniport/host.rs only
-    // provides the RaiseToDpc pair; these are linked only into the offline test binary).
-    #[unsafe(no_mangle)]
-    unsafe extern "system" fn KeInitializeSpinLock(_: *mut crate::nt::KSpinLock) {}
-    #[unsafe(no_mangle)]
-    unsafe extern "system" fn KeAcquireSpinLockAtDpcLevel(lock: *mut crate::nt::KSpinLock) {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        while unsafe { AtomicUsize::from_ptr(lock) }.swap(1, Ordering::Acquire) != 0 {
-            std::thread::yield_now();
-        }
-    }
-    #[unsafe(no_mangle)]
-    unsafe extern "system" fn KeReleaseSpinLockFromDpcLevel(lock: *mut crate::nt::KSpinLock) {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        unsafe { AtomicUsize::from_ptr(lock) }.store(0, Ordering::Release);
-    }
+    // Merge note: the AtDpc-level spinlock mocks formerly defined here were removed;
+    // tests/miniport/host.rs (game/main side) now provides KeInitializeSpinLock,
+    // KeAcquireSpinLockAtDpcLevel and KeReleaseSpinLockFromDpcLevel crate-wide,
+    // including TEST_IRQL assertions. Display tests that acquire the lock at
+    // DISPATCH_LEVEL must set the host IRQL accordingly.
 
     #[test]
     fn pushbuf_params_0x2080_0a58_match_linux_layout() {
