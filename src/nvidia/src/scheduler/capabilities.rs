@@ -70,6 +70,19 @@ impl Capabilities {
         self.architecture_1b0 |= architecture >= 0x1b0;
     }
 
+    /// Stage-1 0x10E fix (2026-12-18, GB203): whether the FLUSH_TLB paging
+    /// path can build its channel flush command. Both flags are populated
+    /// only by the verified GB202/R620 producer
+    /// (`rmapi::native_preemption_for_model` -> `update_architecture`); any
+    /// other probed identity keeps the default all-false capabilities, so the
+    /// flush gate in `kernel-wddm/src/dxgk/page_table.rs` rejects every
+    /// FLUSH_TLB there. StartDevice uses this predicate to fail cleanly
+    /// before dxgkrnl proceeds to VidMm setup on an adapter whose advertised
+    /// GPU-MMU paging this driver cannot serve.
+    pub fn paging_flush_servable(self) -> bool {
+        self.architecture_1b0 && self.wide_signal
+    }
+
     pub fn context_timeout(self) -> bool {
         self.bits & CONTEXT_TIMEOUT != 0
     }

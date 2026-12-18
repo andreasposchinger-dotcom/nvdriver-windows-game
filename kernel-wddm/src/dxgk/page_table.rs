@@ -236,7 +236,9 @@ pub(super) unsafe fn flush(
     // native_preemption_for_model derives these fields from the probed
     // GB202 boot identity. Other capability combinations need their own
     // verified producer. Never turn a missing channel into a BAR0 flush.
-    if !ctx.preemption_caps.architecture_1b0 || !ctx.preemption_caps.wide_signal {
+    // Stage-1 0x10E fix: the shared predicate also gates StartDevice, so an
+    // adapter that cannot serve FLUSH_TLB never reaches VidMm setup.
+    if !ctx.preemption_caps.paging_flush_servable() {
         return Err(NtStatus::NOT_SUPPORTED.raw());
     }
     let Some(system) = (unsafe { arg.h_system_context.cast::<WddmContextWrapper>().as_ref() })

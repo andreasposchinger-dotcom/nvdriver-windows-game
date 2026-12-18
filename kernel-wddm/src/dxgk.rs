@@ -2455,6 +2455,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // The live session implementation supports Blackwell2. A terminal
     // error on this path cannot fall through to adapter publication.
     let mut uuid = None;
+    // Stage-1 0x10E fix (b): carries a failed display channel alloc out of
+    // the Blackwell2 block so StartDevice can fail cleanly below instead of
+    // letting dxgkrnl proceed to VidMm/paging setup on a half-initialized
+    // adapter (the 2026-12-18 GB203 crash shape: DispAlEr 0xca7d rejected,
+    // DispInit 0xffff, yet StartDevice returned SUCCESS).
+    let mut disp_alloc_error = None;
     if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
         let board = boot_board(ctx, platform, device);
         let result = unsafe {
@@ -2504,7 +2510,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
 
         // Allocate the NvDisplay core (0xca7d) + window (0xca7e) pushbuffer channels
         // through the live GSP-RM session (0x2080_0a58 + GSP_RM_ALLOC). PASSIVE_LEVEL
-        // under gsp_lock; failure is non-fatal for compute (display DDIs stay software).
+        // under gsp_lock. Stage-1 0x10E fix (b): failure is no longer non-fatal —
+        // a rejected alloc is carried out of this block and fails StartDevice
+        // cleanly below (display-plan.md risk #3: GSP-RM may reject display
+        // allocs; the driver must handle that gracefully, not crash the OS).
         // (Merge: kept from the display M1 side; game/main removed the destructive
         // BAR1 read/write probe + FLR reset that used to follow — those stay removed.)
         if gsp.ready
@@ -2523,6 +2532,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 0,
                 0,
             );
+            if res != nv_win_abi::NvStatus::OK || !dc.ready {
+                disp_alloc_error = Some(res);
+            }
         }
         // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
         // (D3DKMTLock2 on the local segment) land 1:1 at the exact VRAM offset mapped by GPU PTEs.
@@ -2538,16 +2550,58 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         }
     }
 
-    // The last available result on successful single-adapter startup.
-    // Earlier stage results are independent of instance attachment.
-    ctx.rm_server
-        .complete_gpu_init(nv_win_abi::NvStatus::OK, uuid.unwrap_or_default());
-    ctx.access.bind();
+    // Stage-1 0x10E fix: compute the preemption caps before the startup gates
+    // that depend on them (moved up from below access.bind(); the assignment
+    // itself is unchanged and still precedes adapter publication).
     ctx.preemption_caps = nv_win_core::rmapi::native_preemption_for_model(
         identity,
         ctx.preemption_settings,
         ctx.model.adapter(),
     );
+
+    // Fix (b): the display core/window channel alloc was attempted and
+    // rejected (klog DispAlEr/DispInit). Fail StartDevice cleanly with a
+    // proper error NTSTATUS so dxgkrnl never proceeds to VidMm/paging setup
+    // on a half-initialized adapter — the device shows Code 10 and the
+    // desktop stays on the iGPU instead of bugchecking 0x10E later.
+    if let Some(nv) = disp_alloc_error {
+        klog::record(
+            b"DispFail",
+            u64::from(nv.0),
+            u64::from(identity.boot_id.chip_id),
+            0,
+            0,
+        );
+        unsafe { release_device_info(ctx) };
+        return NtStatus::from_nv_status(nv).raw();
+    }
+
+    // Fix (c): paging servability gate. The driver advertises GPU-MMU paging
+    // (GpuMmuCaps flags/VA levels, DriverCaps MemoryManagementCaps, paging
+    // node) unconditionally, but the FLUSH_TLB path can only build its channel
+    // flush command for identities whose preemption caps came from the
+    // verified GB202/R620 producer (native_preemption_for_model). On any other
+    // identity (e.g. the GB203 stage-1 card, chip 0x1b3) dxgmms2 issues
+    // FLUSH_TLB requests this driver cannot serve. Fail StartDevice earlier
+    // instead of advertising what we cannot serve; remove this gate only when
+    // a verified non-GB202 flush producer exists.
+    if !ctx.preemption_caps.paging_flush_servable() {
+        klog::record(
+            b"PgGate",
+            u64::from(identity.boot_id.chip_id),
+            u64::from(u8::from(ctx.preemption_caps.architecture_1b0)),
+            u64::from(u8::from(ctx.preemption_caps.wide_signal)),
+            0,
+        );
+        unsafe { release_device_info(ctx) };
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+
+    // The last available result on successful single-adapter startup.
+    // Earlier stage results are independent of instance attachment.
+    ctx.rm_server
+        .complete_gpu_init(nv_win_abi::NvStatus::OK, uuid.unwrap_or_default());
+    ctx.access.bind();
     set_active_adapter_ctx(ctx as *mut WddmAdapterContext);
     unsafe { start_hw_completion_poller(ctx) };
 
@@ -10366,5 +10420,87 @@ mod stage1_10e_tests {
         let dev = &mut *ctx as *mut WddmAdapterContext as Pvoid;
         let st = unsafe { dxgk_ddi_build_paging_buffer(dev, &mut arg as *mut _ as Pvoid) };
         assert_eq!(st, NtStatus::SUCCESS.raw());
+    }
+
+    /// Stage-1 fix (c) predicate: default capabilities (any identity outside
+    /// the verified GB202/R620 producer) are not flush-servable; the GB202
+    /// boot identity (architecture 0x1b0) populates both flags.
+    #[test]
+    fn paging_flush_servable_matches_the_verified_producer() {
+        use nv_win_core::scheduler::capabilities::Capabilities;
+        let default = Capabilities::default();
+        assert!(!default.paging_flush_servable());
+        let mut gb202 = Capabilities::default();
+        gb202.update_architecture(0x1b0, 2);
+        assert!(gb202.paging_flush_servable());
+        // architecture 0x170 implementation < 2 sets neither flag.
+        let mut old = Capabilities::default();
+        old.update_architecture(0x170, 1);
+        assert!(!old.paging_flush_servable());
+    }
+
+    /// Stage-1 fix (b)/(c) identity shapes, taken from the crash klog
+    /// (ProbeOK a=0x1b3000a1 b=0x1b3a1000 c=0x1b3 = GB203) and the verified
+    /// GB202 baseline (boot42 0x1b2a1000). native_preemption_for_model only
+    /// populates caps for chip 0x1b2 + R620, so the GB203 shape must stay
+    /// non-servable and the GB202 shape must be servable.
+    #[test]
+    fn start_device_paging_gate_identity_shapes() {
+        use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
+        use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
+        use nv_win_core::gpu::ProbedIdentity;
+        use nv_win_core::settings::PreemptionSettings;
+
+        let identity = |boot0: u32, boot42: u32| ProbedIdentity {
+            boot0,
+            boot42,
+            boot_id: BootId::decode(boot0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        };
+        let gb203 = identity(0x1b3000a1, 0x1b3a1000);
+        assert_eq!(gb203.boot_id.chip_id, 0x1b3);
+        let caps = nv_win_core::rmapi::native_preemption_for_model(
+            gb203,
+            PreemptionSettings::default(),
+            0x2600,
+        );
+        assert!(
+            !caps.paging_flush_servable(),
+            "GB203 must not pass the StartDevice paging gate"
+        );
+
+        let gb202 = identity(0x1b2000a1, 0x1b2a1000);
+        assert_eq!(gb202.boot_id.chip_id, 0x1b2);
+        let caps = nv_win_core::rmapi::native_preemption_for_model(
+            gb202,
+            PreemptionSettings::default(),
+            0x2600,
+        );
+        assert!(
+            caps.paging_flush_servable(),
+            "GB202/R620 must keep passing the StartDevice paging gate"
+        );
+    }
+
+    /// Stage-1 fix (b) error mapping: the observed display-alloc failure
+    /// (DispInit a=0xffff = NV_ERR_GENERIC after GSP-RM status 0x36) must
+    /// surface as a proper error NTSTATUS from StartDevice, and the paging
+    /// gate returns STATUS_NOT_SUPPORTED.
+    #[test]
+    fn start_device_failure_statuses_are_proper_errors() {
+        use nv_win_core::gpu::display::channels::NV_ERR_GENERIC;
+        assert_eq!(NV_ERR_GENERIC.0, 0xffff);
+        assert_eq!(
+            NtStatus::from_nv_status(NV_ERR_GENERIC),
+            NtStatus::UNSUCCESSFUL
+        );
+        assert_eq!(
+            NtStatus::from_nv_status(nv_win_abi::NvStatus::NOT_SUPPORTED),
+            NtStatus::NOT_SUPPORTED
+        );
+        assert!(NtStatus::from_nv_status(NV_ERR_GENERIC).raw() < 0);
+        assert!(NtStatus::NOT_SUPPORTED.raw() < 0);
     }
 }
