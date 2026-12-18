@@ -1376,12 +1376,27 @@ fn engine_reset_orders_physical_node_and_irql_and_preserves_rejected_outputs() {
     });
 }
 
+/// `COLLECTION_TICKS` (rmapi/recovery.rs) is a process-global static, so
+/// the CollectDbgInfo tests that sample QPC and read it back through the
+/// RM escape query must not run concurrently — cargo runs tests in
+/// parallel by default. Serialize them on this lock (poison-tolerant so
+/// one panicking test cannot cascade into the other).
+static DIAGNOSTICS_QPC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn diagnostics_qpc_guard() -> std::sync::MutexGuard<'static, ()> {
+    DIAGNOSTICS_QPC_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn diagnostics_sample_before_buffer_checks_and_publish_progress_records() {
+    let _diag_guard = diagnostics_qpc_guard();
     with_adapter(|ctx| {
         use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2};
         use nv_win_core::rmapi::recovery::{
-            CHECKSUM_OFFSET, HEAD_PRESENT, LENGTH_OFFSET, PROGRESS_RECORD_SIZE,
+            CHECKSUM_OFFSET, DIAGNOSTIC_TERMINATOR, HEAD_PRESENT, LENGTH_OFFSET,
+            PROGRESS_RECORD_SIZE, TERMINATOR_SIZE,
         };
         let p = from_mut(ctx).cast();
         let mut b = [0xc5u8; 96];
@@ -1392,22 +1407,29 @@ fn diagnostics_sample_before_buffer_checks_and_publish_progress_records() {
             let mut args = [0x117usize, b.as_mut_ptr() as usize, length, 0];
             let status = unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) };
             if length < 32 {
-                // Too small for the NVCD header: nothing is written.
+                // Too small for the NVCD header + terminator: nothing is
+                // written, but the QPC sample below still landed.
                 assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
                 assert_eq!(b, [0xc5; 96]);
             } else {
-                // Bug 2472 (H2) FIXED: the header is finalized (length and
-                // checksum) and the call succeeds. The adapter is idle, so
-                // no progress records are emitted and the tail stays untouched.
+                // R5 envelope: the idle adapter needs no progress records,
+                // so the body is just the terminator; the header is
+                // finalized (length + additive checksum) and the call
+                // succeeds. Bytes past the published length stay untouched.
                 assert_eq!(status, NtStatus::SUCCESS.raw());
                 assert_eq!(&b[..4], b"NVCD");
-                assert_eq!(&b[LENGTH_OFFSET..LENGTH_OFFSET + 4], &28u32.to_le_bytes());
+                let total = 28 + TERMINATOR_SIZE;
+                assert_eq!(
+                    &b[LENGTH_OFFSET..LENGTH_OFFSET + 4],
+                    &(total as u32).to_le_bytes()
+                );
                 assert_eq!(
                     &b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4],
                     &0u32.to_le_bytes(),
-                    "empty body checksum"
+                    "checksum of the zero terminator"
                 );
-                assert_eq!(&b[28..length], &[0xc5; 96][28..length]);
+                assert_eq!(&b[28..total], &DIAGNOSTIC_TERMINATOR);
+                assert_eq!(&b[total..length], &[0xc5; 96][total..length]);
                 assert_eq!(&b[length..], &[0xc5; 96][length..]);
             }
             let mut packet = [0; 0x54];
@@ -1426,7 +1448,8 @@ fn diagnostics_sample_before_buffer_checks_and_publish_progress_records() {
             assert_eq!(&packet[76..84], &ticks.to_le_bytes());
         }
         // With lane activity the TDR section carries a real per-node
-        // progress record instead of only the zeroed 28-byte header.
+        // progress record followed by the terminator, and the length +
+        // checksum are published only because every stage completed.
         let lane = gp_lane(0, 0).unwrap();
         ctx.lanes[lane].submitted.store(49, Ordering::Release);
         let mut r = scheduler::SubmissionRecord::new(1, 49, 7, true);
@@ -1442,9 +1465,9 @@ fn diagnostics_sample_before_buffer_checks_and_publish_progress_records() {
         assert_eq!(&b[..4], b"NVCD");
         let total =
             u32::from_le_bytes(b[LENGTH_OFFSET..LENGTH_OFFSET + 4].try_into().unwrap()) as usize;
-        assert_eq!(total, 28 + PROGRESS_RECORD_SIZE);
+        assert_eq!(total, 28 + PROGRESS_RECORD_SIZE + TERMINATOR_SIZE);
         assert_ne!(&b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4], &[0u8; 4]);
-        let rec = &b[28..total];
+        let rec = &b[28..28 + PROGRESS_RECORD_SIZE];
         assert_eq!(u32::from_le_bytes(rec[0..4].try_into().unwrap()), 0, "node");
         assert_eq!(
             u32::from_le_bytes(rec[4..8].try_into().unwrap()),
@@ -1476,7 +1499,115 @@ fn diagnostics_sample_before_buffer_checks_and_publish_progress_records() {
             42,
             "enqueue tick of the accepted-but-unissued head"
         );
+        // The terminator follows the record inside the published length.
+        assert_eq!(&b[28 + PROGRESS_RECORD_SIZE..total], &DIAGNOSTIC_TERMINATOR);
         assert_eq!(&b[total..], &[0xc5; 96][total..], "tail untouched");
+    });
+}
+
+/// [V] R5 envelope failure path (parity.md §8:2101/2107, [D]): a stage
+/// that cannot complete fails the collection — the partial writes stay,
+/// the length/checksum are NOT published (left zero), and the call
+/// returns STATUS_UNSUCCESSFUL (C0000001h) instead of publishing a
+/// truncated body as success. The QPC sample still precedes validation
+/// even on this failure (parity.md §8:2089). The body record layout and
+/// terminator content remain port-defined [A] pending a stock capture.
+#[test]
+fn diagnostics_stage_failure_returns_unsuccessful_with_partial_writes() {
+    let _diag_guard = diagnostics_qpc_guard();
+    with_adapter(|ctx| {
+        use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2};
+        use nv_win_core::rmapi::recovery::{
+            CHECKSUM_OFFSET, LENGTH_OFFSET, PROGRESS_RECORD_SIZE, TERMINATOR_SIZE,
+        };
+        let p = from_mut(ctx).cast();
+        // Two lanes with unreported work: lane 0 (node 0) and lane 16
+        // (node 2). Each needs one 32-byte record, plus the 4-byte
+        // terminator after the 28-byte header.
+        for (lane, fence) in [
+            (gp_lane(0, 0).unwrap(), 49u32),
+            (gp_lane(2, 0).unwrap(), 7u32),
+        ] {
+            ctx.lanes[lane].submitted.store(fence, Ordering::Release);
+            let mut r = scheduler::SubmissionRecord::new(1, fence, 7, true);
+            r.enqueue_ticks = 42;
+            assert_eq!(ctx.tracking[lane].accept(r), Some(0));
+        }
+        let mut b = [0xc5u8; 96];
+        // (a) The buffer fits the header + ONE record + terminator but
+        // not the second record: the progress stage fails after partial
+        // writes.
+        let capacity = 28 + PROGRESS_RECORD_SIZE + TERMINATOR_SIZE;
+        b.fill(0xc5);
+        let ticks = 0x0102_0304_0506_0780u64;
+        crate::host::set_ticks(ticks as i64);
+        let mut args = [0x117usize, b.as_mut_ptr() as usize, capacity, 0];
+        let status = unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) };
+        assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+        // Partial writes retained: the header and the FIRST lane's record.
+        assert_eq!(&b[..4], b"NVCD");
+        assert_ne!(&b[4..20], &[0u8; 16], "GUID prefix written");
+        let rec = &b[28..28 + PROGRESS_RECORD_SIZE];
+        assert_eq!(
+            u32::from_le_bytes(rec[0..4].try_into().unwrap()),
+            0,
+            "node 0 record first"
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+            49,
+            "sent fence"
+        );
+        // Nothing published: length and checksum stay zero and the
+        // terminator stage never ran.
+        assert_eq!(&b[LENGTH_OFFSET..LENGTH_OFFSET + 4], &[0u8; 4]);
+        assert_eq!(&b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4], &[0u8; 4]);
+        assert_eq!(
+            &b[28 + PROGRESS_RECORD_SIZE..capacity],
+            &[0xc5; 96][28 + PROGRESS_RECORD_SIZE..capacity],
+            "terminator not written on stage failure"
+        );
+        assert_eq!(&b[capacity..], &[0xc5; 96][capacity..], "tail untouched");
+        // QPC-before-validation holds even on this stage failure.
+        let mut packet = [0; 0x54];
+        for (i, v) in [
+            (0, NVL_ESC_SIGNATURE),
+            (4, NVL_ESC_VERSION_1_2),
+            (8, 0x54),
+            (12, NVL_ESC_CLIENT_SIGNATURE),
+            (16, 0x0100_002b),
+            (48, u32::MAX),
+        ] {
+            packet[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        ctx.rm_server.recovery.clear();
+        assert_eq!(ctx.rm_server.dispatch_nvl_escape(None, &mut packet), Ok(84));
+        assert_eq!(&packet[76..84], &ticks.to_le_bytes());
+        // (b) A buffer too small for even one record: header-only
+        // partial write, still UNSUCCESSFUL, still nothing published.
+        b.fill(0xc5);
+        let mut args = [0x117usize, b.as_mut_ptr() as usize, 32, 0];
+        assert_eq!(
+            unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) },
+            NtStatus::UNSUCCESSFUL.raw()
+        );
+        assert_eq!(&b[..4], b"NVCD");
+        assert_eq!(&b[LENGTH_OFFSET..LENGTH_OFFSET + 4], &[0u8; 4]);
+        assert_eq!(&b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4], &[0u8; 4]);
+        assert_eq!(&b[28..], &[0xc5; 96][28..], "only the header was written");
+        // (c) Contrast — publish-only-on-success: the same lanes with an
+        // adequate buffer complete every stage and publish length +
+        // additive checksum.
+        b.fill(0xc5);
+        let mut args = [0x117usize, b.as_mut_ptr() as usize, b.len(), 0];
+        assert_eq!(
+            unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) },
+            NtStatus::SUCCESS.raw()
+        );
+        let total =
+            u32::from_le_bytes(b[LENGTH_OFFSET..LENGTH_OFFSET + 4].try_into().unwrap()) as usize;
+        assert_eq!(total, 28 + 2 * PROGRESS_RECORD_SIZE + TERMINATOR_SIZE);
+        assert_ne!(&b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4], &[0u8; 4]);
     });
 }
 

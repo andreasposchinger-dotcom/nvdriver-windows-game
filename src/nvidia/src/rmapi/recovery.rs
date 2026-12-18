@@ -138,6 +138,22 @@ pub fn diagnostic_header(capacity: usize) -> Option<[u8; 28]> {
 // are still under REA (docs/parity.md §8, function 2213); the layout
 // below is the clean-room port format: the 28-byte header followed by
 // one fixed-size progress record per node/engine with unreported work.
+//
+// R5 envelope alignment (parity.md §8:2101, [D]): the stock collector
+// samples QPC before buffer validation, gates on a 0x20 minimum, starts
+// the NVCD+GUID header, builds a STAGED body, appends a terminator, and
+// publishes the length plus an additive checksum ONLY on full success;
+// each enabled stage can fail after partial writes, and the call then
+// returns STATUS_UNSUCCESSFUL (C0000001h) with the partial writes
+// retained and the length/checksum left zero. The port aligns that
+// envelope. Stock's stage list (RM state -> directory -> OS/adapter ->
+// optional stages) is NOT ported: the first stock stage (1400e5de0)
+// depends on global RM ownership and no evidence permits an invented
+// stream [A]. The port's body stages are therefore port-defined:
+// (1) the per-lane progress records below, (2) the terminator. The
+// record layout, terminator content, length/checksum field offsets and
+// checksum word size all remain port-defined [A] pending a stock TDR
+// capture (captures/golden/).
 
 /// Byte offset of the total block length inside the NVCD header.
 pub const LENGTH_OFFSET: usize = 20;
@@ -145,6 +161,15 @@ pub const LENGTH_OFFSET: usize = 20;
 pub const CHECKSUM_OFFSET: usize = 24;
 /// Size of one serialized per-node progress record.
 pub const PROGRESS_RECORD_SIZE: usize = 32;
+/// Size of the body terminator. 140dfaca4..c5 initializes the 1Ch-byte
+/// header only when space for the terminator also exists, and the 0x20
+/// minimum gate leaves exactly 0x20 - 0x1C = 4 bytes for it
+/// (parity.md §8:2101: the collector "appends a terminator").
+pub const TERMINATOR_SIZE: usize = 4;
+/// Port-defined terminator content [A]: the available material pins
+/// that a terminator is appended but not its bytes. Four zero bytes are
+/// a placeholder until a stock TDR capture (captures/golden/) exists.
+pub const DIAGNOSTIC_TERMINATOR: [u8; TERMINATOR_SIZE] = [0; TERMINATOR_SIZE];
 
 /// Head-state bits for [`NodeProgress::head_state`].
 pub const HEAD_PRESENT: u32 = 1;
@@ -197,6 +222,24 @@ pub fn diagnostic_checksum(body: &[u8]) -> u32 {
         word[..chunk.len()].copy_from_slice(chunk);
         acc.wrapping_add(u32::from_le_bytes(word))
     })
+}
+
+/// Finalization (parity.md §8:2101, [D]): publish the total block length
+/// and the additive body checksum ONLY when every stage completed. The
+/// caller must invoke this solely on the full-success path — a stage
+/// failure leaves both fields zero so the dump shows an incomplete
+/// collection (the pre-fix 2472 shape, now honestly signalled by the
+/// UNSUCCESSFUL return instead of being published as success).
+/// `total` counts the 28-byte header, the body records and the
+/// terminator; the checksum covers everything after the header.
+/// Port-defined [A]: the stock offsets of the length/checksum fields,
+/// the length value's exact meaning and the checksum word size are not
+/// pinned by the available material.
+pub fn finalize_diagnostic(out: &mut [u8], total: usize) -> u32 {
+    let checksum = diagnostic_checksum(&out[28..total]);
+    out[LENGTH_OFFSET..LENGTH_OFFSET + 4].copy_from_slice(&(total as u32).to_le_bytes());
+    out[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4].copy_from_slice(&checksum.to_le_bytes());
+    checksum
 }
 
 #[cfg(test)]
@@ -262,5 +305,72 @@ mod tests {
         let mut out = [0u8; PROGRESS_RECORD_SIZE];
         assert!(write_progress_record(&mut out, &rec));
         assert_eq!(diagnostic_checksum(&out), 2 + 49 + 48 + 48 + 7 + 2_000);
+    }
+
+    /// [V] R5 envelope: the 0x20 gate is exactly header + terminator, the
+    /// terminator is appended after the body stages, and finalization
+    /// publishes the length plus the ADDITIVE checksum over everything
+    /// after the 28-byte header. Additive correctness is checked against
+    /// an independent word-by-word recomputation.
+    #[test]
+    fn terminator_and_finalization_follow_the_staged_envelope() {
+        // 0x20 minimum = 28-byte header + 4-byte terminator.
+        assert_eq!(TERMINATOR_SIZE, 0x20 - 28);
+        assert!(diagnostic_header(0x20 - 1).is_none());
+        assert!(diagnostic_header(0x20).is_some());
+        // Full success shape: header + one record + terminator.
+        let total = 28 + PROGRESS_RECORD_SIZE + TERMINATOR_SIZE;
+        let mut out = [0u8; 28 + PROGRESS_RECORD_SIZE + TERMINATOR_SIZE];
+        let header = diagnostic_header(out.len()).unwrap();
+        out[..28].copy_from_slice(&header);
+        let rec = NodeProgress {
+            node: 2,
+            engine: 0,
+            submitted: 49,
+            completed: 48,
+            processed: 48,
+            head_state: HEAD_PRESENT | HEAD_ISSUED | HEAD_CHANNEL,
+            head_ticks: 2_000,
+        };
+        assert!(write_progress_record(&mut out[28..], &rec));
+        let body_end = 28 + PROGRESS_RECORD_SIZE;
+        out[body_end..total].copy_from_slice(&DIAGNOSTIC_TERMINATOR);
+        let published = finalize_diagnostic(&mut out, total);
+        // Length published only now, covering header + body + terminator.
+        assert_eq!(
+            u32::from_le_bytes(out[LENGTH_OFFSET..LENGTH_OFFSET + 4].try_into().unwrap()),
+            total as u32
+        );
+        // Additive checksum: independent recomputation over the body.
+        let mut expected = 0u32;
+        for word in out[28..total].chunks(4) {
+            let mut b = [0u8; 4];
+            b[..word.len()].copy_from_slice(word);
+            expected = expected.wrapping_add(u32::from_le_bytes(b));
+        }
+        assert_eq!(published, expected);
+        assert_eq!(
+            u32::from_le_bytes(
+                out[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            expected
+        );
+        // The checksum is additive over the record words plus the zero
+        // terminator: node+submitted+completed+processed+state plus the
+        // low head_ticks word (engine and the high tick word are zero).
+        assert_eq!(published, 2 + 49 + 48 + 48 + 7 + 2_000);
+        // Idle success shape: header + terminator only, checksum of the
+        // zero terminator is zero but the length is still published.
+        let mut idle = [0u8; 0x20];
+        let idle_header = diagnostic_header(idle.len()).unwrap();
+        idle[..28].copy_from_slice(&idle_header);
+        idle[28..].copy_from_slice(&DIAGNOSTIC_TERMINATOR);
+        assert_eq!(finalize_diagnostic(&mut idle, 0x20), 0);
+        assert_eq!(
+            u32::from_le_bytes(idle[LENGTH_OFFSET..LENGTH_OFFSET + 4].try_into().unwrap()),
+            0x20
+        );
     }
 }

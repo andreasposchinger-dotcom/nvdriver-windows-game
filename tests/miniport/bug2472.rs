@@ -1112,7 +1112,10 @@ fn every_dispatch_failure_consumes_the_head() {
 /// UNSUCCESSFUL (parity.md §8:2213: "only 20 nonzero-prefix bytes ... no
 /// progress records"), so the postmortem could not tell which request
 /// reached the card. The record layout is the clean-room port format; the
-/// stock body is still under REA.
+/// stock body is still under REA. R5: the block now also carries the
+/// staged-envelope terminator and is finalized through
+/// recovery::finalize_diagnostic (length + additive checksum published
+/// only on full success).
 #[test]
 fn collect_dbg_info_emits_progress_records() {
     begin_diagnostic_collection(1234);
@@ -1135,7 +1138,7 @@ fn collect_dbg_info_emits_progress_records() {
     let p = t.progress();
     assert_eq!((p.submitted, p.processed), (49, 48));
     // ... and the port now serializes it into the TDR section.
-    let mut block = [0u8; 28 + recovery::PROGRESS_RECORD_SIZE];
+    let mut block = [0u8; 28 + recovery::PROGRESS_RECORD_SIZE + recovery::TERMINATOR_SIZE];
     let header = diagnostic_header(block.len()).expect("capacity >= 0x20");
     block[..28].copy_from_slice(&header);
     let front = t.front().unwrap();
@@ -1153,26 +1156,29 @@ fn collect_dbg_info_emits_progress_records() {
     let mut short = [0u8; recovery::PROGRESS_RECORD_SIZE - 1];
     assert!(!recovery::write_progress_record(&mut short, &rec));
     assert_eq!(short, [0u8; recovery::PROGRESS_RECORD_SIZE - 1]);
-    // Finalize the header: total length and body checksum (both were zero
-    // in the 2472 dumps).
-    let checksum = recovery::diagnostic_checksum(&block[28..]);
-    let total = block.len() as u32;
-    block[recovery::LENGTH_OFFSET..recovery::LENGTH_OFFSET + 4]
-        .copy_from_slice(&total.to_le_bytes());
-    block[recovery::CHECKSUM_OFFSET..recovery::CHECKSUM_OFFSET + 4]
-        .copy_from_slice(&checksum.to_le_bytes());
+    // R5 staged envelope: the terminator follows the body records ...
+    let body_end = 28 + recovery::PROGRESS_RECORD_SIZE;
+    block[body_end..].copy_from_slice(&recovery::DIAGNOSTIC_TERMINATOR);
+    // ... and finalization publishes the total length and the additive
+    // body checksum ONLY on full success (both were zero in the 2472
+    // dumps; a stage failure would leave them zero and return
+    // UNSUCCESSFUL instead — see contracts.rs
+    // diagnostics_stage_failure_returns_unsuccessful_with_partial_writes).
+    let total = block.len();
+    let checksum = recovery::finalize_diagnostic(&mut block, total);
     assert_eq!(&block[..4], b"NVCD");
     assert_ne!(&block[20..28], &[0u8; 8], "length/checksum finalized");
     assert_eq!(
         u32::from_le_bytes(block[recovery::LENGTH_OFFSET..recovery::LENGTH_OFFSET + 4]
             .try_into()
             .unwrap()),
-        (28 + recovery::PROGRESS_RECORD_SIZE) as u32
+        total as u32
     );
-    assert_eq!(checksum, recovery::diagnostic_checksum(&block[28..]));
+    assert_eq!(checksum, recovery::diagnostic_checksum(&block[28..total]));
     assert_ne!(checksum, 0);
+    assert_eq!(&block[body_end..total], &recovery::DIAGNOSTIC_TERMINATOR);
     // The record round-trips: node, sent/completed/processed, head state.
-    let body = &block[28..];
+    let body = &block[28..body_end];
     assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 2, "node");
     assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 49, "sent");
     assert_eq!(
@@ -1256,7 +1262,7 @@ fn full_2472_sequence_fixed() {
     assert!(p.timed_out(2_000 + i64::from(p.limit_ms) * HZ / 1000, HZ));
 
     // --- Diagnostics: the TDR section now carries the progress record.
-    let mut block = [0u8; 28 + recovery::PROGRESS_RECORD_SIZE];
+    let mut block = [0u8; 28 + recovery::PROGRESS_RECORD_SIZE + recovery::TERMINATOR_SIZE];
     let header = diagnostic_header(block.len()).unwrap();
     block[..28].copy_from_slice(&header);
     let front = sim.lanes[n2].tracking.front().unwrap();
@@ -1270,14 +1276,14 @@ fn full_2472_sequence_fixed() {
         head_ticks: front.issue_ticks,
     };
     assert!(recovery::write_progress_record(&mut block[28..], &rec));
-    let checksum = recovery::diagnostic_checksum(&block[28..]);
-    let total = block.len() as u32;
-    block[recovery::LENGTH_OFFSET..recovery::LENGTH_OFFSET + 4]
-        .copy_from_slice(&total.to_le_bytes());
-    block[recovery::CHECKSUM_OFFSET..recovery::CHECKSUM_OFFSET + 4]
-        .copy_from_slice(&checksum.to_le_bytes());
+    // R5 staged envelope: terminator after the body, then finalize.
+    let body_end = 28 + recovery::PROGRESS_RECORD_SIZE;
+    block[body_end..].copy_from_slice(&recovery::DIAGNOSTIC_TERMINATOR);
+    let total = block.len();
+    let checksum = recovery::finalize_diagnostic(&mut block, total);
     assert_eq!(&block[..4], b"NVCD");
     assert_ne!(&block[20..28], &[0u8; 8], "length/checksum finalized");
+    assert_eq!(checksum, recovery::diagnostic_checksum(&block[28..total]));
     assert_eq!(u32::from_le_bytes(block[36..40].try_into().unwrap()), 49, "sent");
     assert_eq!(
         u32::from_le_bytes(block[40..44].try_into().unwrap()),

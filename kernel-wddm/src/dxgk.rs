@@ -7755,15 +7755,17 @@ const _: () = {
 
 unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
     use nv_win_core::rmapi::recovery::{
-        diagnostic_checksum, diagnostic_header, write_progress_record, NodeProgress,
-        CHECKSUM_OFFSET, HEAD_CHANNEL, HEAD_ISSUED, HEAD_PRESENT, HEAD_WITHDRAWN, LENGTH_OFFSET,
-        PROGRESS_RECORD_SIZE,
+        diagnostic_header, finalize_diagnostic, write_progress_record, NodeProgress,
+        DIAGNOSTIC_TERMINATOR, HEAD_CHANNEL, HEAD_ISSUED, HEAD_PRESENT, HEAD_WITHDRAWN,
+        PROGRESS_RECORD_SIZE, TERMINATOR_SIZE,
     };
     if adapter.is_null() || args.is_null() {
         return NtStatus::UNSUCCESSFUL.raw();
     }
     // 140dfac78 samples before inner buffer validation. A time sample
-    // alone is not a completed diagnostic record.
+    // alone is not a completed diagnostic record. (R5 envelope,
+    // parity.md §8:2101/2089: the sample precedes validation even on
+    // collection failure.)
     let ticks = unsafe { crate::nt::KeQueryPerformanceCounter(core::ptr::null_mut()) };
     nv_win_core::rmapi::recovery::begin_diagnostic_collection(ticks as u64);
     // SAFETY: Dxgkrnl provides DXGKARG_COLLECTDBGINFO and owns the
@@ -7781,11 +7783,19 @@ unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid)
     // header gate above guarantees at least 0x20 of them.
     let out = unsafe { core::slice::from_raw_parts_mut(request.buffer.cast::<u8>(), capacity) };
     out[..28].copy_from_slice(&header);
-    // Bug 2472 (H2): emit real per-node progress records (sent /
-    // completed / processed + head state) after the NVCD header instead
-    // of leaving length/checksum zero — the 2472 TDR sections carried
-    // only the 28-byte header and hid the stuck queue. The record layout
-    // is the clean-room port format; the stock body is still under REA.
+    // R5 staged envelope (parity.md §8:2101): the body is built in
+    // stages and the length + additive checksum are published ONLY when
+    // every stage completed. Stock's stage list (RM state -> directory
+    // -> OS/adapter -> optional stages) is NOT ported — the first stock
+    // stage (1400e5de0) depends on global RM ownership and no evidence
+    // permits an invented stream [A]. The port's body stages are:
+    // (1) the per-lane progress records (bug 2472 H2 dump visibility;
+    // record layout port-defined [A] pending a stock capture),
+    // (2) the terminator (content port-defined [A]). A stage that
+    // cannot complete fails the collection: the partial writes stay,
+    // the length/checksum remain zero and the call returns
+    // STATUS_UNSUCCESSFUL (C0000001h) instead of publishing a truncated
+    // body as success.
     let mut written = 28usize;
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -7826,16 +7836,26 @@ unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid)
                 head_state,
                 head_ticks,
             };
-            if written + PROGRESS_RECORD_SIZE > capacity {
-                break;
+            // Stage 1 fit check reserves the terminator too: a record
+            // that cannot fit together with the terminator fails the
+            // stage instead of silently truncating the body.
+            if written + PROGRESS_RECORD_SIZE + TERMINATOR_SIZE > capacity {
+                return NtStatus::UNSUCCESSFUL.raw();
             }
             write_progress_record(&mut out[written..], &rec);
             written += PROGRESS_RECORD_SIZE;
         }
     }
-    let checksum = diagnostic_checksum(&out[28..written]);
-    out[LENGTH_OFFSET..LENGTH_OFFSET + 4].copy_from_slice(&(written as u32).to_le_bytes());
-    out[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4].copy_from_slice(&checksum.to_le_bytes());
+    // Stage 2: terminator (space was reserved by the stage-1 fit check;
+    // re-checked defensively).
+    if written + TERMINATOR_SIZE > capacity {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
+    out[written..written + TERMINATOR_SIZE].copy_from_slice(&DIAGNOSTIC_TERMINATOR);
+    written += TERMINATOR_SIZE;
+    // Finalization: publish the length + additive checksum ONLY on full
+    // success (parity.md §8:2101).
+    finalize_diagnostic(out, written);
     NtStatus::SUCCESS.raw()
 }
 
