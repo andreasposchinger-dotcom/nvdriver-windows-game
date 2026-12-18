@@ -89,6 +89,18 @@ per AGENTS.md §2):**
 
 ---
 
+## Stage-1 build record · 2026-12-18 (HEAD 16ee65f, Tier B admin session)
+
+Host prep complete [O]: Secure Boot off (Confirm-SecureBootUEFI=False) · Memory Integrity/HVCI off (HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity Enabled=0, SecurityServicesRunning={0}; VBS status 2 = hypervisor only) · bcdedit testsigning=Yes debug=Yes · WDK 10.1.26100.6584 installed (Inf2Cat.exe + km libs + Debuggers\\x64\\windbg.exe present) · BitLocker off on all volumes · both displays active 2560x1440 (NVIDIA + AMD iGPU, duplicate mode, two cables to same monitor — iGPU fallback verified live).
+
+Stage-1 artifact built in clean detached worktree `C:\\temp\\nvdriver-stage1` @ 16ee65f (present-m2 WIP excluded): `validate_all.ps1` **6/6 PASSED**, `build_sys.ps1` OK → `target\\wddm\\nvdriver_wddm.sys` **369,152 B, SHA-256 a4b7ef2eb8d6773799bc63e67cdc6f1627d785a893898074adc7a99e727ae1de** (path-dependent digest; same commit built at another path yields a different hash).
+
+Firmware staging plan [O]/[A]: driver `firmware.rs` hardcodes `\\SystemRoot\\System32\\drivers\\{gsp_ga10x.bin, fmc_gb202.bin, bootloader_gb202.bin, ucodes_ga10x.bin}`; `tools/stage_gsp_firmware.py` default (gb202 names) stages the first three — GB203 H2 selection verified **byte-identical** to the GB202 heuristic (FMC SHA db9cbe5b…, BL SHA d015774a…, GSP SHA 6ada8749…); `ucodes_ga10x.bin` copied from active DriverStore `nv_dispi.inf_amd64_a627cd0923d8a1e4` (oem74.inf, driver 32.0.16.2140). Remaining [A] unknowns: GB203 chip selector never directly observed (H2 default assumed), v7 bootloader desc layout (repo-parse vs stride-8 reading).
+
+Debugging: local KD (`windbg -kl`) chosen by user instead of KDNET second device. Stop conditions armed per review-2472.md (any 0x141/0x116/0x117/0x124/TDR/timeout → capture MEMORY.DMP + WinDbg trace first, stop; no hot PnP rebind, no PCI reset/FLR; cold power cycle only as user decision). Rollback: target/agent-notes/host-rollback-tierB.ps1 + stock oem74.inf.
+
+---
+
 ## Risk-closure round R1–R7 + GB203 firmware · 2026-12-17 (HEAD ff5aec5, gate 6/6, offline [V] only)
 
 User decision: close residual risks offline BEFORE any host action. Landed (all gate-green, callbacks 240/240, bug2472 16/16, largest stack 952 B):
