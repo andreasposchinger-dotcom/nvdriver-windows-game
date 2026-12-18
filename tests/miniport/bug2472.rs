@@ -122,6 +122,13 @@ struct AdapterSim {
     /// when a reset attempt bailed at the dispatch-mutex gate, honored
     /// and cleared by the next pass holding the consumer exclusion.
     reconcile_pending: bool,
+    /// R3: models the primary-path `issue_primary` credit stall — the
+    /// dispatch attempt defers and the head is retained for retry.
+    credit_stall: bool,
+    /// R3: whether the modeled stall hits after `begin_issue` ran (the
+    /// production stall-after-prefix-PUT shape: record owns a channel
+    /// and an issue tick) or before it (record fully unissued).
+    credit_stall_after_begin: bool,
     /// QPC sample stamped on deferred accepts (`RecordSource::record`).
     now_ticks: u64,
 }
@@ -141,6 +148,8 @@ impl AdapterSim {
             reset_dma_pending: false,
             reset_mutex_available: true,
             reconcile_pending: false,
+            credit_stall: false,
+            credit_stall_after_begin: true,
             now_ticks: 0,
         }
     }
@@ -239,6 +248,7 @@ impl AdapterSim {
                     // The labeled 'attempt block mirrors production: every
                     // failure (GSP lock, missing channel, group not ready)
                     // falls out with None and the record is rejected.
+                    let mut defer = false;
                     let done: Option<bool> = 'attempt: {
                         if !self.gsp_lock_available {
                             break 'attempt None;
@@ -249,9 +259,33 @@ impl AdapterSim {
                         if self.group_not_ready {
                             break 'attempt None;
                         }
+                        if self.credit_stall {
+                            // R3: primary-path credit stall (merge semantic
+                            // conflict #3). After `credit_stall_after_begin`
+                            // the stall hits once begin_issue has run — the
+                            // record owns a channel and an issue tick, the
+                            // production stall-after-prefix-PUT shape; before
+                            // it the issue attempt fails before begin_issue
+                            // and the record stays fully unissued (watchdog
+                            // relies on the enqueue tick). Either way the
+                            // head is retained for retry.
+                            if self.credit_stall_after_begin {
+                                self.lanes[i]
+                                    .tracking
+                                    .begin_issue(item.ticket, item.ch, 2_000);
+                            }
+                            defer = true;
+                            break 'attempt None;
+                        }
                         self.lanes[i].tracking.begin_issue(item.ticket, item.ch, 2_000);
                         break 'attempt Some(false);
                     };
+                    if defer {
+                        // Credit stall: keep the queue item and the producer
+                        // phase; the head is retried next pass (mirrors the
+                        // production defer path — no reject, no queued--).
+                        break;
+                    }
                     match done {
                         Some(finished) => {
                             self.lanes[i].tracking.end_issue(item.ticket, finished);
@@ -739,6 +773,138 @@ fn reset_reconciles_fifo_on_every_bail_path() {
         );
         assert!(!rec.issued, "shape {shape}: record never reached a channel");
     }
+}
+
+/// [V] R3 (merge semantic conflict #3), stall-after-begin shape: a
+/// PERMANENT primary-path credit stall retains the queue head for retry
+/// — prove the retention is bounded. The stall hits after begin_issue
+/// ran (the production stall-after-prefix-PUT shape: the record owns a
+/// channel and an issue tick but never finishes), so the H2 watchdog
+/// sees the front record through its issue tick and `Progress::timed_out`
+/// fires within the record's limit_ms — a bounded number of ticks, not
+/// never. The subsequent reset reconciles the FIFO (R2: on every bail
+/// path) even though it still bails UNSUCCESSFUL for the live DMA; the
+/// channel-owning record stays outstanding for the DMA/recovery path and
+/// is never reported as complete. No in-driver unbounded path exists, so
+/// no stall timeout was introduced.
+#[test]
+fn permanent_credit_stall_after_begin_is_bounded_by_watchdog_and_reset() {
+    let mut sim = AdapterSim::new();
+    sim.now_ticks = 7_000;
+    let (node, eng) = (2, 0);
+    for f in 1..=48u32 {
+        sim.submit_virtual(node, eng, f, 0, CH_HANDLE, true, CH_HANDLE, false)
+            .unwrap();
+    }
+    let ticket = sim
+        .submit_virtual(node, eng, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true)
+        .expect("accepted into the shared queue");
+    let i = gp_lane(node, eng).unwrap();
+    // Permanent stall: every worker pass defers at the head.
+    sim.credit_stall = true;
+    sim.credit_stall_after_begin = true;
+    for _ in 0..64 {
+        sim.service_deferred();
+        assert_eq!((sim.head, sim.tail), (0, 1), "head retained while stalled");
+        assert_eq!(sim.lanes[i].queued, 1, "queued retained while stalled");
+    }
+    // The stalled record: begin_issue ran (channel + issue tick), never
+    // issued/finished — unresolved DMA for the recovery provider.
+    let rec = sim.lanes[i].tracking.record(ticket).unwrap();
+    assert_eq!(
+        (rec.issued, rec.finished, rec.channel),
+        (false, false, CH_HANDLE),
+        "stall-after-prefix-PUT shape"
+    );
+    assert!(sim.lanes[i].tracking.unresolved_dma());
+    // H2 watchdog: the front record is visible via its issue tick and
+    // times out within the record's limit — bounded, not never.
+    let p = sim.lanes[i].tracking.progress();
+    assert_eq!((p.submitted, p.processed), (49, 48));
+    let issue = i64::try_from(p.issue_ticks.expect("stalled head visible to the watchdog")).unwrap();
+    assert_eq!(issue, 2_000, "issue tick stamped by begin_issue");
+    let limit_ms = i64::from(p.limit_ms);
+    assert!(!p.timed_out(issue + (limit_ms - 1) * HZ / 1000, HZ));
+    assert!(
+        p.timed_out(issue + limit_ms * HZ / 1000, HZ),
+        "watchdog fires within limit_ms of the issue tick"
+    );
+    // The subsequent reset reconciles the FIFO (R2) even though it still
+    // bails UNSUCCESSFUL for the live, never-completing DMA.
+    assert_eq!(sim.reset_from_timeout(), Err(0xC000_0001));
+    assert_eq!((sim.head, sim.tail), (1, 1), "FIFO reconciled by the reset");
+    assert_eq!(sim.lanes[i].queued, 0);
+    let rec = sim.lanes[i].tracking.record(ticket).unwrap();
+    assert_eq!(rec.flags & scheduler::REJECTED, scheduler::REJECTED);
+    assert!(rec.withdrawn, "stalled record reconciled away from the FIFO");
+    // The channel-owning record stays outstanding for the DMA/recovery
+    // path — an aborted fence is never reported as GPU completion.
+    assert!(sim.lanes[i].tracking.unresolved_dma());
+}
+
+/// [V] R3, stall-before-begin shape: the issue attempt fails before
+/// begin_issue (e.g. a wedged primary channel that never becomes ready),
+/// so the record stays fully unissued and the H2 watchdog relies on the
+/// ENQUEUE tick. Bounded the same way: timed_out fires within limit_ms
+/// of the enqueue tick, and the reset reconciles the FIFO — here it even
+/// succeeds (no channel owns DMA), discards the record and reconciles
+/// the lane counters (H3), so the lane drains and a pending preemption
+/// confirms instead of blocking forever.
+#[test]
+fn permanent_credit_stall_before_begin_is_bounded_by_enqueue_tick_watchdog() {
+    let mut sim = AdapterSim::new();
+    sim.now_ticks = 7_000;
+    let (node, eng) = (2, 0);
+    for f in 1..=48u32 {
+        sim.submit_virtual(node, eng, f, 0, CH_HANDLE, true, CH_HANDLE, false)
+            .unwrap();
+    }
+    let ticket = sim
+        .submit_virtual(node, eng, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true)
+        .expect("accepted into the shared queue");
+    let i = gp_lane(node, eng).unwrap();
+    sim.credit_stall = true;
+    sim.credit_stall_after_begin = false;
+    for _ in 0..64 {
+        sim.service_deferred();
+        assert_eq!((sim.head, sim.tail), (0, 1), "head retained while stalled");
+    }
+    // Fully unissued: no channel, no issue tick — only the enqueue tick.
+    let rec = sim.lanes[i].tracking.record(ticket).unwrap();
+    assert_eq!(
+        (rec.issued, rec.channel, rec.issue_ticks),
+        (false, 0, 0),
+        "stall before begin_issue"
+    );
+    assert!(!sim.lanes[i].tracking.unresolved_dma());
+    // H2 watchdog via the enqueue tick (7_000 stamped at accept).
+    let p = sim.lanes[i].tracking.progress();
+    assert_eq!(
+        p.issue_ticks,
+        Some(7_000),
+        "unissued stalled head visible via its enqueue tick"
+    );
+    let limit_ms = i64::from(p.limit_ms);
+    assert!(!p.timed_out(7_000 + (limit_ms - 1) * HZ / 1000, HZ));
+    assert!(
+        p.timed_out(7_000 + limit_ms * HZ / 1000, HZ),
+        "watchdog fires within limit_ms of the enqueue tick"
+    );
+    // The reset reconciles the FIFO and — no channel owns DMA — succeeds:
+    // the record is discarded and both counters come from the same
+    // post-reset observation (H3), so the lane drains.
+    assert_eq!(sim.reset_from_timeout(), Ok(()));
+    assert_eq!((sim.head, sim.tail), (1, 1));
+    assert_eq!(sim.lanes[i].queued, 0);
+    assert_eq!(
+        (sim.lanes[i].submitted, sim.lanes[i].completed),
+        (48, 48),
+        "no artificial progress from the reset"
+    );
+    assert!(sim.lanes[i].drained(sim.lanes[i].completed));
+    // A pending preemption now confirms instead of blocking forever.
+    sim.lanes[i].preemption.request(PREEMPT_ID_6);
+    assert_eq!(sim.wait_for_preemption(node, eng, 100), Some(PREEMPT_ID_6));
 }
 
 /// [V] Even when the reset succeeds (no unresolved DMA), H3 FIXED: both

@@ -239,6 +239,98 @@ fn a_partial_publication_is_pinned_and_resumes_once() {
     });
 }
 
+/// [V] Bug 2472 R3 at the DDI level (merge semantic conflict #3): a
+/// PERMANENT primary-path credit stall — the tracking/credit word never
+/// advances — retains the queue head across worker passes (the pinned
+/// retry semantics of `a_partial_publication_is_pinned_and_resumes_once`),
+/// but the retention is BOUNDED: the stalled front record owns a channel
+/// and an issue tick (begin_issue ran before the stall), so the H2
+/// watchdog sees it and the real `DxgkDdiQueryEngineStatus` reports the
+/// engine unresponsive within the record's limit_ms — a bounded number
+/// of ticks, not never. The subsequent `DxgkDdiResetFromTimeout`
+/// reconciles the shared FIFO (R2: on every bail path) even though it
+/// still fails for the live, never-completing DMA; the channel-owning
+/// record stays outstanding for the DMA/recovery path and no completion
+/// is fabricated. No in-driver unbounded path exists, so no stall
+/// timeout was introduced.
+#[test]
+fn permanent_credit_stall_is_bounded_by_watchdog_and_reset() {
+    with_primary(|ctx, c, table, lane| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
+        // The credit/tracking word never advances: permanent stall.
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        inject(ch.fence_pb_dma.as_mut().unwrap(), 0x40, 5);
+        // QPC epoch stamped as the issue tick by the first pass.
+        crate::host::set_ticks(50_000);
+        for _ in 0..32 {
+            unsafe { service_deferred_submissions(ctx) };
+            assert_eq!(
+                ctx.d3d_q_head.load(Ordering::Acquire),
+                0,
+                "head retained while the stall persists"
+            );
+            assert_eq!(ctx.lanes[lane].queued.load(Ordering::Acquire), 1);
+        }
+        let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+        assert_eq!(ch.gp_put, 1, "prefix PUT published before the stall");
+        let front = ctx.tracking[lane].front().unwrap();
+        assert!(
+            !front.issued && !front.finished && front.channel == 7,
+            "stall-after-prefix-PUT shape"
+        );
+        let issue = front.issue_ticks as i64;
+        assert_eq!(issue, 50_000, "issue tick stamped by begin_issue");
+        let limit_ms = i64::from(front.limit_ms);
+        const HZ: i64 = 10_000_000;
+        // The real watchdog DDI (VidSchiCheckHwProgress equivalent):
+        // responsive until the record's limit, unresponsive at it.
+        let mut args = [NODE, 0, 0u32];
+        crate::host::set_ticks(issue + (limit_ms - 1) * HZ / 1000);
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_query_engine_status(from_mut(ctx).cast(), from_mut(&mut args).cast())
+            },
+            0
+        );
+        assert_eq!(args[2] & 1, 1, "responsive before the limit");
+        crate::host::set_ticks(issue + limit_ms * HZ / 1000);
+        assert_eq!(
+            unsafe {
+                dxgk_ddi_query_engine_status(from_mut(ctx).cast(), from_mut(&mut args).cast())
+            },
+            0
+        );
+        assert_eq!(
+            args[2] & 1,
+            0,
+            "unresponsive at the limit — the watchdog bound holds"
+        );
+        // The subsequent reset reconciles the FIFO (R2) even though it
+        // still bails UNSUCCESSFUL for the live, never-completing DMA.
+        let status = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
+        assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+        assert_eq!(
+            (
+                ctx.d3d_q_head.load(Ordering::Acquire),
+                ctx.d3d_q_tail.load(Ordering::Acquire),
+                ctx.lanes[lane].queued.load(Ordering::Acquire)
+            ),
+            (1, 1, 0),
+            "FIFO reconciled by the reset"
+        );
+        let front = ctx.tracking[lane].front().unwrap();
+        assert_eq!(front.flags & scheduler::REJECTED, scheduler::REJECTED);
+        assert!(front.withdrawn, "stalled record reconciled away");
+        // The channel-owning record stays outstanding for the DMA path —
+        // an aborted fence is never reported as GPU completion.
+        assert!(ctx.tracking[lane].unresolved_dma());
+        assert!(trace.packets.is_empty(), "no fabricated completion");
+    });
+}
+
 #[path = "../../src/nvidia/examples/compare_paging/input.rs"]
 mod input;
 
