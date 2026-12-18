@@ -205,6 +205,12 @@ pub const IOMMU: [&str; 3] = [
     "EnableIommuIsolationOnWDDM216",
 ];
 
+/// NV-Windows extension gate for mutating clock/perf (pstate) RM controls
+/// (`EnableClockPerfControl`, DWORD, default 0 = OFF). Read-only clock/pstate
+/// queries never consult this gate. There is no stock 621.01 counterpart row;
+/// this is a deliberate safety gate for the GSP-RM clock-control feature.
+pub const CLOCK_PERF_CONTROL: &str = "EnableClockPerfControl";
+
 /// Projection of the 1461E3110 global table used by the miniport.
 /// The model and isolation defaults depend on the provider and OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +220,8 @@ pub struct Startup {
     pub isolation: [Option<u32>; 3],
     pub preemption: PreemptionSettings,
     pub vpr: u8,
+    /// Clock/perf SET gate (low byte; default 0 = OFF). Queries are always on.
+    pub clock_perf: u8,
 }
 
 impl Startup {
@@ -223,12 +231,14 @@ impl Startup {
         let model = read(DRIVER_MODEL); // 23
         let (preemption, isolation) = read_preemption(major, build, read, || IOMMU.map(read)); // 53..55
         let vpr = read(VPR_PAGING_CONTEXT).unwrap_or(0) as u8; // 91
+        let clock_perf = read(CLOCK_PERF_CONTROL).unwrap_or(0) as u8; // extension row
         Self {
             emulator,
             model,
             isolation,
             preemption,
             vpr,
+            clock_perf,
         }
     }
 }
@@ -354,11 +364,12 @@ mod tests {
         }
         let absent = Absent(Cell::new(0));
         let startup = Startup::read(&absent, 10, 26300);
-        assert_eq!(absent.0.get(), 24);
+        assert_eq!(absent.0.get(), 26);
         assert_eq!(startup.emulator, 0);
         assert_eq!(startup.model, None);
         assert_eq!(startup.isolation, [None; 3]);
         assert_eq!(startup.vpr, 0);
+        assert_eq!(startup.clock_perf, 0);
         assert!(startup.preemption.mid_buffer() && startup.preemption.cuda());
         assert_eq!(startup.preemption, preemption_settings(&absent, 10, 26300));
     }

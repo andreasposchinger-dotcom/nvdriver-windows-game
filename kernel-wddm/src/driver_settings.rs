@@ -22,6 +22,9 @@ static ISOLATION: AtomicU8 = AtomicU8::new(1);
 static BUILD: AtomicU32 = AtomicU32::new(0);
 static PREEMPTION: AtomicU8 = AtomicU8::new(0);
 static VPR_SETTING: AtomicU8 = AtomicU8::new(0);
+/// Clock/perf SET gate (`EnableClockPerfControl`, default 0 = OFF).
+/// Read-only clock/pstate queries never consult this atomic.
+static CLOCK_PERF: AtomicU8 = AtomicU8::new(0);
 pub(super) const KEY_READ: u32 = 0x20019;
 const DRIVER_REG_KEY_PARAMETERS: u32 = 0;
 const KEY_VALUE_PARTIAL_INFORMATION: u32 = 2;
@@ -251,6 +254,7 @@ pub(super) unsafe fn init(driver: *mut DriverObject, path: &UnicodeString) {
     VPR_SETTING.store(config.vpr, Ordering::Release);
     PREEMPTION.store(config.preemption.packed(), Ordering::Release);
     EMULATOR.store(config.emulator, Ordering::Release);
+    CLOCK_PERF.store(config.clock_perf, Ordering::Release);
 }
 
 pub(super) fn emulator() -> bool {
@@ -288,6 +292,12 @@ pub(super) fn preemption() -> settings::PreemptionSettings {
 
 pub(super) fn vpr_setting() -> u8 {
     VPR_SETTING.load(Ordering::Acquire)
+}
+
+/// Clock/perf SET gate: default OFF (zero). Mutating clock/perf RM controls
+/// only reach live GSP-RM when this is non-zero; read-only queries ignore it.
+pub(super) fn clock_perf_set_enabled() -> bool {
+    CLOCK_PERF.load(Ordering::Acquire) != 0
 }
 
 #[cfg(test)]
@@ -408,7 +418,8 @@ mod tests {
         let names = core::iter::once(settings::VPR_PAGING_CONTEXT)
             .chain(settings::PREEMPTION_NAMES)
             .chain(["Emulator", settings::DRIVER_MODEL])
-            .chain(settings::IOMMU);
+            .chain(settings::IOMMU)
+            .chain([settings::CLOCK_PERF_CONTROL]);
         let Some(which) = names
             .into_iter()
             .position(|s| text.iter().copied().eq(s.encode_utf16()))
@@ -420,7 +431,7 @@ mod tests {
         p.kind = if key as usize == 1 { 3 } else { 5 };
         p.len = if key as usize == 1 { 3 } else { 4 };
         let value = [
-            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101,
+            257u32, 0x100, 2, 3, 4, 5, 0x101, 0x100, 0x2900, 0x100, 0x102, 0x101, 1,
         ][which];
         p.data[..4].copy_from_slice(&value.to_le_bytes());
         unsafe {
@@ -461,6 +472,8 @@ mod tests {
         unsafe { init(core::ptr::dangling_mut::<DriverObject>(), &path) };
         let setting = vpr_setting();
         VPR_SETTING.store(0, Ordering::Release);
+        assert!(clock_perf_set_enabled());
+        CLOCK_PERF.store(0, Ordering::Release);
         let cfg = preemption();
         assert!(emulator());
         EMULATOR.store(0, Ordering::Release);
@@ -494,13 +507,14 @@ mod tests {
         ISOLATION.store(1, Ordering::Release);
         BUILD.store(0, Ordering::Release);
         PREEMPTION.store(0, Ordering::Release);
+        CLOCK_PERF.store(0, Ordering::Release);
         assert_eq!(setting, 1);
         assert!(!cfg.mid_buffer() && cfg.asynchronous() && cfg.scg());
         assert!(cfg.copy_engine() && !cfg.cuda() && cfg.kernel_reset());
         EVENTS.with(|s| {
             let mut expected = std::vec![(5, 284)];
             // Descriptor order, independent of the test's value indices.
-            for i in [7, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0] {
+            for i in [7, 8, 1, 4, 2, 3, 9, 10, 11, 6, 5, 0, 12] {
                 expected.extend([
                     (1, 0x20019),
                     (3, 1),

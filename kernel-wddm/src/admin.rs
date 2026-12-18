@@ -350,6 +350,14 @@ unsafe fn handle_admin_rm_control_nvos54(
                 && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
                     nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                     req.cmd,
+                )
+                // Clock/perf gate: read-only queries always forward; mutating
+                // clock/perf controls only when `EnableClockPerfControl`
+                // (default OFF) is on. Blocked controls keep the CPU-side
+                // dispatch below, preserving its existing semantics.
+                && nv_win_core::gpu::gsp_clk_perf::live_forward_allowed(
+                    req.cmd,
+                    crate::dxgk::clock_perf_set_enabled(),
                 );
             if can_gsp {
                 let gsp = unsafe { &mut *ctx.gsp_session };

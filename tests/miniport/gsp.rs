@@ -1286,3 +1286,165 @@ fn live_clock_perf_query_rejects_short_scratch_and_unready_session() {
     assert!(s.query_live_clock_perf(&mut f.bar, &mut scratch).is_none());
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
 }
+
+// ---- Gated clock-offset set side (gsp_clk_perf, EnableClockPerfControl) ----
+
+/// Observed RTX 4060 (AD107) `0x2080_9029` GET_INFO reply fixture
+/// (ported from Linux `nvdriver` `gsp_clk_offset.rs` tests):
+/// objMask 0xff, progMask 0x3, domain 0 = GPCCLK [-1000, +1000] MHz,
+/// domain 1 = MCLK [-1000, +3000] MHz real.
+fn rtx4060_info_fixture() -> [u8; 904] {
+    let mut buf = [0u8; 904];
+    let set = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    set(&mut buf, 0x00, 0x0000_00ff);
+    set(&mut buf, 0x04, 0x0000_0003);
+    set(&mut buf, 0x08, 0x0000_0101);
+    set(&mut buf, 0x0c, 0x0000_0001); // GPCCLK
+    set(&mut buf, 0x10, 0x0000_0001);
+    set(&mut buf, 0x18, 1_000_000u32);
+    set(&mut buf, 0x1c, (-1_000_000i32) as u32);
+    set(&mut buf, 0x24, 0x0000_0101);
+    set(&mut buf, 0x28, 0x0000_0010); // MCLK
+    set(&mut buf, 0x2c, 0x0000_0004);
+    set(&mut buf, 0x34, 3_000_000u32);
+    set(&mut buf, 0x38, (-1_000_000i32) as u32);
+    buf
+}
+
+/// RTX 4060 `0x2080_9030` GET_CONTROL reply fixture (Linux reference).
+fn rtx4060_ctrl_fixture() -> [u8; 1544] {
+    let mut buf = [0u8; 1544];
+    let set = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    set(&mut buf, 0x00, 0x0000_00ff);
+    set(&mut buf, 0x04, 0x0000_0003);
+    set(&mut buf, 0x08, 0x0000_0101);
+    set(&mut buf, 0x38, 0x0000_0101);
+    buf
+}
+
+/// Runs the gated 9029 -> 9030 -> d031 sequence against injected replies and
+/// returns (result, d031 request params) for inspection.
+fn run_clock_offset_sequence(
+    gpc_offset_mhz: i32,
+    mem_offset_mhz: i32,
+    set_enabled: bool,
+) -> (
+    Result<nv_win_core::gpu::gsp_clk_perf::AppliedOffsets, NvStatus>,
+    [u8; 1544],
+    u32,
+) {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.static_info.internal_device = 22;
+    s.internal_subdevice = 33;
+
+    let info = rtx4060_info_fixture();
+    inject_flat_control_reply(&mut f, 0, 0, 11, 33, clk::CMD_CLK_DOMAINS_GET_INFO, &info);
+    let ctrl = rtx4060_ctrl_fixture();
+    inject_flat_control_reply(
+        &mut f,
+        1,
+        1,
+        11,
+        33,
+        clk::CMD_CLK_DOMAINS_GET_CONTROL,
+        &ctrl,
+    );
+    let echo = [0u8; 1544];
+    inject_flat_control_reply(
+        &mut f,
+        2,
+        2,
+        11,
+        33,
+        clk::CMD_CLK_DOMAINS_SET_CONTROL,
+        &echo,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+    let mut scratch = [0u8; clk::LEN_CLK_DOMAINS_CONTROL];
+    let result = unsafe { &mut *f.session }.apply_live_clock_offsets(
+        &mut f.bar,
+        &mut scratch,
+        gpc_offset_mhz,
+        mem_offset_mhz,
+        set_enabled,
+    );
+    let mut d031_params = [0u8; 1544];
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    if head >= 3 {
+        let (client, object, cmd, params_size) =
+            read_cmdq_control_request(&mut f, 2, &mut d031_params);
+        assert_eq!(
+            (client, object, cmd, params_size),
+            (11, 33, clk::CMD_CLK_DOMAINS_SET_CONTROL, 1544)
+        );
+    }
+    (result, d031_params, head)
+}
+
+#[test]
+fn clock_offset_set_is_refused_when_gate_is_off() {
+    let (result, _, head) = run_clock_offset_sequence(150, 500, false);
+    assert_eq!(result, Err(NvStatus::NOT_SUPPORTED));
+    // No request may have reached the cmdq while the gate is off.
+    assert_eq!(head, 0);
+
+    // Short scratch is rejected even with the gate on, also without I/O.
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.static_info.internal_device = 22;
+    s.internal_subdevice = 33;
+    let mut short = [0u8; 64];
+    let res = s.apply_live_clock_offsets(&mut f.bar, &mut short, 150, 500, true);
+    assert_eq!(res, Err(NvStatus::INVALID_ARGUMENT));
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
+}
+
+#[test]
+fn clock_offset_set_sequences_and_clamps_when_gate_is_on() {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    // Exact NVML-style offsets: +150 MHz GPC, +500 MHz effective MCLK.
+    let (result, d031, head) = run_clock_offset_sequence(150, 500, true);
+    assert_eq!(head, 3);
+    let applied = result.expect("gated sequence succeeds");
+    assert_eq!(applied.gpc_khz, 150_000);
+    assert_eq!(applied.mclk_khz, 250_000); // 500 MHz effective = 250_000 kHz real MCLK
+    assert_eq!(applied.patched_mask, 3);
+    // The SET_CONTROL request carries the clamped deltas at the observed
+    // NVML diff offsets 0x0010 (GPC) and 0x0040 (MCLK).
+    assert_eq!(
+        u32::from_le_bytes(d031[0x10..0x14].try_into().unwrap()),
+        150_000
+    );
+    assert_eq!(
+        u32::from_le_bytes(d031[0x40..0x44].try_into().unwrap()),
+        250_000
+    );
+
+    // Extreme offsets clamp to the VBIOS bounds discovered from 9029.
+    let (result, d031, head) = run_clock_offset_sequence(5000, -9000, true);
+    assert_eq!(head, 3);
+    let applied = result.expect("gated sequence succeeds");
+    assert_eq!(applied.gpc_khz, 1_000_000);
+    assert_eq!(applied.mclk_khz, -1_000_000);
+    assert_eq!(
+        u32::from_le_bytes(d031[0x10..0x14].try_into().unwrap()),
+        1_000_000
+    );
+    assert_eq!(
+        u32::from_le_bytes(d031[0x40..0x44].try_into().unwrap()),
+        (-1_000_000i32) as u32
+    );
+
+    // Zero offsets patch nothing and never send SET_CONTROL.
+    let (result, _, head) = run_clock_offset_sequence(0, 0, true);
+    assert_eq!(head, 2); // only GET_INFO + GET_CONTROL were sent
+    let applied = result.expect("no-op succeeds");
+    assert_eq!(applied, clk::AppliedOffsets::default());
+}

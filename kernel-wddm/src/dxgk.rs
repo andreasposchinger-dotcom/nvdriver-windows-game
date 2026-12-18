@@ -26,6 +26,13 @@ mod driver_settings;
 #[path = "rm_pool.rs"]
 pub(crate) mod rm_pool;
 
+/// Crate-visible view of the clock/perf SET gate (`EnableClockPerfControl`,
+/// default OFF) for the GSP live-forward paths outside this module
+/// (`gsp_session::dispatch_escape`, `admin`). Read-only queries ignore it.
+pub(crate) fn clock_perf_set_enabled() -> bool {
+    driver_settings::clock_perf_set_enabled()
+}
+
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct GspLockGuard<'a> {

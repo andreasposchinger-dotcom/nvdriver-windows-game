@@ -2152,6 +2152,68 @@ impl GspRuntimeSession {
         Some(sample)
     }
 
+    /// Applies opt-in GPCCLK/MCLK VF clock offsets via the GSP-RM
+    /// `0x2080_9029` (GET_INFO) -> `0x2080_9030` (GET_CONTROL) -> `0x2080_d031`
+    /// (SET_CONTROL) sequence, clamped to the VBIOS-advertised bounds.
+    /// Ported from Linux `nvdriver` `kernel/ga10x.rs::apply_boot_clock_offsets_locked`
+    /// and `src/nvidia/src/gpu/gsp_clk_offset.rs` (NVML
+    /// `nvmlDeviceSetGpcClkVfOffset`/`nvmlDeviceSetMemClkVfOffset` sequence).
+    ///
+    /// GATED: returns `Err(NvStatus::NOT_SUPPORTED)` unless `set_enabled` is
+    /// true (the `EnableClockPerfControl` driver setting, default OFF), and
+    /// writes no cmdq request in that case. Read-only queries never come
+    /// through here. Uses caller-provided NonPagedPool `params_buf`
+    /// (>= `LEN_CLK_DOMAINS_CONTROL`) to keep stack usage minimal.
+    #[inline(never)]
+    pub fn apply_live_clock_offsets(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params_buf: &mut [u8],
+        gpc_offset_mhz: i32,
+        mem_offset_mhz: i32,
+        set_enabled: bool,
+    ) -> Result<nv_win_core::gpu::gsp_clk_perf::AppliedOffsets, NvStatus> {
+        use nv_win_core::gpu::gsp_clk_perf as clk;
+        if !set_enabled {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if !self.ready || params_buf.len() < clk::LEN_CLK_DOMAINS_CONTROL {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let buf = &mut params_buf[..clk::LEN_CLK_DOMAINS_CONTROL];
+        // Step 1: discover the programmable domains and their VBIOS bounds.
+        zero_bytes(&mut buf[..clk::LEN_CLK_DOMAINS_GET_INFO]);
+        let domains = match self.forward_rm_control_live(
+            bar0,
+            clk::CMD_CLK_DOMAINS_GET_INFO,
+            &mut buf[..clk::LEN_CLK_DOMAINS_GET_INFO],
+        ) {
+            Ok(NvStatus::OK) => clk::parse_prog_domains(&buf[..clk::LEN_CLK_DOMAINS_GET_INFO]),
+            _ => None,
+        };
+        let Some(domains) = domains else {
+            // Nothing programmable (or the query failed): a no-op, not an error.
+            return Ok(clk::AppliedOffsets::default());
+        };
+        // Step 2: read the current per-domain control block.
+        clk::prepare_get_control(&domains, buf);
+        match self.forward_rm_control_live(bar0, clk::CMD_CLK_DOMAINS_GET_CONTROL, buf) {
+            Ok(NvStatus::OK) => {}
+            Ok(st) => return Err(st),
+            Err(e) => return Err(e),
+        }
+        // Step 3: patch the offsets (clamped to the VBIOS bounds) and send SET_CONTROL.
+        let applied = clk::patch_control_offsets(&domains, buf, gpc_offset_mhz, mem_offset_mhz);
+        if applied.patched_mask == 0 {
+            return Ok(applied);
+        }
+        match self.forward_rm_control_live(bar0, clk::CMD_CLK_DOMAINS_SET_CONTROL, buf) {
+            Ok(NvStatus::OK) => Ok(applied),
+            Ok(st) => Err(st),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Drains any pending asynchronous GSP-RM events from `msgq` and logs them to `klog`
     /// (exposes `MMU_FAULT_QUEUED 0x1005`, `RC_TRIGGERED 0x1004`, `OS_ERROR_LOG 0x1006`).
     #[inline(never)]
@@ -2277,6 +2339,15 @@ impl GspRuntimeSession {
                         if !is_cpu_local
                             && need <= payload.len()
                             && gsp_pointer_controls::forwards_flat(abi, ch.cmd)
+                            // Clock/perf gate: read-only queries always forward;
+                            // mutating clock/perf controls only when the
+                            // `EnableClockPerfControl` setting (default OFF) is on.
+                            // Blocked controls fall through to the CPU-side RM
+                            // dispatch below, preserving its existing semantics.
+                            && nv_win_core::gpu::gsp_clk_perf::live_forward_allowed(
+                                ch.cmd,
+                                crate::dxgk::clock_perf_set_enabled(),
+                            )
                         {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             match self.forward_rm_control_live(bar0, ch.cmd, params) {
