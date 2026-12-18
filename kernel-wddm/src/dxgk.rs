@@ -314,6 +314,9 @@ pub struct WddmAdapterContext {
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     pub disp_channel: *mut DispChannelManager,
+    /// Vblank-fired head bitmask handed off from the ISR (DIRQL) to the DPC
+    /// (zero-alloc: atomic fetch_or in the ISR, swap in the DPC).
+    pub display_vblank_pending: AtomicU32,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
     pub gsp_lock: AtomicU32,
@@ -1904,6 +1907,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
+        c.display_vblank_pending = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
         c.hw_exec = HwExecManager::alloc_uninit();
         c.disp_channel = DispChannelManager::alloc_uninit();
@@ -3015,14 +3019,18 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
 
 // 621.01 14187bfcf, 14187c41f, 14187c8cf. V1 uses a BOOLEAN.
 // V2/V3 encode DXGK_INTERRUPT_ENABLE as zero. Only V3 names a source.
+/// `DXGK_INTERRUPT_TYPE` value for CRTC_VSYNC as observed in the 621.01 control
+/// path (`DxgkDdiControlInterrupt3` arrives with `InterruptType == 3`) [O]. The
+/// `DxgkCbNotifyInterrupt` arm reuses the same value [A: km header not on host].
+const DXGK_INTERRUPT_CRTC_VSYNC: u32 = 3;
+
 unsafe fn control_crtc_interrupt(
     adapter: Pvoid,
     interrupt_type: u32,
     source: u32,
     enable: bool,
 ) -> NtStatusRaw {
-    const CRTC_VSYNC: u32 = 3;
-    if adapter.is_null() || interrupt_type != CRTC_VSYNC {
+    if adapter.is_null() || interrupt_type != DXGK_INTERRUPT_CRTC_VSYNC {
         return NtStatus::NOT_IMPLEMENTED.raw();
     }
     let ctx = adapter.cast::<WddmAdapterContext>();
@@ -3031,8 +3039,40 @@ unsafe fn control_crtc_interrupt(
     if display.control_vsync(source, enable) != nv_win_abi::NvStatus::OK {
         return NtStatus::NOT_IMPLEMENTED.raw();
     }
+    // Real hardware arm/disarm: per affected head set/clear the NvDisplay
+    // head-timing VBLANK enable in RM_INTR space (Blackwell2: RM_INTR_EN1
+    // 0x611ef0 + 4*head, bit 0x2; stale pending bits are W1C-cleared in EVT
+    // space first) via the arch policy in `kms::set_head_vblank_irq_rm_intr`.
+    // Best-effort: the software state above is already updated; MMIO failures
+    // (GPU lost) are logged, not propagated.
+    let family = unsafe {
+        (*ctx)
+            .adapter
+            .identity
+            .map_or(ArchFamily::Blackwell2, |id| id.arch_family)
+    };
+    let profile = nv_win_core::gpu::display::arch::DisplayProfile::for_family(family);
+    let targets = display.vsync_target_mask(source).unwrap_or(0);
+    let mut head = 0u32;
+    while head < nv_win_core::gpu::display::MAX_DISPLAY_HEADS as u32 {
+        if targets & (1u32 << head) != 0
+            && nv_win_core::gpu::display::kms::set_head_vblank_irq_rm_intr(
+                unsafe { &mut (*ctx).bar0_map },
+                &profile,
+                head as u8,
+                enable,
+            )
+            .is_err()
+        {
+            klog::record(b"CTRC", u64::from(head), u64::from(enable as u32), 0, 0);
+        }
+        head += 1;
+    }
     let state = unsafe { &mut (*ctx).wddm_state };
-    NtStatus::from_nv_status(state.control_interrupt(CRTC_VSYNC, display.any_vsync_enabled())).raw()
+    NtStatus::from_nv_status(
+        state.control_interrupt(DXGK_INTERRUPT_CRTC_VSYNC, display.any_vsync_enabled()),
+    )
+    .raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_control_interrupt2(
@@ -7106,7 +7146,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
 }
 
 unsafe extern "system" fn dxgk_ddi_interrupt_routine(
-    _miniport_device_context: Pvoid,
+    miniport_device_context: Pvoid,
     _message_number: u32,
 ) -> u8 {
     // All DMA_COMPLETED notifications are serialized at DIRQL through
@@ -7115,7 +7155,45 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     // queue here -- doing so at DIRQL races with `state_lock` (DISPATCH_LEVEL)
     // and can report a fence already notified via `notify_dma_completed_sync`,
     // triggering BUGCHECK 0x119 (Arg1=1, Arg2==Arg3).
-    0
+    if miniport_device_context.is_null() {
+        return 0;
+    }
+    let ctx = miniport_device_context.cast::<WddmAdapterContext>();
+    // DIRQL, zero-alloc display service: read the masked head-timing status
+    // (RM_INTR_STAT 0x611c00 + 4*head), W1C-clear fired bits in EVT space
+    // (0x611800 + 4*head). No locks, no allocations, no GSP calls.
+    let fired = match nv_win_core::gpu::display::kms::service_vblank_irqs_rm_intr(unsafe {
+        &mut (*ctx).bar0_map
+    }) {
+        Ok(f) => f,
+        Err(_) => return 0, // PRI fault / GPU lost: not claimed here
+    };
+    if fired == 0 {
+        return 0;
+    }
+    // Blackwell v05_01+ needs the DISP retrigger pulse (0x611f34 = 1) so
+    // subsequent vblank edges fire again.
+    let family = unsafe {
+        (*ctx)
+            .adapter
+            .identity
+            .map_or(ArchFamily::Blackwell2, |id| id.arch_family)
+    };
+    let profile = nv_win_core::gpu::display::arch::DisplayProfile::for_family(family);
+    let _ = nv_win_core::gpu::display::kms::pulse_disp_retrigger(
+        unsafe { &mut (*ctx).bar0_map },
+        &profile,
+    );
+    // Zero-alloc handoff to the DPC, then ask dxgkrnl to queue it.
+    unsafe {
+        (*ctx)
+            .display_vblank_pending
+            .fetch_or(u32::from(fired), Ordering::AcqRel)
+    };
+    if let Some(queue) = unsafe { (*ctx).dxgk_interface.dxgk_cb_queue_dpc } {
+        unsafe { queue((*ctx).dxgk_interface.device_handle) };
+    }
+    1
 }
 
 unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
@@ -7135,6 +7213,34 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     }
     if let Some(notify_dpc) = ctx.dxgk_interface.dxgk_cb_notify_dpc {
         unsafe { notify_dpc(ctx.dxgk_interface.device_handle) };
+    }
+    // Vblank handoff from the ISR (zero-alloc atomic mask): notify dxgkrnl per
+    // fired head so the present queue can be scheduled. The CrtcVsync union arm
+    // of DXGKARGCB_NOTIFY_INTERRUPT_DATA puts VidPnSourceId at +0x08 (the
+    // `submission_fence_id` slot of the DmaCompleted arm) [A: union layout from
+    // the pinned 0x50 struct, km header not on host].
+    let pending = ctx.display_vblank_pending.swap(0, Ordering::AcqRel);
+    if pending != 0 {
+        if let Some(notify) = ctx.dxgk_interface.dxgk_cb_notify_interrupt {
+            let mut head = 0u32;
+            while head < nv_win_core::gpu::display::MAX_DISPLAY_HEADS as u32 {
+                if pending & (1u32 << head) != 0 {
+                    let mut data = DxgkArgCbNotifyInterruptData {
+                        interrupt_type: DXGK_INTERRUPT_CRTC_VSYNC,
+                        _pad0: 0,
+                        submission_fence_id: head, // union: VidPnSourceId at +0x08
+                        node_ordinal: 0,
+                        engine_ordinal: 0,
+                        _pad1: 0,
+                        payload_tail: [0; 6],
+                        flags: 0,
+                        _pad2: 0,
+                    };
+                    unsafe { notify(ctx.dxgk_interface.device_handle, &mut data) };
+                }
+                head += 1;
+            }
+        }
     }
 }
 
@@ -8053,6 +8159,9 @@ mod phase_d_ddi_tests {
     /// pushbuffer rings pre-allocated), like after a successful `allocate_live`.
     fn test_ctx_with_channel() -> std::boxed::Box<WddmAdapterContext> {
         let mut ctx = test_ctx();
+        // A zeroed `Option<ProbedIdentity>` is `Some(zeroed)` (arch_family =
+        // Maxwell1); force the Blackwell2 fallback used by the DDIs.
+        ctx.adapter.identity = None;
         ctx.bar0_map = unsafe {
             MappedBar0::map(nv_win_abi::wddm::PciResourceBar {
                 bar_index: 0,
@@ -8312,5 +8421,166 @@ mod phase_d_ddi_tests {
         assert!(ctx.display.heads[0].visible);
         let put_on = ctx.bar0_map.read32(WIN_PUT_REG);
         assert!(put_on > put_off);
+    }
+}
+
+#[cfg(test)]
+mod phase_e_ddi_tests {
+    //! Offline DDI tests for the phase-E vblank interrupt wiring (no hardware;
+    //! mock BAR0 + mock dxgkrnl callbacks only).
+    use super::*;
+    use nv_win_core::gpu::display::vidpn::VidPnModel;
+
+    const EVT_STAT_HEAD0: u32 = 0x0061_1800;
+    const RM_INTR_STAT_HEAD0: u32 = 0x0061_1c00;
+    const RM_INTR_EN1_HEAD0: u32 = 0x0061_1ef0;
+    const INTR_RETRIGGER: u32 = 0x0061_1f34;
+    const VBLANK_BIT: u32 = 0x2; // PDISP_HEAD_TIMING_VBLANK_BIT (LAST_DATA)
+
+    static QUEUE_CALLS: AtomicU32 = AtomicU32::new(0);
+    static NOTIFY_CALLS: AtomicU32 = AtomicU32::new(0);
+    static NOTIFY_TYPE: AtomicU32 = AtomicU32::new(0);
+    static NOTIFY_SRC: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn mock_queue_dpc(_h: Handle) -> u8 {
+        QUEUE_CALLS.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    unsafe extern "system" fn mock_notify_interrupt(
+        _h: Handle,
+        data: *mut DxgkArgCbNotifyInterruptData,
+    ) {
+        NOTIFY_CALLS.fetch_add(1, Ordering::SeqCst);
+        let d = unsafe { &*data };
+        NOTIFY_TYPE.store(d.interrupt_type, Ordering::SeqCst);
+        NOTIFY_SRC.store(d.submission_fence_id, Ordering::SeqCst);
+    }
+
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = std::boxed::Box::into_raw(storage) as *mut WddmAdapterContext;
+        unsafe {
+            let mut d = DisplayEngine::new();
+            d.init_zeroed();
+            (&raw mut (*p).display).write(d);
+            (&raw mut (*p).vidpn).write(VidPnModel::empty());
+            let mut ctx = std::boxed::Box::from_raw(p);
+            // A zeroed `Option<ProbedIdentity>` is `Some(zeroed)` (arch_family =
+            // Maxwell1); force the Blackwell2 fallback used by the DDIs.
+            ctx.adapter.identity = None;
+            ctx.state_lock = SpinLock::uninit();
+            ctx.state_lock.init();
+            ctx.wddm_state.init_zeroed();
+            ctx.bar0_map = MappedBar0::map(nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x800000,
+            })
+            .expect("host mock BAR0 map");
+            ctx.display.heads[0].connected = true;
+            ctx
+        }
+    }
+
+    #[test]
+    fn phase_e_control_interrupt_arms_vblank_en1_reg() {
+        let mut ctx = test_ctx();
+        let ptr = std::ptr::from_mut(&mut *ctx).cast();
+        // Stale pending LAST_DATA in EVT space is W1C-cleared by the arm helper.
+        ctx.bar0_map.write32(EVT_STAT_HEAD0, VBLANK_BIT);
+        // Enable (InterruptState == 0 -> enable, mirroring the DDI wrapper).
+        let st = unsafe {
+            dxgk_ddi_control_interrupt2(
+                ptr,
+                DxgkArgControlInterrupt2 {
+                    interrupt_type: DXGK_INTERRUPT_CRTC_VSYNC,
+                    interrupt_state: 0,
+                },
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(
+            ctx.bar0_map.read32(RM_INTR_EN1_HEAD0) & VBLANK_BIT,
+            VBLANK_BIT
+        );
+        assert!(ctx.display.heads[0].vsync_enabled());
+        // Disable (InterruptState != 0).
+        let st = unsafe {
+            dxgk_ddi_control_interrupt2(
+                ptr,
+                DxgkArgControlInterrupt2 {
+                    interrupt_type: DXGK_INTERRUPT_CRTC_VSYNC,
+                    interrupt_state: 1,
+                },
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(ctx.bar0_map.read32(RM_INTR_EN1_HEAD0) & VBLANK_BIT, 0);
+        assert!(!ctx.display.heads[0].vsync_enabled());
+        // Non-CRTC interrupt types stay unimplemented.
+        let st = unsafe {
+            dxgk_ddi_control_interrupt2(
+                ptr,
+                DxgkArgControlInterrupt2 {
+                    interrupt_type: 1,
+                    interrupt_state: 0,
+                },
+            )
+        };
+        assert_eq!(st, NtStatus::NOT_IMPLEMENTED.raw());
+    }
+
+    #[test]
+    fn phase_e_isr_services_vblank_and_queues_dpc() {
+        let mut ctx = test_ctx();
+        let ptr = std::ptr::from_mut(&mut *ctx).cast();
+        QUEUE_CALLS.store(0, Ordering::SeqCst);
+        ctx.dxgk_interface.dxgk_cb_queue_dpc = Some(mock_queue_dpc);
+        // Nothing pending -> not claimed, no DPC queued.
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(ptr, 0) }, 0);
+        assert_eq!(QUEUE_CALLS.load(Ordering::SeqCst), 0);
+        // Vblank pending on head 0 -> serviced, claimed, DPC queued.
+        ctx.bar0_map.write32(RM_INTR_STAT_HEAD0, VBLANK_BIT);
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(ptr, 0) }, 1);
+        assert_eq!(QUEUE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(ctx.display_vblank_pending.load(Ordering::SeqCst), 1);
+        // W1C clear mask written to EVT space (mock stores the written value).
+        assert_eq!(ctx.bar0_map.read32(EVT_STAT_HEAD0), VBLANK_BIT);
+        // Blackwell2 retrigger pulsed so the next edge fires.
+        assert_eq!(ctx.bar0_map.read32(INTR_RETRIGGER), 1);
+        // Status cleared -> not claimed again.
+        ctx.bar0_map.write32(RM_INTR_STAT_HEAD0, 0);
+        assert_eq!(unsafe { dxgk_ddi_interrupt_routine(ptr, 0) }, 0);
+        assert_eq!(QUEUE_CALLS.load(Ordering::SeqCst), 1);
+        // Null context is never claimed.
+        assert_eq!(
+            unsafe { dxgk_ddi_interrupt_routine(core::ptr::null_mut(), 0) },
+            0
+        );
+    }
+
+    #[test]
+    fn phase_e_dpc_notifies_vsync_per_head() {
+        let mut ctx = test_ctx();
+        let ptr = std::ptr::from_mut(&mut *ctx).cast();
+        NOTIFY_CALLS.store(0, Ordering::SeqCst);
+        NOTIFY_TYPE.store(0, Ordering::SeqCst);
+        NOTIFY_SRC.store(0, Ordering::SeqCst);
+        ctx.dxgk_interface.dxgk_cb_notify_interrupt = Some(mock_notify_interrupt);
+        // Heads 0 and 2 fired (handoff mask from the ISR).
+        ctx.display_vblank_pending.store(0b101, Ordering::SeqCst);
+        unsafe { dxgk_ddi_dpc_routine(ptr) };
+        assert_eq!(NOTIFY_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            NOTIFY_TYPE.load(Ordering::SeqCst),
+            DXGK_INTERRUPT_CRTC_VSYNC
+        );
+        assert_eq!(NOTIFY_SRC.load(Ordering::SeqCst), 2); // last notified head
+        assert_eq!(ctx.display_vblank_pending.load(Ordering::SeqCst), 0);
+        // Nothing pending -> no notifications.
+        unsafe { dxgk_ddi_dpc_routine(ptr) };
+        assert_eq!(NOTIFY_CALLS.load(Ordering::SeqCst), 2);
     }
 }

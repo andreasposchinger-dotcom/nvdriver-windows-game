@@ -661,6 +661,29 @@ impl DisplayEngine {
         self.heads.iter().any(VidPnHeadState::vsync_enabled)
     }
 
+    /// Head bitmask whose VBLANK interrupt state `control_vsync(source_id, ..)`
+    /// changes: connected heads for `ALL_SOURCES`, else the source's head mask.
+    /// `None` when the source id is invalid. The kernel miniport uses this to
+    /// arm/disarm the matching hardware interrupt-enable registers.
+    pub fn vsync_target_mask(&self, source_id: u32) -> Option<u32> {
+        if source_id == Self::ALL_SOURCES {
+            let mut targets = 0u32;
+            for (i, head) in self.heads.iter().enumerate() {
+                if head.connected {
+                    targets |= 1u32 << i;
+                }
+            }
+            Some(targets)
+        } else {
+            let t = self.source_heads.get(source_id as usize).copied()?;
+            if t == 0 {
+                None
+            } else {
+                Some(u32::from(t))
+            }
+        }
+    }
+
     /// Advances and returns `(scanline, in_vblank)` for `DxgkDdiGetScanLine`.
     #[inline(never)]
     pub fn get_scanline(&mut self, target_id: u32) -> Result<(u32, bool), NvStatus> {
@@ -1007,6 +1030,29 @@ mod tests {
         e[127] = 0u8.wrapping_sub(sum);
         assert!(validate_edid_block(&e));
         e
+    }
+
+    #[test]
+    fn phase_e_vsync_target_mask_matches_control_vsync_targets() {
+        let mut disp = DisplayEngine::new();
+        disp.init_zeroed();
+        disp.heads[0].connected = true;
+        disp.heads[2].connected = true;
+        // ALL_SOURCES -> connected heads only.
+        assert_eq!(
+            disp.vsync_target_mask(DisplayEngine::ALL_SOURCES),
+            Some(0b101)
+        );
+        // Specific source: source_heads[id] is the head bitmask; 0 -> invalid.
+        disp.source_heads[1] = 0b010;
+        assert_eq!(disp.vsync_target_mask(1), Some(0b010));
+        assert_eq!(disp.vsync_target_mask(3), None);
+        assert_eq!(disp.vsync_target_mask(9), None);
+        // control_vsync applies the enable to exactly the masked heads.
+        assert_eq!(disp.control_vsync(1, true), NvStatus::OK);
+        assert!(disp.heads[1].vsync_enabled());
+        assert!(!disp.heads[0].vsync_enabled());
+        assert_eq!(disp.control_vsync(3, true), NvStatus::INVALID_ARGUMENT);
     }
 
     #[test]
