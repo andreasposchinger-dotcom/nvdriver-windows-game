@@ -3196,12 +3196,96 @@ unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
     st.raw()
 }
 
+/// `DxgkDdiUpdateActiveVidPnPresentPath` (phase F): mode-less flip update via
+/// the same window-flip primitive. Only the identity transformation is
+/// supported — scaler/rotation programming is not implemented, and neither are
+/// gamma-ramp / copy-protection / content-type updates (all documented
+/// follow-ups). An identity path re-flips the head's stored primary (like the
+/// MPO3 primary-plane path) and enqueues a flip-completion record so vblank
+/// completions stay 1:1 with programmed flips. Non-identity transformations
+/// return `STATUS_NOT_SUPPORTED` with a rate-limited klog instead of silently
+/// succeeding without applying the requested transformation.
 unsafe extern "system" fn dxgk_ddi_update_active_vid_pn_present_path(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_core::gpu::display::nvdisp_pushbuf::DRM_FORMAT_XRGB8888;
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &*args.cast::<nv_win_abi::wddm::DxgkArgUpdateActiveVidPnPresentPath>() };
+    let path = &arg.vid_pn_present_path_info;
+    let src = path.vid_pn_source_id;
+    if src as usize >= nv_win_core::gpu::display::MAX_DISPLAY_HEADS {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    // D3DKMDT_VIDPN_PRESENT_PATH_SCALING/ROTATION: Uninitialized = 0,
+    // Identity = 1 (abi enums); anything else needs scaler/rotation hardware
+    // programming that is not implemented yet.
+    let identity = |v: u32| v == 0 || v == 1;
+    if !identity(path.content_transformation.scaling)
+        || !identity(path.content_transformation.rotation)
+    {
+        static TRANSFORM_LOG: AtomicU32 = AtomicU32::new(0);
+        if TRANSFORM_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+            klog::record(
+                b"UpdPathT",
+                u64::from(src),
+                u64::from(path.content_transformation.scaling),
+                u64::from(path.content_transformation.rotation),
+                0,
+            );
+        }
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let (seg, addr, w, h) = match ctx.display.heads.get(src as usize) {
+        Some(hh) => (
+            hh.primary_segment,
+            hh.primary_address,
+            hh.mode.width,
+            hh.mode.height,
+        ),
+        None => return NtStatus::INVALID_PARAMETER.raw(),
+    };
+    if addr == 0 {
+        // No primary has been flipped on this head yet.
+        static NOPRIMARY_LOG: AtomicU32 = AtomicU32::new(0);
+        if NOPRIMARY_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+            klog::record(b"UpdPathNP", u64::from(src), 0, 0, 0);
+        }
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    // Enqueue + re-flip under state_lock (same pattern as present_common).
+    let ctx_ptr = core::ptr::from_mut(ctx);
+    unsafe {
+        let _guard = (*ctx_ptr).state_lock.lock_raise_to_dpc();
+        let Some(seq) = (*ctx_ptr).present_flips.push(src, addr, seg) else {
+            static QFULL_LOG: AtomicU32 = AtomicU32::new(0);
+            if QFULL_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                klog::record(b"UpdPathQF", u64::from(src), addr, u64::from(seg), 0);
+            }
+            return NtStatus::NOT_SUPPORTED.raw();
+        };
+        let st = disp_flip(
+            &mut *ctx_ptr,
+            src,
+            seg,
+            addr,
+            DRM_FORMAT_XRGB8888,
+            w.saturating_mul(4),
+            w,
+            h,
+            1,
+        );
+        if st != NtStatus::SUCCESS {
+            (*ctx_ptr).present_flips.rollback(seq);
+            return st.raw();
+        }
+        static FLIP_LOG: AtomicU32 = AtomicU32::new(0);
+        if FLIP_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+            klog::record(b"UpdPathFl", seq, addr, u64::from(seg), u64::from(src));
+        }
     }
     NtStatus::SUCCESS.raw()
 }
@@ -8153,10 +8237,18 @@ unsafe extern "system" fn dxgk_ddi_patch(_adapter: Pvoid, _args: Pvoid) -> NtSta
     NtStatus::SUCCESS.raw()
 }
 
+/// `DxgkDdiSetPalette` — legacy/optional (phase F note): palettized primary
+/// modes are not advertised (VidPn source modes are A8R8G8B8 graphics), so the
+/// desktop present path never carries palette updates. Stub returns SUCCESS.
 unsafe extern "system" fn dxgk_ddi_set_palette(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
     NtStatus::SUCCESS.raw()
 }
 
+/// `DxgkDdiSetPointerPosition` — hardware cursor NOT yet implemented (phase F
+/// follow-up): a cursor channel (RM class `0xca7a` on Blackwell2) plus cursor
+/// plane methods are required, and `disp_channel.rs` currently allocates only
+/// the core (`0xca7d`) and window (`0xca7e`) channels. Returning SUCCESS lets
+/// dxgkrnl/DWM fall back to a software cursor.
 unsafe extern "system" fn dxgk_ddi_set_pointer_position(
     _adapter: Pvoid,
     _args: Pvoid,
@@ -8164,6 +8256,9 @@ unsafe extern "system" fn dxgk_ddi_set_pointer_position(
     NtStatus::SUCCESS.raw()
 }
 
+/// `DxgkDdiSetPointerShape` — hardware cursor NOT yet implemented; see
+/// `dxgk_ddi_set_pointer_position` for the blocker (no `0xca7a` cursor channel
+/// machinery in `disp_channel.rs` yet). SUCCESS -> software cursor fallback.
 unsafe extern "system" fn dxgk_ddi_set_pointer_shape(_adapter: Pvoid, _args: Pvoid) -> NtStatusRaw {
     NtStatus::SUCCESS.raw()
 }
