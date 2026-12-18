@@ -630,11 +630,15 @@ fn paging_declines_gpu_virtual_and_unknown_physical_segment_before_progress() {
             };
             u.update_mode = mode;
             u.num_page_table_entries = 2;
+            // Stage-1 0x10E contract: the DDI boundary suppresses the internal
+            // NOT_SUPPORTED rejection to SUCCESS (stock 14187aa74..ab59
+            // filter); the rejection itself is proven by multipass_offset
+            // staying 0. A raw negative status here bugchecks dxgmms2.
             assert_eq!(
                 unsafe {
                     dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
                 },
-                NtStatus::NOT_SUPPORTED.raw()
+                NtStatus::SUCCESS.raw()
             );
             assert_eq!(arg.multipass_offset, 0);
         }
@@ -671,11 +675,14 @@ fn paging_missing_large_allocation_rejects_before_updating_either_bank() {
         u.p_page_table_entries = primary.as_ptr();
         u.page_table_address_lo = words.as_mut_ptr() as u64;
         u.num_page_table_entries = 2;
+        // Stage-1 0x10E contract: internal NOT_SUPPORTED rejection is
+        // suppressed to SUCCESS at the DDI boundary; the unchanged words and
+        // multipass_offset prove the rejection still happened internally.
         assert_eq!(
             unsafe {
                 dxgk_ddi_build_paging_buffer(from_mut(ctx).cast(), from_mut(&mut arg).cast())
             },
-            NtStatus::NOT_SUPPORTED.raw()
+            NtStatus::SUCCESS.raw()
         );
         assert_eq!(arg.multipass_offset, 0);
         assert_eq!(words, [0x44; 4]);
@@ -5065,22 +5072,21 @@ fn residency_rejection_drops_lookup_pin_without_publishing_state() {
         crate::host::set_irql(2);
         let failed = build_paging_callback(ctx, q);
         crate::host::set_irql(0);
-        assert_eq!(failed, NtStatus::UNSUCCESSFUL.raw());
+        // Stage-1 0x10E contract: the non-PASSIVE mutex-acquire failure is
+        // suppressed to SUCCESS at the DDI boundary (stock outer filter).
+        assert_eq!(failed, NtStatus::SUCCESS.raw());
         assert_eq!(unsafe { (*b).refs.count() }, 2);
         let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
         resolve_to(ctx, a, 0);
         let mut p = [[0; 0x24a]];
         let mut items = open_items(&mut p);
         assert_eq!(try_open(d, &mut items, 0, 0), 0);
-        assert_eq!(build_paging_callback(ctx, q), NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(build_paging_callback(ctx, q), NtStatus::SUCCESS.raw());
         assert_eq!(q.multipass_offset, 1);
         assert_eq!(unsafe { allocation::registration(ctx, a) }, Some(initial));
         assert_eq!(unsafe { (*b).refs.count() }, 3);
         unsafe { release_allocation_record(ctx, a) };
-        assert_eq!(
-            build_paging_callback(ctx, q),
-            NtStatus::INVALID_PARAMETER.raw()
-        );
+        assert_eq!(build_paging_callback(ctx, q), NtStatus::SUCCESS.raw());
         assert_eq!(q.multipass_offset, 1);
         assert_eq!(unsafe { (*b).refs.count() }, 1);
         try_close(d, &[items[0].h_device_specific_allocation]);
@@ -5104,10 +5110,10 @@ fn residency_registration_rejects_foreign_context_before_lookup() {
             };
             other.physical_adapter = member;
             q.h_system_context = from_mut(&mut other).cast();
-            assert_eq!(
-                build_paging_callback(ctx, q),
-                NtStatus::INVALID_PARAMETER.raw()
-            );
+            // Stage-1 0x10E contract: foreign-context INVALID_PARAMETER is
+            // suppressed to SUCCESS at the DDI boundary; multipass_offset
+            // staying 0 proves the rejection still happened internally.
+            assert_eq!(build_paging_callback(ctx, q), NtStatus::SUCCESS.raw());
             assert_eq!(q.multipass_offset, 0);
         }
         q.h_system_context = original;
@@ -6003,12 +6009,15 @@ fn unsupported_physical_table_owners_and_ranges_never_publish_a_descriptor() {
             flags: 65,
             page_address: 0x1234,
         }; 2];
-        for (level, first, base, owner, expected) in [
-            (3, 0, 0, 0, NtStatus::NOT_SUPPORTED),
-            (1, 0, 0, 0, NtStatus::NOT_SUPPORTED),
-            (0, 0, 0, 1, NtStatus::NOT_SUPPORTED),
-            (0, 511, 0, 0, NtStatus::INVALID_PARAMETER),
-            (0, 0, u64::MAX - 7, 0, NtStatus::INVALID_PARAMETER),
+        // Stage-1 0x10E contract: every rejection below is suppressed to SUCCESS at
+        // the DDI boundary (stock outer filter); the unchanged multipass_offset,
+        // dma_size, private and page buffers prove nothing was published.
+        for (level, first, base, owner) in [
+            (3, 0, 0, 0),
+            (1, 0, 0, 0),
+            (0, 0, 0, 1),
+            (0, 511, 0, 0),
+            (0, 0, u64::MAX - 7, 0),
         ] {
             let mut q = build_args(&mut page, &mut private, &mut c, 11);
             let u = unsafe {
@@ -6025,7 +6034,7 @@ fn unsupported_physical_table_owners_and_ranges_never_publish_a_descriptor() {
             u.h_allocation = owner as Pvoid;
             u.num_page_table_entries = 2;
             u.p_page_table_entries = entries.as_ptr();
-            assert_eq!(build_paging_callback(ctx, &mut q), expected.raw());
+            assert_eq!(build_paging_callback(ctx, &mut q), NtStatus::SUCCESS.raw());
             assert_eq!(q.multipass_offset, 0);
             assert_eq!(q.dma_size, 4096);
             assert_eq!(private, [0xa5; paging::PRIVATE_SIZE]);
@@ -6228,10 +6237,10 @@ fn flush_only_spends_a_token_after_admission_and_keeps_it_on_rebind() {
         let mut q = build_args(&mut page, &mut private, &mut c, 12);
         for wrong in [0, token + 1] {
             q.payload[2] = wrong as u64;
-            assert_eq!(
-                build_paging_callback(ctx, &mut q),
-                NtStatus::INVALID_PARAMETER.raw()
-            );
+            // Stage-1 0x10E contract: wrong-process INVALID_PARAMETER is
+            // suppressed to SUCCESS at the DDI boundary; the untouched
+            // private buffer proves the flush was still rejected internally.
+            assert_eq!(build_paging_callback(ctx, &mut q), NtStatus::SUCCESS.raw());
             assert!(private.iter().all(|&v| v == 0xa5));
         }
         q.payload[2] = token as u64;
@@ -6259,10 +6268,9 @@ fn flush_only_spends_a_token_after_admission_and_keeps_it_on_rebind() {
         assert_eq!(ctx.paging_batches.directories(), 0);
         ctx.wddm_state.release_process(token).unwrap();
         q.p_dma_buffer = page.0.as_mut_ptr().cast();
-        assert_eq!(
-            build_paging_callback(ctx, &mut q),
-            NtStatus::INVALID_PARAMETER.raw()
-        );
+        // Stage-1 0x10E contract: post-release INVALID_PARAMETER is
+        // suppressed to SUCCESS at the DDI boundary; directories stay 0.
+        assert_eq!(build_paging_callback(ctx, &mut q), NtStatus::SUCCESS.raw());
         assert_eq!(ctx.paging_batches.directories(), 0);
     });
 }

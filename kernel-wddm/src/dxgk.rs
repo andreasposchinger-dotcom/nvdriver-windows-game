@@ -6167,12 +6167,33 @@ unsafe fn build_dma_with<R>(
     Ok(progress)
 }
 
+/// Stage-1 bugcheck 0x10E fix (2026-12-18, RTX 5070 Ti GB203, MEMORY.DMP at
+/// C:\temp\stage1-crash; analysis in target/agent-notes/crash-10e.md).
+///
+/// dxgmms2 accepts only a non-negative status or
+/// STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (0xC01E0001) from
+/// DxgkDdiBuildPagingBuffer; any other negative status bugchecks 0x10E with
+/// Arg1=0xb ("Driver returned an invalid error code from BuildPagingBuffer")
+/// — dump-verified check at dxgmms2+0xb2074 (`test r12d,r12d; js; cmp
+/// r12d,0xC01E0001; jne → KeBugCheckEx(0x10E,0xb,…)`), the exact raise that
+/// fired with Arg3=0xC00000BB (STATUS_NOT_SUPPORTED).
+///
+/// Stock 621.01 applies the same suppression at 14187aa74..ab59
+/// (`paging::manager::outer`, parity.md C10 [D]): preserve success codes,
+/// 0xC01E0001 and 0xC01E0102, map every other negative result to SUCCESS.
+/// Every exit of the DDI below must pass through this filter so no raw local
+/// error (NOT_SUPPORTED / INVALID_PARAMETER / UNSUCCESSFUL / NO_MEMORY / …)
+/// can ever reach dxgmms2.
+fn paging_contract_status(raw: NtStatusRaw) -> NtStatusRaw {
+    paging::manager::outer(NtStatus(raw)).raw()
+}
+
 unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
     use crate::sync::DispatchMutex;
-    use paging::manager::{outer, Route};
+    use paging::manager::Route;
     // 14187a710. Before manager dispatch the outer status is zero.
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::SUCCESS.raw();
@@ -6188,12 +6209,12 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
     let Some(_dispatch) =
         (unsafe { DispatchMutex::acquire_resident(&raw const (*ctx).dispatch_mutex) })
     else {
-        return NtStatus::UNSUCCESSFUL.raw();
+        return paging_contract_status(NtStatus::UNSUCCESSFUL.raw());
     };
     let Some(_manager) =
         (unsafe { DispatchMutex::acquire_resident(&raw const (*ctx).paging_mutex) })
     else {
-        return NtStatus::UNSUCCESSFUL.raw();
+        return paging_contract_status(NtStatus::UNSUCCESSFUL.raw());
     };
     let route = unsafe {
         (*ctx)
@@ -6201,17 +6222,19 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
             .route(arg.operation, (*ctx).model.adapter())
     };
     let status = match route {
-        Err(stopped) => return stopped.raw(),
+        Err(stopped) => return paging_contract_status(stopped.raw()),
         Ok(Route::Reject(e)) => {
             if pg_hit(31) == 0 {
                 PG_FIRST[3].store(arg.operation | 0x8000_0000, Ordering::Relaxed);
             }
             paging_summary();
-            outer(e).raw()
+            paging_contract_status(e.raw())
         }
-        // This adapter negotiates WDDM 2.6. Do not translate a missing
-        // newer handler or local service failure into a successful build.
-        Ok(Route::MapAperture2) => NtStatus::NOT_SUPPORTED.raw(),
+        // MAP_APERTURE_SEGMENT2 exists only at WDDM 2.9+ (route gate); this
+        // adapter negotiates WDDM 2.6, so the arm is unreachable today. Keep
+        // it contract-filtered anyway: a raw NOT_SUPPORTED here is exactly
+        // the stage-1 0x10E Arg3 status.
+        Ok(Route::MapAperture2) => paging_contract_status(NtStatus::NOT_SUPPORTED.raw()),
         Ok(Route::Operation(operation)) => unsafe { dispatch_paging(&mut *ctx, arg, operation) },
     };
     // 14194af73. No early exit here, even after a failed or empty build.
@@ -6219,7 +6242,7 @@ unsafe extern "system" fn dxgk_ddi_build_paging_buffer(
         (*ctx).paging_counts.finish(arg.dma_size);
         (*ctx).paging_events.rearm();
     }
-    status
+    paging_contract_status(status)
 }
 
 #[inline(never)]
@@ -10226,5 +10249,122 @@ mod phase_f_present_tests {
         // Null args -> INVALID_PARAMETER.
         let st = unsafe { dxgk_ddi_update_active_vid_pn_present_path(dev, core::ptr::null_mut()) };
         assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+    }
+}
+
+#[cfg(test)]
+mod stage1_10e_tests {
+    //! Stage-1 bugcheck 0x10E regression tests (2026-12-18, RTX 5070 Ti GB203
+    //! bare metal, MEMORY.DMP at C:\temp\stage1-crash). Evidence chain, root
+    //! cause and fix documentation: target/agent-notes/crash-10e.md.
+    //! [V] offline host-mock tests only — no hardware, no VM, no driver load.
+    use super::*;
+
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = std::boxed::Box::into_raw(storage) as *mut WddmAdapterContext;
+        unsafe { std::boxed::Box::from_raw(p) }
+    }
+
+    /// Every NTSTATUS the BuildPagingBuffer path can produce before the
+    /// contract filter (full audit at the fix commit; crash-10e.md §returns):
+    /// SUCCESS exits, mutex-acquire UNSUCCESSFUL, NOT_SUPPORTED (MapAperture2
+    /// arm, FLUSH_TLB caps gate, UpdatePageTable modes, context_descriptor,
+    /// allocation notify), INVALID_PARAMETER (validation paths), NO_MEMORY
+    /// (allocation pin/lookup) and INSUFFICIENT_DMA 0xC01E0001 (DMA-full /
+    /// paging stop).
+    const PRODUCIBLE: &[u32] = &[
+        0,          // SUCCESS
+        0xc0000001, // STATUS_UNSUCCESSFUL (dispatch/paging mutex acquire)
+        0xc00000bb, // STATUS_NOT_SUPPORTED (the stage-1 crash status, Arg3)
+        0xc000000d, // STATUS_INVALID_PARAMETER
+        0xc0000017, // STATUS_NO_MEMORY
+        0xc01e0001, // STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER (must survive)
+    ];
+
+    #[test]
+    fn contract_filter_never_emits_a_status_dxgmms2_rejects() {
+        // Dump-verified dxgmms2 acceptance set (dxgmms2+0xb2074 in MEMORY.DMP):
+        // non-negative status or 0xC01E0001; anything else bugchecks 0x10E
+        // with Arg1=0xb.
+        for &raw in PRODUCIBLE {
+            let filtered = paging_contract_status(raw as i32) as u32;
+            assert!(
+                filtered < 0x8000_0000 || filtered == 0xc01e0001,
+                "raw 0x{raw:08x} filtered to 0x{filtered:08x}; dxgmms2 would bugcheck 0x10E Arg1=0xb"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_status_not_supported_is_suppressed_to_success() {
+        // The exact status that bugchecked stage-1 (Arg3=0xC00000BB) and the
+        // other raw local errors must now come back as SUCCESS, matching the
+        // stock 14187aa74..ab59 suppression filter (parity.md C10 [D]).
+        for raw in [0xc00000bbu32, 0xc000000d, 0xc0000001, 0xc0000017] {
+            assert_eq!(
+                paging_contract_status(raw as i32),
+                NtStatus::SUCCESS.raw(),
+                "raw 0x{raw:08x} must be suppressed to SUCCESS"
+            );
+        }
+    }
+
+    #[test]
+    fn insufficient_dma_status_and_success_are_preserved() {
+        // 0xC01E0001 is the one negative status dxgmms2 accepts (retry with a
+        // larger DMA buffer); the filter must not suppress it or success.
+        assert_eq!(
+            paging_contract_status(0xc01e0001u32 as i32) as u32,
+            0xc01e0001
+        );
+        assert_eq!(
+            paging_contract_status(NtStatus::SUCCESS.raw()),
+            NtStatus::SUCCESS.raw()
+        );
+    }
+
+    /// Incident shape: an adapter whose probed identity is outside the
+    /// verified GB202/R620 set (the dump card is GB203 chip 0x1b3) keeps
+    /// default preemption_caps, so the FLUSH_TLB gate in page_table::flush
+    /// fails. dxgmms2 issued exactly this request before the bugcheck (dump
+    /// Arg2 = DXGKARG_BUILDPAGINGBUFFER: operation 12, VA range
+    /// [0x10000,0x11000), private size 0x1190, DMA size 0x20000). The DDI must
+    /// now return a contract-valid status instead of raw STATUS_NOT_SUPPORTED.
+    #[test]
+    fn flush_tlb_on_unservable_caps_returns_contract_valid_status() {
+        let mut ctx = test_ctx();
+        ctx.access.bind();
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 12; // DXGK_OPERATION_FLUSH_TLB (dump Arg2+0x1c)
+        arg.h_system_context = 0x1000 as Pvoid; // non-null; gate returns first
+        arg.dma_size = 0x20000;
+        arg.dma_buffer_private_data_size = 0x1190;
+        arg.payload[1] = 0xf86d0f000; // root_segment_offset (dump Arg2+0x30)
+        arg.payload[3] = 0x10000; // start_virtual_address (dump Arg2+0x40)
+        arg.payload[4] = 0x11000; // end_virtual_address (dump Arg2+0x48)
+        let dev = &mut *ctx as *mut WddmAdapterContext as Pvoid;
+        let st = unsafe { dxgk_ddi_build_paging_buffer(dev, &mut arg as *mut _ as Pvoid) };
+        assert_eq!(
+            st,
+            NtStatus::SUCCESS.raw(),
+            "FLUSH_TLB on unservable caps must be suppressed to SUCCESS, not 0x{st:08x}"
+        );
+        assert_ne!(st as u32, 0xc00000bb);
+    }
+
+    #[test]
+    fn null_and_unbound_exits_stay_success() {
+        // Pre-existing early exits are already contract-valid and unchanged.
+        let st =
+            unsafe { dxgk_ddi_build_paging_buffer(core::ptr::null_mut(), core::ptr::null_mut()) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        let mut ctx = test_ctx();
+        let mut arg: DxgkArgBuildPagingBuffer = unsafe { core::mem::zeroed() };
+        arg.operation = 12;
+        // h_system_context null -> early SUCCESS exit.
+        let dev = &mut *ctx as *mut WddmAdapterContext as Pvoid;
+        let st = unsafe { dxgk_ddi_build_paging_buffer(dev, &mut arg as *mut _ as Pvoid) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
     }
 }
