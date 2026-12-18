@@ -110,6 +110,18 @@ struct AdapterSim {
     channel_missing: bool,
     /// Models `hw.group_ready(...)` failing (ring storage not ready).
     group_not_ready: bool,
+    /// R2: models `GspLockGuard::try_acquire(&ctx.gsp_lock)` failing in
+    /// `dxgk_ddi_reset_from_timeout` (another owner holds the GSP lock).
+    reset_gsp_held: bool,
+    /// R2: models `pending_channel_dma(...)` true in the reset DDI.
+    reset_dma_pending: bool,
+    /// R2: models `ctx.dispatch_mutex.acquire()` failing in the reset DDI
+    /// (no consumer exclusion available).
+    reset_mutex_available: bool,
+    /// R2: the deferred-reconcile flag (`d3d_q_reconcile_pending`): set
+    /// when a reset attempt bailed at the dispatch-mutex gate, honored
+    /// and cleared by the next pass holding the consumer exclusion.
+    reconcile_pending: bool,
     /// QPC sample stamped on deferred accepts (`RecordSource::record`).
     now_ticks: u64,
 }
@@ -125,6 +137,10 @@ impl AdapterSim {
             hw_present: true,
             channel_missing: false,
             group_not_ready: false,
+            reset_gsp_held: false,
+            reset_dma_pending: false,
+            reset_mutex_available: true,
+            reconcile_pending: false,
             now_ticks: 0,
         }
     }
@@ -193,6 +209,12 @@ impl AdapterSim {
     /// also services ready preemptions; this model leaves that to the
     /// explicit wait helpers for determinism.
     fn service_deferred(&mut self) -> bool {
+        // R2: honor a deferred FIFO reconcile left by a reset attempt
+        // that could not acquire the dispatch mutex — under the consumer
+        // exclusion, before servicing any slot (mirrors production).
+        if self.reconcile_pending {
+            self.reconcile_fifo();
+        }
         let mut any_pending = false;
         loop {
             if self.head == self.tail {
@@ -280,15 +302,11 @@ impl AdapterSim {
         None
     }
 
-    /// Mirrors `dxgk_ddi_reset_from_timeout` after the bug 2472 fixes: the
-    /// shared FIFO is reconciled BEFORE the unresolved-DMA bail-out (H1 —
-    /// consume every slot, reconcile never-issued records, activate
-    /// consumed preemption requests), and on success both lane counters
-    /// come from the same post-reset observation (H3 — `submitted` is not
-    /// overwritten with `issued_fence`). Production also bails earlier on
-    /// the dispatch-mutex / GSP-lock / pending-channel-DMA gates; those
-    /// are out of scope for this model.
-    fn reset_from_timeout(&mut self) -> Result<(), u32> {
+    /// The shared-FIFO reconcile walk (mirrors `reconcile_d3d_fifo`):
+    /// consume every slot in [head, tail), reconcile SUBMIT records,
+    /// activate consumed PREEMPT tickets, queued--, then head = tail.
+    /// Clears the R2 deferred-reconcile flag.
+    fn reconcile_fifo(&mut self) {
         let tail = self.tail;
         let mut head = self.head;
         while head != tail {
@@ -309,7 +327,34 @@ impl AdapterSim {
             head = head.wrapping_add(1);
         }
         self.head = tail;
-        // The unresolved-DMA bail-out now happens AFTER the reconciliation.
+        self.reconcile_pending = false;
+    }
+
+    /// Mirrors `dxgk_ddi_reset_from_timeout` after the bug 2472 fixes
+    /// INCLUDING R2: the shared FIFO is reconciled on EVERY bail path —
+    /// inline before the GSP-lock and pending-channel-DMA bail-outs, and
+    /// via the deferred-reconcile flag (honored by the next worker pass
+    /// holding the consumer exclusion) when the dispatch-mutex
+    /// acquisition fails. On success both lane counters come from the
+    /// same post-reset observation (H3 — `submitted` is not overwritten
+    /// with `issued_fence`).
+    fn reset_from_timeout(&mut self) -> Result<(), u32> {
+        if !self.reset_mutex_available {
+            // No consumer exclusion: the walk is unsafe here, so the
+            // reconcile is deferred via the flag — not skipped.
+            self.reconcile_pending = true;
+            return Err(0xC000_0001);
+        }
+        if self.reset_gsp_held {
+            self.reconcile_fifo();
+            return Err(0xC000_0001);
+        }
+        if self.reset_dma_pending {
+            self.reconcile_fifo();
+            return Err(0xC000_0001);
+        }
+        self.reconcile_fifo();
+        // The unresolved-DMA bail-out happens AFTER the reconciliation.
         if self.lanes.iter().any(|l| l.tracking.unresolved_dma()) {
             return Err(0xC000_0001);
         }
@@ -627,6 +672,73 @@ fn reset_reconciles_fifo_before_unresolved_dma_bail() {
     assert!(r50.withdrawn, "never-issued record reconciled away");
     // The issued-but-unfinished fence 49 record is left for the DMA path.
     assert!(sim.lanes[i].tracking.unresolved_dma());
+}
+
+/// [V] R2 regression at the 2472 scenario level (fix-2472.md deviation 2
+/// closed): the FIFO reconcile now runs on EVERY ResetFromTimeout bail
+/// path — GSP lock held, channel DMA pending, and (via the deferred
+/// flag honored by the next worker pass) dispatch-mutex unavailable —
+/// so the accepted-but-unserviced fence-49 head cannot survive any
+/// reset attempt. Same scenario constants as the dump (node 2, 48
+/// completed fences, 84-byte paging submission fence 49 flags 1).
+#[test]
+fn reset_reconciles_fifo_on_every_bail_path() {
+    for shape in 0..3u8 {
+        let mut sim = AdapterSim::new();
+        sim.now_ticks = 7_000;
+        let (node, eng) = (2, 0);
+        for f in 1..=48u32 {
+            sim.submit_virtual(node, eng, f, 0, CH_HANDLE, true, CH_HANDLE, false)
+                .unwrap();
+        }
+        // The 2472 paging submission accepted while the consumer cannot
+        // service it (GSP lock unavailable at accept time).
+        sim.gsp_lock_available = false;
+        let ticket = sim
+            .submit_virtual(node, eng, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true)
+            .expect("accepted into the shared queue");
+        let i = gp_lane(node, eng).unwrap();
+        assert_eq!((sim.head, sim.tail), (0, 1), "shape {shape}");
+        assert_eq!(sim.lanes[i].queued, 1, "shape {shape}");
+        match shape {
+            0 => sim.reset_gsp_held = true,          // GSP lock held
+            1 => sim.reset_dma_pending = true,       // channel DMA pending
+            _ => sim.reset_mutex_available = false,  // dispatch mutex unavailable
+        }
+        assert_eq!(
+            sim.reset_from_timeout(),
+            Err(0xC000_0001),
+            "shape {shape}: reset still bails"
+        );
+        if shape == 2 {
+            // Mutex unavailable: the reconcile is DEFERRED, not skipped.
+            assert_eq!((sim.head, sim.tail), (0, 1), "shape {shape}: head unmoved");
+            assert_eq!(sim.lanes[i].queued, 1, "shape {shape}: queued retained");
+            assert!(sim.reconcile_pending, "shape {shape}: flag set");
+            // The next worker pass (holding the consumer exclusion) runs
+            // the deferred reconcile before servicing any slot. (The pass
+            // reports no pending work afterwards: the queue is drained.)
+            sim.service_deferred();
+            assert!(!sim.reconcile_pending, "shape {shape}: flag cleared");
+        }
+        assert_eq!(
+            (sim.head, sim.tail),
+            (1, 1),
+            "shape {shape}: FIFO reconciled before/after the bail-out"
+        );
+        assert_eq!(sim.lanes[i].queued, 0, "shape {shape}: queued dropped");
+        let rec = sim.lanes[i].tracking.record(ticket).unwrap();
+        assert_eq!(
+            rec.flags & scheduler::REJECTED,
+            scheduler::REJECTED,
+            "shape {shape}: never-issued record rejected"
+        );
+        assert!(
+            rec.withdrawn,
+            "shape {shape}: never-issued record reconciled away"
+        );
+        assert!(!rec.issued, "shape {shape}: record never reached a channel");
+    }
 }
 
 /// [V] Even when the reset succeeds (no unresolved DMA), H3 FIXED: both

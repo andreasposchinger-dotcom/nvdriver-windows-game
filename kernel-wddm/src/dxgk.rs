@@ -338,6 +338,13 @@ pub struct WddmAdapterContext {
     pub d3d_q: [PendingD3dSub; scheduler::DISPATCH_SLOTS],
     pub d3d_q_head: AtomicU32,
     pub d3d_q_tail: AtomicU32,
+    /// Bug 2472 (R2): set when a reset attempt bailed before it could run
+    /// the FIFO reconcile because the dispatch-mutex acquisition failed
+    /// (no consumer exclusion, so the walk is unsafe there). The next pass
+    /// that holds the exclusion — the deferred worker or the next reset
+    /// attempt — runs the reconcile and clears the flag, so the reconcile
+    /// cannot be skipped. Zero-initialized: no reconcile pending.
+    d3d_q_reconcile_pending: AtomicU32,
     pub gsp_session: *mut GspRuntimeSession,
     pub hw_exec: *mut HwExecManager,
     pub disp_channel: *mut DispChannelManager,
@@ -6694,6 +6701,22 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
         let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
             return true;
         };
+        // Bug 2472 (R2): a reset attempt bailed before reconciling the
+        // shared FIFO because it could not acquire this mutex. Run the
+        // deferred reconcile now — under the consumer exclusion, before
+        // servicing any slot — so the reconcile cannot be skipped. The
+        // walk clears the pending flag.
+        if ctx.d3d_q_reconcile_pending.load(Ordering::Acquire) != 0 {
+            let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+            reconcile_d3d_fifo(
+                &ctx.d3d_q,
+                &ctx.d3d_q_head,
+                &ctx.d3d_q_tail,
+                &mut ctx.tracking,
+                &ctx.lanes,
+                &ctx.d3d_q_reconcile_pending,
+            );
+        }
         loop {
             let head = ctx.d3d_q_head.load(Ordering::Acquire);
             if head == ctx.d3d_q_tail.load(Ordering::Acquire) {
@@ -7523,6 +7546,51 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     }
 }
 
+/// Bug 2472 / 140e39310 / 14009fab0: consume every slot in [head, tail)
+/// of the shared adapter FIFO — SUBMIT slots reconcile their tracking
+/// record (never-issued records are rejected + withdrawn so in-order
+/// retirement needs no GPU observation; issued records are left for the
+/// DMA completion path) and drop the per-lane queued count, PREEMPT slots
+/// activate their request exactly like the deferred worker would — then
+/// publish head = tail. Also clears the R2 deferred-reconcile flag.
+///
+/// Locking contract (like `queue_record`): the caller must hold the
+/// dispatch mutex (excludes the queue consumer) and state_lock
+/// (serializes against submit-side appends and record mutation). The
+/// walk never waits, allocates or touches pageable memory, so it is safe
+/// at the raised (DISPATCH) IRQL. The fields are passed as disjoint
+/// borrows so the dispatch-mutex guard borrow stays valid across the call.
+#[inline(never)]
+fn reconcile_d3d_fifo(
+    q: &[PendingD3dSub; scheduler::DISPATCH_SLOTS],
+    head: &AtomicU32,
+    tail: &AtomicU32,
+    tracking: &mut [scheduler::Tracking; GP_LANES],
+    lanes: &[SchedulerLane; GP_LANES],
+    reconcile_pending: &AtomicU32,
+) {
+    let tail_counter = tail.load(Ordering::Acquire);
+    let mut head_counter = head.load(Ordering::Acquire);
+    while head_counter != tail_counter {
+        let item = &q[scheduler::dispatch_slot(head_counter)];
+        if let Some(i) = gp_lane(item.node_ord, item.eng_ord) {
+            match item.kind {
+                scheduler::SUBMIT => {
+                    tracking[i].reconcile(item.ticket);
+                    lanes[i].queued.fetch_sub(1, Ordering::AcqRel);
+                }
+                scheduler::PREEMPT => {
+                    lanes[i].preemption.activate(item.preempt_ticket);
+                }
+                _ => {}
+            }
+        }
+        head_counter = head_counter.wrapping_add(1);
+    }
+    head.store(tail_counter, Ordering::Release);
+    reconcile_pending.store(0, Ordering::Release);
+}
+
 /// PASSIVE_LEVEL. 1418878c0, 14196e950. Do not discard references
 /// until the queue consumer and channel owners have been excluded.
 unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
@@ -7536,14 +7604,46 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         ctx.rm_server.recovery.begin_adapter_reset();
     }
     let Some(_dispatch) = (unsafe { ctx.dispatch_mutex.acquire() }) else {
+        // Bug 2472 (R2): without the dispatch mutex the queue consumer is
+        // not excluded, so the FIFO walk is unsafe here. Defer the
+        // reconcile to the next pass that holds the exclusion — the
+        // deferred worker or the next reset attempt — via the pending
+        // flag; it cannot be skipped.
+        ctx.d3d_q_reconcile_pending.store(1, Ordering::Release);
         return NtStatus::UNSUCCESSFUL.raw();
     };
     let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+        // Bug 2472 (R2): reconcile the shared FIFO BEFORE this bail-out.
+        // The dispatch mutex already excludes the queue consumer; the
+        // scoped state_lock acquisition serializes the walk against
+        // submit-side appends (lock order dispatch -> state, as in the
+        // deferred worker; the GSP lock is not held here, so no
+        // state -> GSP inversion is introduced).
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        reconcile_d3d_fifo(
+            &ctx.d3d_q,
+            &ctx.d3d_q_head,
+            &ctx.d3d_q_tail,
+            &mut ctx.tracking,
+            &ctx.lanes,
+            &ctx.d3d_q_reconcile_pending,
+        );
         return NtStatus::UNSUCCESSFUL.raw();
     };
     // 140e41a30 intervenes before software retirement. A device that
     // still owns any work requires the physical recovery provider.
     if pending_channel_dma(unsafe { ctx.hw_exec.as_ref() }, None) {
+        // Bug 2472 (R2): reconcile the shared FIFO BEFORE this bail-out
+        // too. Lock order dispatch -> GSP -> state matches the main path.
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        reconcile_d3d_fifo(
+            &ctx.d3d_q,
+            &ctx.d3d_q_head,
+            &ctx.d3d_q_tail,
+            &mut ctx.tracking,
+            &ctx.lanes,
+            &ctx.d3d_q_reconcile_pending,
+        );
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -7555,28 +7655,17 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
     // (they can never be issued now) and keep the per-lane queued counts
     // honest. Issued records are left for the DMA completion path; a
     // consumed preemption slot activates its request exactly like the
-    // deferred worker would.
-    {
-        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
-        let mut head = ctx.d3d_q_head.load(Ordering::Acquire);
-        while head != tail {
-            let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
-            if let Some(i) = gp_lane(item.node_ord, item.eng_ord) {
-                match item.kind {
-                    scheduler::SUBMIT => {
-                        ctx.tracking[i].reconcile(item.ticket);
-                        ctx.lanes[i].queued.fetch_sub(1, Ordering::AcqRel);
-                    }
-                    scheduler::PREEMPT => {
-                        ctx.lanes[i].preemption.activate(item.preempt_ticket);
-                    }
-                    _ => {}
-                }
-            }
-            head = head.wrapping_add(1);
-        }
-        ctx.d3d_q_head.store(tail, Ordering::Release);
-    }
+    // deferred worker would. (R2: the same walk now also runs on the
+    // GSP-lock and pending-DMA bail paths above, so every bail-out of
+    // this DDI has reconciled the FIFO.)
+    reconcile_d3d_fifo(
+        &ctx.d3d_q,
+        &ctx.d3d_q_head,
+        &ctx.d3d_q_tail,
+        &mut ctx.tracking,
+        &ctx.lanes,
+        &ctx.d3d_q_reconcile_pending,
+    );
     if ctx.tracking.iter().any(scheduler::Tracking::unresolved_dma) {
         return NtStatus::UNSUCCESSFUL.raw();
     }

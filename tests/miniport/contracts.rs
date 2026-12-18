@@ -2940,6 +2940,174 @@ fn adapter_requires_a_matching_release_from_each_sibling() {
     })
 }
 
+/// Setup shared by the R2 bail-path tests: the 2472 node-2 shape — one
+/// retired fence-48 record, then the 84-byte paging fill (fence 49,
+/// flags 1) accepted into the shared FIFO (head 0, tail 1, queued 1).
+/// Returns the lane index and the fence-49 tracking ticket.
+fn r2_queued_paging_fill(ctx: &mut WddmAdapterContext) -> (usize, u32) {
+    ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+    ctx.access.bind();
+    ctx.preemption_caps.bits |= 1 << 0x2d;
+    ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!ctx.hw_exec.is_null());
+    let mut c = context(ctx);
+    c.policy.class = 0;
+    c.node_ordinal = 2;
+    let mut private = [0u8; paging::PRIVATE_SIZE];
+    let i = gp_lane(2, 0).unwrap();
+    let ticket = accept_submission(&ctx.lanes[i], &mut ctx.tracking[i], 1, 48, 7, true);
+    assert!(ctx.tracking[i].begin_issue(ticket, 7, 4000));
+    assert!(ctx.tracking[i].end_issue(ticket, true));
+    assert_eq!(ctx.tracking[i].retire(|_| false), Some(48));
+    ctx.gp_sequences[i] = 1;
+    ctx.lanes[i].completed.store(48, Ordering::Release);
+    crate::host::set_ticks(12345);
+    assert_eq!(enqueue_paging_fill(ctx, &mut c, &mut private, 49), 0);
+    let t49 = ctx.d3d_q[scheduler::dispatch_slot(0)].ticket;
+    assert_eq!(
+        (
+            ctx.d3d_q_head.load(Ordering::Acquire),
+            ctx.d3d_q_tail.load(Ordering::Acquire),
+            ctx.lanes[i].queued.load(Ordering::Acquire)
+        ),
+        (0, 1, 1),
+        "paging fill deferred into the shared FIFO"
+    );
+    (i, t49)
+}
+
+/// Assert the R2 post-bail state: FIFO reconciled (head == tail,
+/// queued == 0), the never-issued fence-49 record rejected + withdrawn,
+/// no unresolved DMA left behind, and the deferred-reconcile flag clear.
+fn assert_fifo_reconciled(ctx: &mut WddmAdapterContext, i: usize, t49: u32) {
+    assert_eq!(
+        (
+            ctx.d3d_q_head.load(Ordering::Acquire),
+            ctx.d3d_q_tail.load(Ordering::Acquire),
+            ctx.lanes[i].queued.load(Ordering::Acquire)
+        ),
+        (1, 1, 0),
+        "FIFO reconciled before the bail-out"
+    );
+    let r49 = ctx.tracking[i].record(t49).unwrap();
+    assert_eq!(r49.flags & scheduler::REJECTED, scheduler::REJECTED);
+    assert!(r49.withdrawn, "never-issued record reconciled away");
+    assert!(!ctx.tracking[i].unresolved_dma());
+    assert_eq!(ctx.d3d_q_reconcile_pending.load(Ordering::Acquire), 0);
+}
+
+/// [V] Bug 2472 R2 (fix-2472.md deviation 2, GSP-lock gate):
+/// ResetFromTimeout still returns UNSUCCESSFUL when the GSP lock is
+/// held — but the shared FIFO reconcile now runs BEFORE that bail-out,
+/// so the accepted-but-unserviced head cannot survive the reset attempt.
+#[test]
+fn reset_reconciles_fifo_when_gsp_lock_is_held() {
+    with_adapter(|ctx| {
+        let (i, t49) = r2_queued_paging_fill(ctx);
+        // Another owner holds the GSP lock across the reset attempt.
+        ctx.gsp_lock.store(1, Ordering::Release);
+        let status = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
+        ctx.gsp_lock.store(0, Ordering::Release);
+        assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+        assert_fifo_reconciled(ctx, i, t49);
+        // A follow-up reset (lock free) now succeeds: the reconciled
+        // record is discarded and no stale head survives either attempt.
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
+            0
+        );
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 1);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    })
+}
+
+/// [V] Bug 2472 R2 (pending-channel-DMA gate): with channel DMA still
+/// pending, ResetFromTimeout returns UNSUCCESSFUL — but only AFTER the
+/// FIFO reconcile, so the queued head is consumed and its never-issued
+/// record reconciled even though the reset itself fails. The pending
+/// DMA state itself is left untouched for the recovery provider.
+#[test]
+fn reset_reconciles_fifo_when_channel_dma_is_pending() {
+    with_adapter(|ctx| {
+        let (i, t49) = r2_queued_paging_fill(ctx);
+        // A channel that still owns unnotified DMA work (140e41a30).
+        let ch = unsafe { &mut (*ctx.hw_exec).channels[0] };
+        ch.in_use = true;
+        ch.ready = true;
+        ch.submitted_fence.store(10, Ordering::Release);
+        ch.notified_fence.store(9, Ordering::Release);
+        let status = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
+        assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+        assert_fifo_reconciled(ctx, i, t49);
+        // The device state is not fabricated into progress: the pending
+        // DMA counters are exactly as the hardware left them.
+        let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+        assert_eq!(
+            (
+                ch.submitted_fence.load(Ordering::Acquire),
+                ch.notified_fence.load(Ordering::Acquire)
+            ),
+            (10, 9)
+        );
+        // Once the DMA drains, the follow-up reset succeeds.
+        ch.notified_fence.store(10, Ordering::Release);
+        assert_eq!(
+            unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
+            0
+        );
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    })
+}
+
+/// [V] Bug 2472 R2 (dispatch-mutex gate): when the mutex acquisition
+/// fails, the walk is unsafe (no consumer exclusion), so the reset
+/// DEFERS the reconcile via the pending flag instead of skipping it.
+/// The next deferred-worker pass — which holds the exclusion — runs the
+/// reconcile and clears the flag: the reconcile cannot be skipped.
+#[test]
+fn reset_defers_fifo_reconcile_when_dispatch_mutex_is_unavailable() {
+    with_adapter(|ctx| {
+        let (i, t49) = r2_queued_paging_fill(ctx);
+        // DispatchMutex::acquire refuses outside PASSIVE_LEVEL; model the
+        // failed acquisition by raising the IRQL across the DDI call.
+        crate::host::set_irql(2);
+        let status = unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) };
+        crate::host::set_irql(0);
+        assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+        // The reconcile could not run safely yet: head unmoved, flag set.
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.lanes[i].queued.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.d3d_q_reconcile_pending.load(Ordering::Acquire), 1);
+        // The deferred worker honors the flag under the consumer
+        // exclusion, before servicing any slot.
+        unsafe { service_deferred_submissions(ctx) };
+        assert_eq!(ctx.d3d_q_reconcile_pending.load(Ordering::Acquire), 0);
+        assert_eq!(
+            (
+                ctx.d3d_q_head.load(Ordering::Acquire),
+                ctx.d3d_q_tail.load(Ordering::Acquire),
+                ctx.lanes[i].queued.load(Ordering::Acquire)
+            ),
+            (1, 1, 0),
+            "deferred reconcile ran on the next worker pass"
+        );
+        // The reconciled record was rejected + withdrawn (or already
+        // retired by the worker's GSP-gated retire loop) — never issued.
+        match ctx.tracking[i].record(t49) {
+            Some(r) => {
+                assert_eq!(r.flags & scheduler::REJECTED, scheduler::REJECTED);
+                assert!(r.withdrawn);
+                assert!(!r.issued);
+            }
+            None => assert_eq!(ctx.tracking[i].outstanding(), 0, "record retired"),
+        }
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    })
+}
+
 #[test]
 fn failed_hardware_recovery_pins_the_aborted_record() {
     with_adapter(|ctx| {
