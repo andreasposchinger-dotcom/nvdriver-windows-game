@@ -1073,3 +1073,216 @@ fn gr_construction_orders_member_tokens() {
         gr_token_failure(stop);
     }
 }
+
+// ---- Read-only live clock / perf-state (pstate) query (gsp_clk_perf) ----
+
+/// Injects one successful flat `GSP_RM_CONTROL` reply (RmControlHeader + params)
+/// into msgq `slot` with the given RPC sequence, mirroring `control_exchange`.
+fn inject_flat_control_reply(
+    f: &mut Fixture,
+    slot: u32,
+    seq: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+) {
+    use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
+    assert!(params.len() <= 1544);
+    let mut body = [0u8; RM_CONTROL_HEADER_BYTES + 1544];
+    let hdr = RmControlHeader {
+        client,
+        object,
+        cmd,
+        status: 0,
+        params_size: params.len() as u32,
+        flags: 0,
+        metadata: [0; 2],
+    };
+    let total = hdr.encode(params, &mut body).unwrap();
+    let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+    rpc.rpc_result = 0;
+    rpc.rpc_result_private = 0;
+    pack_message_620(
+        f.page(slot),
+        NVDM_TYPE_RM_RPC,
+        &rpc,
+        &body[..total],
+        false,
+        None,
+    )
+    .unwrap();
+}
+
+/// Reads back the flat control request the session wrote into cmdq `slot`:
+/// returns (client, object, cmd, params_size) and copies the request params
+/// into `params_out`.
+fn read_cmdq_control_request(
+    f: &mut Fixture,
+    slot: u32,
+    params_out: &mut [u8],
+) -> (u32, u32, u32, u32) {
+    use nv_win_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    let s = unsafe { &mut *f.session };
+    let start = s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let word =
+        |off: usize| u32::from_le_bytes(mem[start + off..start + off + 4].try_into().unwrap());
+    let n = params_out.len();
+    params_out.copy_from_slice(
+        &mem[start + RM_CONTROL_HEADER_BYTES..start + RM_CONTROL_HEADER_BYTES + n],
+    );
+    (word(0), word(4), word(8), word(16))
+}
+
+#[test]
+fn live_clock_perf_query_encodes_requests_and_decodes_replies() {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.static_info.internal_device = 22;
+    s.internal_subdevice = 33;
+
+    // Reply 1 (seq 0): CLK_GET_INFO_V2 with 1500 MHz GPC / 6001 MHz MCLK.
+    let mut clk_params = [0u8; clk::LEN_CLK_GET_INFO_V2];
+    assert!(clk::encode_clk_get_info_v2_req(&mut clk_params));
+    clk_params[8 + 8..8 + 12].copy_from_slice(&1_500_000u32.to_le_bytes());
+    clk_params[8 + 48 + 8..8 + 48 + 12].copy_from_slice(&6_001_000u32.to_le_bytes());
+    inject_flat_control_reply(&mut f, 0, 0, 11, 33, clk::CMD_CLK_GET_INFO_V2, &clk_params);
+
+    // Reply 2 (seq 1): PERF_GET_CURRENT_PSTATE bitmask 1 << 8 (P8).
+    let mut ps_params = [0u8; clk::LEN_PERF_GET_CURRENT_PSTATE];
+    ps_params[0..4].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    inject_flat_control_reply(
+        &mut f,
+        1,
+        1,
+        11,
+        33,
+        clk::CMD_PERF_GET_CURRENT_PSTATE,
+        &ps_params,
+    );
+
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+    let mut scratch = [0u8; clk::QUERY_SCRATCH_BYTES];
+    let sample = unsafe { &mut *f.session }
+        .query_live_clock_perf(&mut f.bar, &mut scratch)
+        .expect("ready session answers the query");
+    assert_eq!(sample.gpc_mhz, Some(1500));
+    assert_eq!(sample.mem_mhz, Some(6001));
+    assert_eq!(sample.pstate, Some(8));
+
+    // The first cmdq request must be the encoded CLK_GET_INFO_V2 selector block.
+    let mut req_params = [0u8; clk::LEN_CLK_GET_INFO_V2];
+    let (client, object, cmd, params_size) = read_cmdq_control_request(&mut f, 0, &mut req_params);
+    assert_eq!(
+        (client, object, cmd, params_size),
+        (
+            11,
+            33,
+            clk::CMD_CLK_GET_INFO_V2,
+            clk::LEN_CLK_GET_INFO_V2 as u32
+        )
+    );
+    assert_eq!(
+        u32::from_le_bytes(req_params[0x04..0x08].try_into().unwrap()),
+        2
+    ); // count
+    assert_eq!(
+        u32::from_le_bytes(req_params[8 + 4..8 + 8].try_into().unwrap()),
+        clk::CLK_DOMAIN_GPCCLK
+    );
+    assert_eq!(
+        u32::from_le_bytes(req_params[8 + 48 + 4..8 + 48 + 8].try_into().unwrap()),
+        clk::CLK_DOMAIN_MCLK
+    );
+
+    // The second cmdq request must be the 4-byte pstate query.
+    let mut ps_req = [0u8; clk::LEN_PERF_GET_CURRENT_PSTATE];
+    let (client, object, cmd, params_size) = read_cmdq_control_request(&mut f, 1, &mut ps_req);
+    assert_eq!(
+        (client, object, cmd, params_size),
+        (11, 33, clk::CMD_PERF_GET_CURRENT_PSTATE, 4)
+    );
+}
+
+#[test]
+fn live_clock_perf_query_degrades_to_no_fields_on_rm_error() {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.static_info.internal_device = 22;
+    s.internal_subdevice = 33;
+
+    // Reply 1 (seq 0): transport-level failure, no copyback.
+    {
+        use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
+        let mut body = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        let hdr = RmControlHeader {
+            client: 11,
+            object: 33,
+            cmd: clk::CMD_CLK_GET_INFO_V2,
+            status: 0x56,
+            params_size: 4,
+            flags: 0,
+            metadata: [0; 2],
+        };
+        let total = hdr.encode(&[0u8; 4], &mut body).unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, 0, 0);
+        rpc.rpc_result = 0x56;
+        pack_message_620(
+            f.page(0),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &body[..total],
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    // Reply 2 (seq 1): pstate reply with a zero mask (no valid pstate).
+    inject_flat_control_reply(
+        &mut f,
+        1,
+        1,
+        11,
+        33,
+        clk::CMD_PERF_GET_CURRENT_PSTATE,
+        &[0u8; 4],
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+    let mut scratch = [0u8; clk::QUERY_SCRATCH_BYTES];
+    let sample = unsafe { &mut *f.session }
+        .query_live_clock_perf(&mut f.bar, &mut scratch)
+        .expect("ready session still returns a sample");
+    assert_eq!(sample.gpc_mhz, None);
+    assert_eq!(sample.mem_mhz, None);
+    assert_eq!(sample.pstate, None);
+}
+
+#[test]
+fn live_clock_perf_query_rejects_short_scratch_and_unready_session() {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.static_info.internal_device = 22;
+    s.internal_subdevice = 33;
+    let mut short = [0u8; 64];
+    assert!(s.query_live_clock_perf(&mut f.bar, &mut short).is_none());
+    // No request may have been pushed for a rejected buffer.
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
+
+    let s = unsafe { &mut *f.session };
+    s.ready = false;
+    let mut scratch = [0u8; clk::QUERY_SCRATCH_BYTES];
+    assert!(s.query_live_clock_perf(&mut f.bar, &mut scratch).is_none());
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
+}

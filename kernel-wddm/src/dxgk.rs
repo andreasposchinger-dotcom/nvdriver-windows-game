@@ -3660,6 +3660,42 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 0x20 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
+                // Read-only live query (default ON): current GPCCLK from GSP-RM via
+                // NV2080_CTRL_CMD_CLK_GET_INFO_V2; static fallback when unavailable.
+                let mut hz: u64 = 2_407_000_000;
+                if !ctx.gsp_session.is_null() {
+                    use nv_win_core::gpu::gsp_clk_perf as clk;
+                    let raw = unsafe {
+                        ExAllocatePool2(
+                            POOL_FLAG_NON_PAGED,
+                            clk::QUERY_SCRATCH_BYTES,
+                            NVWIN_POOL_TAG,
+                        )
+                    };
+                    if !raw.is_null() {
+                        let ctx_mut =
+                            unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+                        let scratch = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                raw.cast::<u8>(),
+                                clk::QUERY_SCRATCH_BYTES,
+                            )
+                        };
+                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
+                        if !ctx_mut.gsp_session.is_null() {
+                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
+                            if let Some(sample) =
+                                gsp.query_live_clock_perf(&mut ctx_mut.bar0_map, scratch)
+                                && let Some(mhz) = sample.gpc_mhz
+                                && mhz > 0
+                            {
+                                hz = u64::from(mhz) * 1_000_000;
+                            }
+                        }
+                        drop(_gsp_guard);
+                        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+                    }
+                }
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
                         q.output_data.cast::<u8>(),
@@ -3668,10 +3704,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 };
                 out.fill(0);
                 // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
-                let hz: u64 = 2_407_000_000;
                 out[0x00..0x08].copy_from_slice(&hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&hz.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&hz.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&2_407_000_000u64.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&2_407_000_000u64.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -3681,6 +3716,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
                 let mut temp_deci_c: u32 = 0;
+                let mut mem_hz: u64 = 14_000_000_000;
                 if !ctx.gsp_session.is_null() {
                     const THERM_BUF_LEN: usize = 0xcfc;
                     let raw = unsafe {
@@ -3700,6 +3736,16 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                             } {
                                 temp_deci_c = t;
                             }
+                            // Read-only live query (default ON): current MCLK from GSP-RM
+                            // via NV2080_CTRL_CMD_CLK_GET_INFO_V2; static fallback below.
+                            // THERM_BUF_LEN (0xcfc) >= QUERY_SCRATCH_BYTES (1544).
+                            if let Some(sample) =
+                                gsp.query_live_clock_perf(&mut ctx_mut.bar0_map, scratch)
+                                && let Some(mhz) = sample.mem_mhz
+                                && mhz > 0
+                            {
+                                mem_hz = u64::from(mhz) * 1_000_000;
+                            }
                         }
                         drop(_gsp_guard);
                         unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
@@ -3715,10 +3761,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // DXGK_ADAPTER_PERFDATA (d3dkmdt.h, 0x38 B):
                 // +0x00 MemoryFrequency, +0x08 MaxMemoryFrequency, +0x10 MaxMemoryFrequencyOC,
                 // +0x28 FanRPM, +0x2c Power (0.1%), +0x30 Temperature (0.1 C)
-                let mem_hz: u64 = 14_000_000_000;
                 out[0x00..0x08].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&mem_hz.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&14_000_000_000u64.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&14_000_000_000u64.to_le_bytes());
                 out[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
                 out[0x2c..0x30].copy_from_slice(&73u32.to_le_bytes());
                 out[0x30..0x34].copy_from_slice(&temp_deci_c.to_le_bytes());

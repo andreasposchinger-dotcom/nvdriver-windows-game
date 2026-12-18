@@ -8,6 +8,7 @@ pub mod fan_cooler;
 pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gsp_boot;
+pub mod gsp_clk_perf;
 pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_pointer_controls;

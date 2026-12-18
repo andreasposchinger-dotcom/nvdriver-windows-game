@@ -745,6 +745,40 @@ fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     NvStatus::OK
 }
 
+/// CPU-side emulation of `NV2080_CTRL_CMD_CLK_GET_INFO_V2` (`0x2080_9004`, 1544 B).
+///
+/// The request carries an entry count at `+0x04` and per-entry domain selectors at
+/// `+0x08 + i*48 + 0x04` (wire layout ported from Linux `nvdriver`
+/// `hwmon_telemetry.rs`); the reply fills the current kHz at entry `+0x08`.
+/// Frequencies come from the same per-arch table as `0x2080_9064` below.
+#[inline(never)]
+fn handle_clk_get_info_v2(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
+    use crate::gpu::gsp_clk_perf as clk;
+    if params.len() < clk::LEN_CLK_GET_INFO_V2 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let (gr_khz, mem_khz) = match identity.map(|id| id.arch_family) {
+        Some(ArchFamily::Volta) => (1_530_000u32, 877_000u32),
+        Some(ArchFamily::Hopper) => (1_980_000u32, 2_619_000u32),
+        Some(ArchFamily::Ada) => (2_520_000u32, 10_501_000u32),
+        _ => (2_407_000u32, 14_001_000u32),
+    };
+    let count = (rd32(params, 0x04) as usize).min(32);
+    for i in 0..count {
+        let base = 8 + i * 48;
+        if base + 12 > params.len() {
+            break;
+        }
+        let khz = match rd32(params, base + 4) {
+            clk::CLK_DOMAIN_GPCCLK => gr_khz,
+            clk::CLK_DOMAIN_MCLK => mem_khz,
+            _ => continue,
+        };
+        wr32(params, base + 8, khz);
+    }
+    NvStatus::OK
+}
+
 #[inline(never)]
 fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -1022,6 +1056,13 @@ pub(super) fn dispatch_registered(
         }
         cmd::NV2080_CTRL_CMD_CLK_GET_INFO | cmd::NV2080_CTRL_CMD_CLK_GET_PSTATES2_INFO => {
             handle_clk_info(&specs, params)
+        }
+        0x2080_9004 => {
+            // NV2080_CTRL_CMD_CLK_GET_INFO_V2 (1544 B): current clock per domain.
+            // Wire codec ported from Linux nvdriver hwmon_telemetry.rs; the CPU-side
+            // emulation fills the requested domains from the same per-arch table
+            // used by NV2080_CTRL_CMD_CLK_GET_PUBLIC_DOMAINS_INFO (0x2080_9064).
+            handle_clk_get_info_v2(identity, params)
         }
         cmd::NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS => {
             if params.len() < 4 {

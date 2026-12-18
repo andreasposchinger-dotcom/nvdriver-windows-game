@@ -2114,6 +2114,44 @@ impl GspRuntimeSession {
         }
     }
 
+    /// Queries live GPU clocks and the current P-state from GSP-RM, read-only:
+    /// `NV2080_CTRL_CMD_CLK_GET_INFO_V2` (`0x2080_9004`, 1544 B) for GPCCLK/MCLK and
+    /// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` (`0x2080_2068`, 4 B) for the P-state
+    /// bitmask. Wire codecs are ported from Linux `nvdriver` `hwmon_telemetry.rs`.
+    /// Uses caller-provided NonPagedPool `params_buf` (>= `QUERY_SCRATCH_BYTES`) to keep
+    /// stack usage minimal. Returns `None` when the session is not ready; individual
+    /// `None` fields mean that query failed and callers must keep their static fallback.
+    #[inline(never)]
+    pub fn query_live_clock_perf(
+        &mut self,
+        bar0: &mut MappedBar0,
+        params_buf: &mut [u8],
+    ) -> Option<nv_win_core::gpu::gsp_clk_perf::ClockPerfSample> {
+        use nv_win_core::gpu::gsp_clk_perf as clk;
+        if !self.ready || params_buf.len() < clk::QUERY_SCRATCH_BYTES {
+            return None;
+        }
+        let mut sample = clk::ClockPerfSample::default();
+        let buf = &mut params_buf[..clk::LEN_CLK_GET_INFO_V2];
+        zero_bytes(buf);
+        if clk::encode_clk_get_info_v2_req(buf)
+            && let Ok(NvStatus::OK) =
+                self.forward_rm_control_live(bar0, clk::CMD_CLK_GET_INFO_V2, buf)
+        {
+            let (gpc_mhz, mem_mhz) = clk::decode_clk_get_info_v2(buf);
+            sample.gpc_mhz = gpc_mhz;
+            sample.mem_mhz = mem_mhz;
+        }
+        let ps = &mut params_buf[..clk::LEN_PERF_GET_CURRENT_PSTATE];
+        zero_bytes(ps);
+        if let Ok(NvStatus::OK) =
+            self.forward_rm_control_live(bar0, clk::CMD_PERF_GET_CURRENT_PSTATE, ps)
+        {
+            sample.pstate = clk::decode_current_pstate(ps);
+        }
+        Some(sample)
+    }
+
     /// Drains any pending asynchronous GSP-RM events from `msgq` and logs them to `klog`
     /// (exposes `MMU_FAULT_QUEUED 0x1005`, `RC_TRIGGERED 0x1004`, `OS_ERROR_LOG 0x1006`).
     #[inline(never)]
