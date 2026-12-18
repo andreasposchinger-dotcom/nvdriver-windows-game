@@ -93,6 +93,15 @@ A kernel bug in a WDDM miniport causes an immediate Windows bugcheck (BSOD) or a
 2. **Verify the offline gate passes first** (`tools/validate_all.ps1`) on a clean tree before loading any `.sys` binary.
 3. **Bound every test command with an explicit timeout** and treat a timeout, TDR hang (`VIDEO_TDR_FAILURE`), or bugcheck as a stop signal — inspect the WinDbg trace / minidump (`%SystemRoot%\Minidump` or `MEMORY.DMP`) before retrying.
 4. **Update `HANDOFF.md` before each hardware run** so progress and exact commit SHAs are persisted on disk before any possible BSOD.
+5. **Mandatory independent pre-live review agent.** Before ANY action that loads `nvdriver_wddm.sys` on hardware (VM or bare metal), spawn a **fresh, independent review agent** (new child, no shared context with the implementation agents) and have it verify the checklist in `docs/PRE_LIVE_CHECKLIST.md` against the exact commit being loaded. Its verdict (GO / NO-GO with findings) must be recorded in `HANDOFF.md`. No live load without a recorded GO from this independent review — this gate exists because of the 2026-12-18 stage-1 incident (bugcheck 0x10E + boot crash-loop).
+6. **Stage drivers with the service Disabled.** Stage test packages with `nvdriver_wddm` service start type Disabled (INF/registry) and enable it only for a single, explicitly user-approved load attempt; set it back to Disabled immediately after the attempt (success or crash). A staged driver must never be able to auto-load at boot — this structurally prevents boot crash-loops.
+
+### Stage entry criteria (subset of `docs/PRE_LIVE_CHECKLIST.md`, all must hold)
+
+- `DxgkDdiStartDevice` fails cleanly (valid error NTSTATUS, no half-initialized adapter state) when any required init step fails (e.g. display channel alloc rejected by GSP-RM).
+- `DxgkDdiBuildPagingBuffer` (and every other DDI) never returns a contract-invalid NTSTATUS; capability advertisement in `QueryAdapterInfo` matches what the driver actually implements.
+- Offline gate 6/6 on the exact commit; regression tests for every previously observed live failure shape exist and pass.
+- Rollback nets verified present (stock driver package backup, rollback script, kernel dump configured, fallback display adapter active).
 
 ---
 
