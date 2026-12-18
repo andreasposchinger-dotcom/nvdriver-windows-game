@@ -16,6 +16,12 @@ path = "../../kernel-wddm/src/lib.rs"
 name = "bug2472"
 path = "bug2472.rs"
 
+# Offline regression set for the stage-1 bugcheck 0x10E (invalid
+# BuildPagingBuffer return; see target/agent-notes/crash-10e.md).
+[[test]]
+name = "stage1_10e"
+path = "stage1_10e.rs"
+
 [dependencies]
 nv-win-abi = { path = "../../src/common/abi" }
 nv-win-core = { path = "../../src/nvidia" }
