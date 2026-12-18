@@ -2662,22 +2662,165 @@ unsafe extern "system" fn dxgk_ddi_enum_vid_pn_cofunc_modality(
     NtStatus::SUCCESS.raw()
 }
 
+/// Real modeset for `source_id` (head) at `mode`: encodes a core-channel modeset
+/// (`encode_core_modeset`, SOR/protocol/display-id from the DCB output, timing from
+/// the head's real EDID) into the pre-allocated core pushbuffer and kicks PUT.
+/// PASSIVE_LEVEL; the channel spinlock is the only lock (no GSP, no allocation).
+unsafe fn disp_modeset(
+    ctx: &mut WddmAdapterContext,
+    source_id: u32,
+    mode: &nv_win_core::gpu::display::vidpn::VidPnMode,
+) -> NtStatus {
+    use crate::disp_channel::DISP_CH_CORE;
+    use nv_win_core::gpu::chip_arch::ArchFamily;
+    use nv_win_core::gpu::display::nvdisp_pushbuf::encode_core_modeset;
+    use nv_win_core::gpu::display::vidpn::core_modeset_for;
+
+    let Some(cm) = core_modeset_for(&ctx.display, source_id, mode) else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    let family = ctx
+        .adapter
+        .identity
+        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
+    let mgr = ctx.disp_channel;
+    if mgr.is_null() {
+        // No display channel (alloc failed): software-only fallback.
+        return NtStatus::from_nv_status(ctx.display.commit_mode(
+            source_id,
+            DisplayMode {
+                width: mode.width,
+                height: mode.height,
+                refresh_hz: mode.refresh_hz,
+                bits_per_pixel: 32,
+            },
+        ));
+    }
+    let r = unsafe { &mut *mgr }.stage_and_kick(DISP_CH_CORE, &mut ctx.bar0_map, |pb| {
+        encode_core_modeset(pb, family, &cm)
+    });
+    match r {
+        Ok(_) => {
+            let _ = ctx.display.commit_mode(
+                source_id,
+                DisplayMode {
+                    width: mode.width,
+                    height: mode.height,
+                    refresh_hz: mode.refresh_hz,
+                    bits_per_pixel: 32,
+                },
+            );
+            NtStatus::SUCCESS
+        }
+        Err(e) => NtStatus::from_nv_status(e),
+    }
+}
+
+/// Real scanout flip on the window channel. **DIRQL-capable** (`_KTEXT`
+/// `DxgkDdiSetVidPnSourceAddress` path): only pre-allocated pushbuffer method
+/// writes + one PUT kick — no GSP-RM call, no blocking lock, no allocation.
+unsafe fn disp_flip(
+    ctx: &mut WddmAdapterContext,
+    source_id: u32,
+    segment: u32,
+    address: u64,
+    fourcc: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    planes: u32,
+) -> NtStatus {
+    use crate::disp_channel::DISP_CH_WINDOW;
+    use nv_win_core::gpu::chip_arch::ArchFamily;
+    use nv_win_core::gpu::display::nvdisp_pushbuf::{
+        encode_window_flip, C9_ADDR_LO_APERTURE_SYSMEM_NONCOH, C9_ADDR_LO_APERTURE_VIDMEM,
+    };
+    use nv_win_core::gpu::display::vidpn::window_flip_for;
+
+    // [A] WDDM primary segment 1 = local VRAM -> VIDMEM aperture, else sysmem.
+    let aperture = if segment == 1 {
+        C9_ADDR_LO_APERTURE_VIDMEM
+    } else {
+        C9_ADDR_LO_APERTURE_SYSMEM_NONCOH
+    };
+    let Some(flip) = window_flip_for(source_id, address, aperture, fourcc, pitch, width, height)
+    else {
+        return NtStatus::INVALID_PARAMETER;
+    };
+    let family = ctx
+        .adapter
+        .identity
+        .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
+    let mgr = ctx.disp_channel;
+    if mgr.is_null() {
+        // Software-only fallback (channel alloc failed).
+        return NtStatus::from_nv_status(ctx.display.flip_primary(
+            source_id,
+            segment,
+            address,
+            planes,
+            None::<&mut MappedBar0>,
+        ));
+    }
+    let r = unsafe { &mut *mgr }.stage_and_kick(DISP_CH_WINDOW, &mut ctx.bar0_map, |pb| {
+        encode_window_flip(pb, family, &flip)
+    });
+    match r {
+        Ok(_) => {
+            // Mirror into the software head state (no MMIO here).
+            let _ = ctx.display.flip_primary(
+                source_id,
+                segment,
+                address,
+                planes,
+                None::<&mut MappedBar0>,
+            );
+            NtStatus::SUCCESS
+        }
+        Err(e) => NtStatus::from_nv_status(e),
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address(
     miniport_device_context: Pvoid,
     args: *const DxgkArgSetVidPnSourceAddress,
 ) -> NtStatusRaw {
+    use nv_win_core::gpu::display::nvdisp_pushbuf::DRM_FORMAT_XRGB8888;
+    use nv_win_core::gpu::display::vidpn::d3ddi_format_to_fourcc;
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
+    // DIRQL-capable path: no state_lock, no gsp_lock — see disp_flip.
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    NtStatus::from_nv_status(ctx.display.flip_primary(
-        arg.vid_pn_source_id,
-        arg.primary_segment,
-        arg.primary_address,
-        1,
-        Some(&mut ctx.bar0_map),
-    ))
+    let src = arg.vid_pn_source_id;
+    // Format/pitch/dimensions from the allocation wrapper (NonPagedPool); without a
+    // handle fall back to the head's current mode as XRGB8888.
+    let (fourcc, pitch, w, h) = if !arg.h_allocation.is_null() {
+        let a = unsafe { &*arg.h_allocation.cast::<WddmAllocationWrapper>() };
+        (d3ddi_format_to_fourcc(a.format), a.pitch, a.width, a.height)
+    } else {
+        let m = ctx
+            .display
+            .heads
+            .get(src as usize)
+            .map(|hh| hh.mode)
+            .unwrap_or(DisplayMode::UHD_4K_60);
+        (DRM_FORMAT_XRGB8888, m.width * 4, m.width, m.height)
+    };
+    unsafe {
+        disp_flip(
+            ctx,
+            src,
+            arg.primary_segment,
+            arg.primary_address,
+            fourcc,
+            pitch,
+            w,
+            h,
+            1,
+        )
+    }
     .raw()
 }
 
@@ -2690,13 +2833,32 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_address_mpo3(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
-    NtStatus::from_nv_status(ctx.display.flip_primary(
-        arg.vid_pn_source_id,
-        2,
-        0,
-        arg.plane_count,
-        Some(&mut ctx.bar0_map),
-    ))
+    // MPO3: primary plane only (multi-plane composition is a later milestone); the
+    // flip uses the head's stored primary address/segment from the last primary set.
+    let src = arg.vid_pn_source_id;
+    let (seg, addr, w, h) = match ctx.display.heads.get(src as usize) {
+        Some(hh) => (
+            hh.primary_segment,
+            hh.primary_address,
+            hh.mode.width,
+            hh.mode.height,
+        ),
+        None => return NtStatus::INVALID_PARAMETER.raw(),
+    };
+    use nv_win_core::gpu::display::nvdisp_pushbuf::DRM_FORMAT_XRGB8888;
+    unsafe {
+        disp_flip(
+            ctx,
+            src,
+            seg,
+            addr,
+            DRM_FORMAT_XRGB8888,
+            w * 4,
+            w,
+            h,
+            arg.plane_count,
+        )
+    }
     .raw()
 }
 
@@ -2707,27 +2869,97 @@ unsafe extern "system" fn dxgk_ddi_set_vid_pn_source_visibility(
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
+    let ctx_ptr = miniport_device_context.cast::<WddmAdapterContext>();
     let arg = unsafe { &*args };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(
-        ctx.display
-            .set_visibility(arg.vid_pn_source_id, arg.visible != 0),
-    )
-    .raw()
+    let src = arg.vid_pn_source_id;
+    let visible = arg.visible != 0;
+    // Hold `state_lock` (raised to DPC) for the whole visibility switch. Work
+    // through the raw `ctx_ptr` afterwards: the guard borrows `ctx.state_lock`, so
+    // passing `&mut *ctx` while it is alive would be a borrow conflict. Lock order
+    // is state_lock -> disp-channel spinlock, same as everywhere else.
+    let _guard = unsafe { (*ctx_ptr).state_lock.lock_raise_to_dpc() };
+    let st = unsafe { (*ctx_ptr).display.set_visibility(src, visible) };
+    if st != nv_win_abi::NvStatus::OK {
+        return NtStatus::from_nv_status(st).raw();
+    }
+    // Real visibility switch on the window channel: off -> WIN_SET_CONTROL = 0 +
+    // WIN_UPDATE (present disabled); on -> re-flip the stored primary surface.
+    use crate::disp_channel::DISP_CH_WINDOW;
+    use nv_win_core::gpu::display::nvdisp_pushbuf::{WindowEncoder, WIN_UPDATE};
+    let mgr = unsafe { (*ctx_ptr).disp_channel };
+    if !mgr.is_null() {
+        if visible {
+            use nv_win_core::gpu::display::nvdisp_pushbuf::DRM_FORMAT_XRGB8888;
+            // Copy the stored primary out of `heads` first so the immutable borrow
+            // ends before `disp_flip` takes the context again.
+            let stored = unsafe {
+                (*ctx_ptr).display.heads.get(src as usize).map(|hh| {
+                    (
+                        hh.primary_segment,
+                        hh.primary_address,
+                        hh.mode.width,
+                        hh.mode.height,
+                    )
+                })
+            };
+            if let Some((seg, addr, w, h)) = stored {
+                let _ = unsafe {
+                    disp_flip(
+                        &mut *ctx_ptr,
+                        src,
+                        seg,
+                        addr,
+                        DRM_FORMAT_XRGB8888,
+                        w * 4,
+                        w,
+                        h,
+                        1,
+                    )
+                };
+            }
+        } else {
+            let r = unsafe { &mut *mgr }.stage_and_kick(
+                DISP_CH_WINDOW,
+                &mut unsafe { &mut (*ctx_ptr) }.bar0_map,
+                |pb| {
+                    WindowEncoder::set_control(pb, 0)?;
+                    WindowEncoder::update(pb, WIN_UPDATE)
+                },
+            );
+            let _ = r;
+        }
+    }
+    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_commit_vid_pn(
     miniport_device_context: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_abi::wddm::DxgkArgCommitVidPn;
     if miniport_device_context.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-    let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    NtStatus::from_nv_status(ctx.display.commit_mode(0, DisplayMode::UHD_4K_60)).raw()
+    let arg = unsafe { &*args.cast::<DxgkArgCommitVidPn>() };
+    let src = arg.affected_vid_pn_source_id;
+    // Pick the target timing from the recommended model: preferred EDID mode of
+    // the path's target. Then run the real core-channel modeset (pushbuffer + PUT).
+    let Some(path) = ctx.vidpn.path_for_source(src) else {
+        return NtStatus::INVALID_PARAMETER.raw();
+    };
+    let Some(mode) = ctx.vidpn.modes_for_target(path.target_id).first().copied() else {
+        return NtStatus::NO_SUCH_DEVICE.raw();
+    };
+    let st = unsafe { disp_modeset(ctx, src, &mode) };
+    klog::record(
+        b"CommitVP",
+        u64::from(src),
+        u64::from(mode.width),
+        u64::from(mode.height),
+        u64::from(st.raw() as u32),
+    );
+    st.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_update_active_vid_pn_present_path(
@@ -2749,15 +2981,36 @@ unsafe extern "system" fn dxgk_ddi_get_scan_line(
     }
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &mut *args };
-    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-    match ctx.display.get_scanline(arg.vid_pn_target_id) {
-        Ok((sl, vb)) => {
-            arg.scan_line = sl;
-            arg.in_vertical_blank = u8::from(vb);
-            NtStatus::SUCCESS.raw()
-        }
-        Err(e) => NtStatus::from_nv_status(e).raw(),
-    }
+    // REAL raster position: `NV_PDISP_RG_RASTER_ACTIVE(head)` (0x616340 + head*0x800),
+    // hi 16 bits = active Y (`_nv040140rm`); in-vblank when past the mode's active height.
+    // Single volatile MMIO read, no lock — safe at <= DISPATCH_LEVEL.
+    use nv_win_core::gpu::display::channels::regs::{
+        NV_PDISP_RG_RASTER_ACTIVE_BASE, NV_PDISP_RG_RASTER_ACTIVE_STRIDE,
+    };
+    use nv_win_core::gpu::display::channels::unpack_raster_active;
+    use nv_win_core::gpu::display::vidpn::head_for_target;
+    let head = head_for_target(&ctx.display, arg.vid_pn_target_id).unwrap_or(0);
+    let raw = ctx
+        .bar0_map
+        .read32(NV_PDISP_RG_RASTER_ACTIVE_BASE + head * NV_PDISP_RG_RASTER_ACTIVE_STRIDE);
+    let (_x, y) = unpack_raster_active(raw);
+    let mode_h = ctx
+        .display
+        .heads
+        .get(head as usize)
+        .map(|h| h.mode.height)
+        .unwrap_or(0)
+        .max(1);
+    arg.scan_line = y;
+    arg.in_vertical_blank = u8::from(y >= mode_h);
+    klog::record(
+        b"ScanLn",
+        u64::from(arg.vid_pn_target_id),
+        u64::from(y),
+        u64::from(arg.in_vertical_blank),
+        0,
+    );
+    NtStatus::SUCCESS.raw()
 }
 
 // 621.01 14187bfcf, 14187c41f, 14187c8cf. V1 uses a BOOLEAN.
@@ -7251,9 +7504,66 @@ unsafe extern "system" fn dxgk_ddi_reset_hw_engine(adapter: Pvoid, args: Pvoid) 
 }
 
 unsafe extern "system" fn dxgk_ddi_set_timings_from_vid_pn(
-    _adapter: Pvoid,
-    _args: Pvoid,
+    adapter: Pvoid,
+    args: Pvoid,
 ) -> NtStatusRaw {
+    use nv_win_abi::wddm::{
+        DxgkArgSetTimingsFromVidPn, DxgkSetTimingPathInfo, DXGK_CONNECTION_CHANGE_STATUS_SHIFT,
+    };
+    use nv_win_core::gpu::display::CONN_STATUS_TARGET_CONNECTED;
+    if adapter.is_null() || args.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let ctx = unsafe { &mut *adapter.cast::<WddmAdapterContext>() };
+    let arg = unsafe { &mut *args.cast::<DxgkArgSetTimingsFromVidPn>() };
+    let n = arg.path_count as usize;
+    if n > 0 && arg.p_set_timing_path_info == 0 {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let infos = unsafe {
+        core::slice::from_raw_parts(arg.p_set_timing_path_info as *mut DxgkSetTimingPathInfo, n)
+    };
+    let mut results = 0u32;
+    for info in infos {
+        let target = info.vid_pn_target_id;
+        let status =
+            (info.target_state.target_id_status >> DXGK_CONNECTION_CHANGE_STATUS_SHIFT) & 0xf;
+        let Some(path) = ctx.vidpn.path_for_target(target) else {
+            continue;
+        };
+        if status == CONN_STATUS_TARGET_CONNECTED {
+            if let Some(mode) = ctx.vidpn.modes_for_target(target).first().copied() {
+                let st = unsafe { disp_modeset(ctx, path.source_id, &mode) };
+                if st != NtStatus::SUCCESS {
+                    klog::record(
+                        b"SetTmg",
+                        u64::from(target),
+                        u64::from(st.raw() as u32),
+                        0,
+                        0,
+                    );
+                }
+            }
+        } else {
+            // Target gone/disabled: hide the source (software + window present off).
+            let _ = ctx.display.set_visibility(path.source_id, false);
+            let mgr = ctx.disp_channel;
+            if !mgr.is_null() {
+                use crate::disp_channel::DISP_CH_WINDOW;
+                use nv_win_core::gpu::display::nvdisp_pushbuf::{WindowEncoder, WIN_UPDATE};
+                let _ =
+                    unsafe { &mut *mgr }.stage_and_kick(DISP_CH_WINDOW, &mut ctx.bar0_map, |pb| {
+                        WindowEncoder::set_control(pb, 0)?;
+                        WindowEncoder::update(pb, WIN_UPDATE)
+                    });
+            }
+            results |= 1; // DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES
+        }
+    }
+    if arg.p_results_flags != 0 {
+        unsafe { *(arg.p_results_flags as *mut u32) = results };
+    }
+    klog::record(b"SetTmg", u64::from(n as u32), results as u64, 0, 0);
     NtStatus::SUCCESS.raw()
 }
 
@@ -7703,5 +8013,304 @@ mod phase_c_ddi_tests {
             unsafe { dxgk_ddi_is_supported_vid_pn(std::ptr::from_mut(&mut *ctx).cast(), &mut sup) };
         assert_eq!(st, NtStatus::SUCCESS.raw());
         assert_eq!(sup.is_vid_pn_supported, 0);
+    }
+}
+
+#[cfg(test)]
+mod phase_d_ddi_tests {
+    //! Offline DDI tests for the phase-D modeset/scanout wiring (no hardware; host
+    //! mocks only: mock BAR0 + pre-allocated pushbuffer manager, no GSP-RM traffic).
+    use super::*;
+    use crate::disp_channel::{DispChannelManager, DISP_CH_CORE, DISP_CH_WINDOW};
+    use nv_win_abi::wddm::{
+        DxgkArgCommitVidPn, DxgkArgCommitVidPnFlags, DxgkArgRecommendVidPnTopology,
+        DxgkArgSetTimingsFromVidPn, DxgkConnectionChange, DxgkSetTimingFlags,
+        DxgkSetTimingPathInfo, DXGK_CONNECTION_CHANGE_STATUS_SHIFT,
+        DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES,
+    };
+    use nv_win_core::gpu::display::nvdisp_pushbuf::WIN_UPDATE;
+    use nv_win_core::gpu::display::vidpn::VidPnModel;
+    use nv_win_core::gpu::display::{CHILD_UID_BASE, CONN_STATUS_TARGET_CONNECTED};
+    use nv_win_core::gpu::MmioAccess;
+
+    const CORE_PUT_REG: u32 = 0x0068_0000;
+    const WIN_PUT_REG: u32 = 0x0069_0000;
+    const RASTER_ACTIVE_HEAD0: u32 = 0x0061_6340;
+
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = std::boxed::Box::into_raw(storage) as *mut WddmAdapterContext;
+        unsafe {
+            let mut d = DisplayEngine::new();
+            d.init_zeroed(); // fills the synthetic EDID + synthetic DCB (as in AddDevice)
+            (&raw mut (*p).display).write(d);
+            (&raw mut (*p).vidpn).write(VidPnModel::empty());
+            std::boxed::Box::from_raw(p)
+        }
+    }
+
+    /// Context with a mock 8 MiB BAR0 and a ready display-channel manager (both
+    /// pushbuffer rings pre-allocated), like after a successful `allocate_live`.
+    fn test_ctx_with_channel() -> std::boxed::Box<WddmAdapterContext> {
+        let mut ctx = test_ctx();
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x800000,
+            })
+        }
+        .expect("host mock BAR0 map");
+        ctx.disp_channel = std::boxed::Box::into_raw(std::boxed::Box::new(
+            DispChannelManager::offline_manager_for_tests(),
+        ));
+        // Legacy DCB mapping for the synthetic fallback output 0 (what `probe_board`
+        // would set for the synthetic single-DP entry: head 0, SOR 0, DP-A).
+        ctx.display.out_head[0] = 0;
+        ctx.display.out_sor[0] = 0;
+        ctx.display.out_protocol[0] = nv_win_core::gpu::display::nvdisp_pushbuf::SOR_PROTOCOL_DP_A;
+        // Deterministic vblank math for GetScanLine.
+        ctx.display.heads[0].mode = DisplayMode {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            bits_per_pixel: 32,
+        };
+        ctx
+    }
+
+    fn build_model(ctx: &mut WddmAdapterContext) {
+        let mut arg = DxgkArgRecommendVidPnTopology {
+            h_vid_pn: 0x1234,
+            vid_pn_source_id: 0,
+            request_reason: 1,
+            h_fallback_topology: 0,
+        };
+        let st = unsafe {
+            dxgk_ddi_recommend_vid_pn_topology(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(ctx.vidpn.path_count, 1);
+    }
+
+    #[test]
+    fn phase_d_get_scan_line_reads_real_raster_reg() {
+        let mut ctx = test_ctx_with_channel();
+        // NV_PDISP_RG_RASTER_ACTIVE(head0): hi 16 bits = active Y, lo = X.
+        ctx.bar0_map
+            .write32(RASTER_ACTIVE_HEAD0, (500u32 << 16) | 12);
+        let mut arg = DxgkArgGetScanLine {
+            vid_pn_target_id: CHILD_UID_BASE,
+            in_vertical_blank: 0xff,
+            _pad: [0; 3],
+            scan_line: 0,
+        };
+        let st = unsafe { dxgk_ddi_get_scan_line(std::ptr::from_mut(&mut *ctx).cast(), &mut arg) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(arg.scan_line, 500);
+        assert_eq!(arg.in_vertical_blank, 0); // 500 < 2160 active height
+                                              // Past the active height -> in vertical blank.
+        ctx.bar0_map.write32(RASTER_ACTIVE_HEAD0, 3000u32 << 16);
+        let st = unsafe { dxgk_ddi_get_scan_line(std::ptr::from_mut(&mut *ctx).cast(), &mut arg) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(arg.scan_line, 3000);
+        assert_eq!(arg.in_vertical_blank, 1);
+    }
+
+    #[test]
+    fn phase_d_commit_vid_pn_kicks_core_modeset_no_alloc() {
+        let mut ctx = test_ctx_with_channel();
+        build_model(&mut ctx);
+        let put_before = ctx.bar0_map.read32(CORE_PUT_REG);
+        let mut arg = DxgkArgCommitVidPn {
+            h_functional_vid_pn: 0x1234,
+            affected_vid_pn_source_id: 0,
+            monitor_connectivity_checks: 0,
+            h_primary_allocation: 0,
+            flags: DxgkArgCommitVidPnFlags { value: 0 },
+            _pad: 0,
+        };
+        // The pushbuffer path must not allocate (DIRQL-safety proof).
+        crate::host::fail_next_allocation();
+        let st = unsafe {
+            dxgk_ddi_commit_vid_pn(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        let put = ctx.bar0_map.read32(CORE_PUT_REG);
+        assert!(put > put_before && put % 4 == 0);
+        // Software head mirror updated to the preferred EDID mode of the path target.
+        let want = ctx.vidpn.modes_for_target(CHILD_UID_BASE)[0];
+        assert_eq!(ctx.display.heads[0].mode.width, want.width);
+        assert_eq!(ctx.display.heads[0].mode.height, want.height);
+        // The core pushbuffer starts with a real method header (nonzero method addr).
+        let mgr = unsafe { &*ctx.disp_channel };
+        let w0 = mgr.test_pushbuf_word(DISP_CH_CORE, 0).expect("pb word");
+        assert_ne!(w0 & 0xfffc, 0);
+        // Unknown source id is rejected without touching the pushbuffer.
+        arg.affected_vid_pn_source_id = 9;
+        let st = unsafe {
+            dxgk_ddi_commit_vid_pn(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+        assert_eq!(ctx.bar0_map.read32(CORE_PUT_REG), put);
+    }
+
+    #[test]
+    fn phase_d_set_vid_pn_source_address_flips_window_channel_no_alloc() {
+        let mut ctx = test_ctx_with_channel();
+        let alloc = WddmAllocationWrapper {
+            adapter: core::ptr::null_mut(),
+            handle: 1,
+            width: 1920,
+            size: 1920 * 1080 * 4,
+            height: 1080,
+            format: 22, // D3DDDIFMT_X8R8G8B8
+            pitch: 1920 * 4,
+            _pad: 0,
+            usage_hint: [0; 5],
+        };
+        let arg = DxgkArgSetVidPnSourceAddress {
+            vid_pn_source_id: 0,
+            primary_segment: 1,
+            primary_address: 0x1_0000_0000,
+            h_allocation: &raw const alloc as Pvoid,
+            context_count: 1,
+            _pad: 0,
+        };
+        // DIRQL-capable path: must not allocate.
+        crate::host::fail_next_allocation();
+        let st = unsafe {
+            dxgk_ddi_set_vid_pn_source_address(std::ptr::from_mut(&mut *ctx).cast(), &arg)
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        let put = ctx.bar0_map.read32(WIN_PUT_REG);
+        assert!(put > 0 && put % 4 == 0);
+        let mgr = unsafe { &*ctx.disp_channel };
+        // Window method stream: first method WIN_SET_CONTROL (0x0308) ...
+        let w0 = mgr.test_pushbuf_word(DISP_CH_WINDOW, 0).expect("pb word");
+        assert_eq!(w0 & 0xfffc, 0x0308);
+        // ... tail is WIN_UPDATE (0x0200) with the update flag value.
+        let tail_hdr = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put as usize - 8)
+            .expect("pb word");
+        let tail_val = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put as usize - 4)
+            .expect("pb word");
+        assert_eq!(tail_hdr & 0xfffc, WIN_UPDATE);
+        assert_eq!(tail_val, 0x200);
+        // Software mirror of the primary surface updated (no MMIO in the mirror).
+        assert_eq!(ctx.display.heads[0].primary_address, 0x1_0000_0000);
+        assert_eq!(ctx.display.heads[0].primary_segment, 1);
+        assert_eq!(ctx.display.heads[0].flip_count, 1);
+        // Null args rejected.
+        let st = unsafe { dxgk_ddi_set_vid_pn_source_address(core::ptr::null_mut(), &arg) };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+    }
+
+    #[test]
+    fn phase_d_set_timings_modesets_connected_and_blanks_disconnected() {
+        let mut ctx = test_ctx_with_channel();
+        build_model(&mut ctx);
+        let mut results = 0u32;
+        let mut info: DxgkSetTimingPathInfo = unsafe { core::mem::zeroed() };
+        info.vid_pn_target_id = CHILD_UID_BASE;
+        info.target_state = DxgkConnectionChange {
+            connection_change_id: 1,
+            target_id_status: CONN_STATUS_TARGET_CONNECTED << DXGK_CONNECTION_CHANGE_STATUS_SHIFT,
+            union_: [0; 2],
+            _pad: 0,
+        };
+        let mut arg = DxgkArgSetTimingsFromVidPn {
+            h_functional_vid_pn: 0x1234,
+            set_flags: DxgkSetTimingFlags { value: 0 },
+            _pad: 0,
+            p_results_flags: &raw mut results as u64,
+            path_count: 1,
+            _pad2: 0,
+            p_set_timing_path_info: &raw mut info as u64,
+        };
+        let st = unsafe {
+            dxgk_ddi_set_timings_from_vid_pn(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert!(ctx.bar0_map.read32(CORE_PUT_REG) > 0); // connected -> core modeset kicked
+        assert_eq!(results, 0);
+        // Disconnected target -> source hidden + results flag set + window blanked.
+        let _ = ctx.display.set_visibility(0, true);
+        let mut info2: DxgkSetTimingPathInfo = unsafe { core::mem::zeroed() };
+        info2.vid_pn_target_id = CHILD_UID_BASE; // target_id_status = 0 -> not connected
+        arg.p_set_timing_path_info = &raw mut info2 as u64;
+        let st = unsafe {
+            dxgk_ddi_set_timings_from_vid_pn(
+                std::ptr::from_mut(&mut *ctx).cast(),
+                &mut arg as *mut _ as Pvoid,
+            )
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(
+            results & DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES,
+            DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES
+        );
+        assert!(!ctx.display.heads[0].visible);
+        // Window channel got the blank (WIN_SET_CONTROL=0 + WIN_UPDATE).
+        let put = ctx.bar0_map.read32(WIN_PUT_REG);
+        assert!(put > 0);
+        let mgr = unsafe { &*ctx.disp_channel };
+        let tail_hdr = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put as usize - 8)
+            .expect("pb word");
+        assert_eq!(tail_hdr & 0xfffc, WIN_UPDATE);
+    }
+
+    #[test]
+    fn phase_d_visibility_off_blanks_window_on_reflips() {
+        let mut ctx = test_ctx_with_channel();
+        ctx.display.heads[0].primary_segment = 1;
+        ctx.display.heads[0].primary_address = 0x2_0000_0000;
+        let _ = ctx.display.set_visibility(0, true);
+        let mut arg = DxgkArgSetVidPnSourceVisibility {
+            vid_pn_source_id: 0,
+            visible: 0,
+            _pad: [0; 3],
+        };
+        let st = unsafe {
+            dxgk_ddi_set_vid_pn_source_visibility(std::ptr::from_mut(&mut *ctx).cast(), &arg)
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert!(!ctx.display.heads[0].visible);
+        let put_off = ctx.bar0_map.read32(WIN_PUT_REG);
+        assert!(put_off > 0);
+        let mgr = unsafe { &*ctx.disp_channel };
+        // Blank = WIN_SET_CONTROL 0 followed by WIN_UPDATE at the tail.
+        let tail_hdr = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put_off as usize - 8)
+            .expect("pb word");
+        let tail_val = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put_off as usize - 4)
+            .expect("pb word");
+        assert_eq!(tail_hdr & 0xfffc, WIN_UPDATE);
+        assert_eq!(tail_val, 0x200);
+        // Visible again -> re-flip of the stored primary (PUT advances further).
+        arg.visible = 1;
+        let st = unsafe {
+            dxgk_ddi_set_vid_pn_source_visibility(std::ptr::from_mut(&mut *ctx).cast(), &arg)
+        };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert!(ctx.display.heads[0].visible);
+        let put_on = ctx.bar0_map.read32(WIN_PUT_REG);
+        assert!(put_on > put_off);
     }
 }

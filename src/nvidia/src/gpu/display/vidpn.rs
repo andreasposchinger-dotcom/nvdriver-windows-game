@@ -10,6 +10,11 @@
 
 use super::dcb::decode_edid_standard_timing;
 use super::kms::parse_edid_preferred_mode;
+use super::nvdisp_pushbuf::{
+    pack_win_present_control, CoreHeadModeset, WindowFlip, DRM_FORMAT_ABGR8888,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, HEAD_CONTROL_OR_8BPC_RGB,
+    OUTPUT_SCALER_TAPS_2, WIN_UPDATE, WIN_USAGE_BOUNDS_DEFAULT,
+};
 use super::pmgr_i2c::EDID_BLOCK_BYTES;
 use super::{DisplayEngine, CHILD_UID_BASE, MAX_DISPLAY_HEADS};
 use nv_win_abi::wddm::{
@@ -259,6 +264,176 @@ impl VidPnModel {
                 && m.refresh_hz == tgt_mode.refresh_hz
         })
     }
+}
+
+/// Maps a `D3DDI_FORMAT` to a DRM fourcc for the window flip (`[A]` common mappings,
+/// XRGB8888 default).
+pub const fn d3ddi_format_to_fourcc(f: u32) -> u32 {
+    match f {
+        21 => DRM_FORMAT_ARGB8888, // D3DDIFMT_A8R8G8B8
+        22 => DRM_FORMAT_XRGB8888, // D3DDIFMT_X8R8G8B8
+        23 => DRM_FORMAT_ABGR8888, // D3DDIFMT_A8B8G8R8
+        24 => DRM_FORMAT_XBGR8888, // D3DDIFMT_X8B8G8R8
+        _ => DRM_FORMAT_XRGB8888,
+    }
+}
+
+/// Head index driving `target_id` (child uid), if any.
+pub fn head_for_target(engine: &DisplayEngine, target_id: u32) -> Option<u32> {
+    let idx = engine.output_index_for_uid(target_id)?;
+    let h = engine.out_head.get(idx).copied().unwrap_or(0xff);
+    if h != 0xff && (h as usize) < MAX_DISPLAY_HEADS {
+        Some(u32::from(h))
+    } else {
+        None
+    }
+}
+
+/// Decodes the sync offsets/widths of DTD #1 (bytes 62..66 of the EDID block):
+/// `(hsync_off, hsync_width, vsync_off, vsync_width)`.
+pub fn edid_dtd_sync(edid: &[u8; EDID_BLOCK_BYTES]) -> (u32, u32, u32, u32) {
+    // DTD bytes 62..65: 62/63 = hsync offset/width low 8; 64 = vsync off(hi nibble)/
+    // width(lo nibble) low 4; 65 packs the upper 2 bits of all four.
+    let hs_off = u32::from(edid[62]) | (u32::from((edid[65] >> 6) & 0x3) << 8);
+    let hs_w = u32::from(edid[63]) | (u32::from((edid[65] >> 4) & 0x3) << 8);
+    let vs_off = (u32::from(edid[64] >> 4) & 0xf) | (u32::from((edid[65] >> 2) & 0x3) << 4);
+    let vs_w = (u32::from(edid[64]) & 0xf) | (u32::from(edid[65] & 0x3) << 4);
+    (hs_off, hs_w, vs_off, vs_w)
+}
+
+/// Builds the core-channel modeset for `source_id` (head) at `mode`, using the board
+/// output's SOR/protocol/display-id and the head's EDID blanking (real DTD blanking
+/// when the mode matches the preferred DTD, else blanking estimates [A]).
+pub fn core_modeset_for(
+    engine: &DisplayEngine,
+    source_id: u32,
+    mode: &VidPnMode,
+) -> Option<CoreHeadModeset> {
+    let head = source_id as usize;
+    if head >= MAX_DISPLAY_HEADS {
+        return None;
+    }
+    // Find the board output mapped to this head.
+    let mut idx = None;
+    let count = engine.child_count();
+    let mut i = 0usize;
+    while i < count {
+        if engine.out_head.get(i).copied().unwrap_or(0xff) == head as u8 {
+            idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let idx = idx?;
+    let sor = engine.out_sor.get(idx).copied().unwrap_or(0xff);
+    let sor_protocol = engine.out_protocol.get(idx).copied().unwrap_or(0);
+    if sor == 0xff {
+        return None;
+    }
+    // Blanking: real DTD values when the mode is the preferred one, else estimate.
+    let (hblank, vblank, hs_off, hs_w, vs_off, vs_w) = {
+        let len = engine.edid_len.get(head).copied().unwrap_or(0) as usize;
+        let edid: Option<[u8; EDID_BLOCK_BYTES]> = if len >= EDID_BLOCK_BYTES {
+            Some(
+                engine.edid_cache[head][..EDID_BLOCK_BYTES]
+                    .try_into()
+                    .unwrap_or([0; EDID_BLOCK_BYTES]),
+            )
+        } else if !engine.prom_valid {
+            Some(engine.edid_block0)
+        } else {
+            None
+        };
+        if let Some(e) = edid
+            && let Ok(m) = parse_edid_preferred_mode(&e)
+            && u32::from(m.hactive) == mode.width
+            && u32::from(m.vactive) == mode.height
+        {
+            let (so, sw, vo, vw) = edid_dtd_sync(&e);
+            (u32::from(m.hblank), u32::from(m.vblank), so, sw, vo, vw)
+        } else {
+            (
+                mode.width / 5,
+                mode.height / 20,
+                mode.width / 40,
+                mode.width / 80,
+                mode.height / 200,
+                mode.height / 400,
+            )
+        }
+    };
+    let w = mode.width;
+    let h = mode.height;
+    Some(CoreHeadModeset {
+        head: source_id,
+        sor: u32::from(sor),
+        sor_protocol,
+        display_id: 1u32 << idx,
+        window: Some(source_id), // primary window index == head on NvDisplay
+        window_format_usage_bounds: 0xffff_ffff,
+        window_usage_bounds: WIN_USAGE_BOUNDS_DEFAULT,
+        h_total: (w + hblank).min(u32::from(u16::MAX)) as u16,
+        v_total: (h + vblank).min(u32::from(u16::MAX)) as u16,
+        h_sync_end: (w + hs_off + hs_w).min(u32::from(u16::MAX)) as u16,
+        v_sync_end: (h + vs_off + vs_w).min(u32::from(u16::MAX)) as u16,
+        h_blank_end: (w + hblank).min(u32::from(u16::MAX)) as u16,
+        v_blank_end: (h + vblank).min(u32::from(u16::MAX)) as u16,
+        h_blank_start: w.min(u32::from(u16::MAX)) as u16,
+        v_blank_start: h.min(u32::from(u16::MAX)) as u16,
+        pclk_khz: mode.pixel_clock_khz,
+        viewport_in_x: 0,
+        viewport_in_y: 0,
+        viewport_in_w: w.min(u32::from(u16::MAX)) as u16,
+        viewport_in_h: h.min(u32::from(u16::MAX)) as u16,
+        viewport_out_w: w.min(u32::from(u16::MAX)) as u16,
+        viewport_out_h: h.min(u32::from(u16::MAX)) as u16,
+        viewport_out_adjust_x: 0,
+        viewport_out_adjust_y: 0,
+        output_scaler: OUTPUT_SCALER_TAPS_2,
+        control_or: HEAD_CONTROL_OR_8BPC_RGB,
+        head_control: 0,
+        interlaced: false,
+        interlock_flags: 0,
+        window_interlock_flags: 0,
+        update_flags: 0x1, // CORE_UPDATE payload
+    })
+}
+
+/// Builds the window-channel flip for `source_id` to the surface at `surface_addr`
+/// in `aperture` (C9_ADDR_LO_APERTURE_*), `drm_fourcc`/`pitch`/`width`/`height` from the
+/// allocation. 1:1 scaling, non-tearing present.
+pub fn window_flip_for(
+    source_id: u32,
+    surface_addr: u64,
+    aperture: u32,
+    drm_fourcc: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+) -> Option<WindowFlip> {
+    if (source_id as usize) >= MAX_DISPLAY_HEADS {
+        return None;
+    }
+    let w = width.min(u32::from(u16::MAX)) as u16;
+    let h = height.min(u32::from(u16::MAX)) as u16;
+    Some(WindowFlip {
+        width: w,
+        height: h,
+        cropped_w: w,
+        cropped_h: h,
+        out_w: w,
+        out_h: h,
+        drm_fourcc,
+        block_linear: false,
+        log2_gobs_per_block_y: 0,
+        pitch_bytes_or_blocks: pitch,
+        ctx_dma_iso: 0,
+        surface_addr,
+        aperture,
+        clamp_limited_range: false,
+        control: pack_win_present_control(false, 1),
+        update_flags: WIN_UPDATE,
+    })
 }
 
 /// `D3DKMDT_VIDEO_SIGNAL_INFO` for a mode (progressive, custom video standard).
@@ -574,5 +749,129 @@ mod tests {
         assert!(!model.modes_for_target(CHILD_UID_BASE).is_empty());
         let _ = CONN_STATUS_TARGET_CONNECTED;
         let _ = MAX_BOARD_OUTPUTS;
+    }
+}
+
+#[cfg(test)]
+mod phase_d_tests {
+    extern crate std;
+    use super::*;
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::display::dcb::build_default_4k_edid;
+    use crate::gpu::display::nvdisp_pushbuf::{
+        encode_core_modeset, encode_window_flip, PushBuf, C9_ADDR_LO_APERTURE_VIDMEM,
+        SOR_PROTOCOL_DP_A, SOR_PROTOCOL_SINGLE_TMDS_A,
+    };
+
+    fn two_output_engine() -> DisplayEngine {
+        let mut eng = DisplayEngine::new();
+        eng.init_zeroed();
+        eng.prom_valid = true;
+        eng.board = crate::gpu::display::outputs::BoardDisplayInfo::empty();
+        eng.out_connected = [
+            true, true, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false,
+        ];
+        eng.out_head = [
+            0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff,
+        ];
+        eng.out_sor = [
+            0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff,
+        ];
+        eng.out_protocol[0] = SOR_PROTOCOL_DP_A;
+        eng.out_protocol[1] = SOR_PROTOCOL_SINGLE_TMDS_A;
+        let mut edid = [0u8; 128];
+        build_default_4k_edid(&mut edid);
+        eng.edid_cache[0][..128].copy_from_slice(&edid);
+        eng.edid_len[0] = 128;
+        eng.edid_cache[1][..128].copy_from_slice(&edid);
+        eng.edid_len[1] = 128;
+        let mut img = [0u8; 64];
+        img[0] = 0x41;
+        img[1] = 24;
+        img[2] = 2;
+        img[3] = 8;
+        img[6..10].copy_from_slice(&crate::gpu::display::dcb::DCB_SIGNATURE.to_le_bytes());
+        img[24..28].copy_from_slice(&(6u32 | (1 << 8) | (1 << 24)).to_le_bytes());
+        img[28..32].copy_from_slice(&0u32.to_le_bytes());
+        img[32..36]
+            .copy_from_slice(&(2u32 | (1 << 4) | (2 << 8) | (1 << 12) | (2 << 24)).to_le_bytes());
+        img[36..40].copy_from_slice(&0u32.to_le_bytes());
+        eng.board.outputs = crate::gpu::display::outputs::BoardOutputs::enumerate(&img, 0).unwrap();
+        eng
+    }
+
+    #[test]
+    fn phase_d_core_modeset_builder_uses_board_output_and_edid_timing() {
+        let eng = two_output_engine();
+        let pref =
+            parse_edid_preferred_mode(&eng.edid_cache[0][..128].try_into().unwrap()).unwrap();
+        let mode = VidPnMode {
+            id: 1,
+            width: u32::from(pref.hactive),
+            height: u32::from(pref.vactive),
+            refresh_hz: u32::from(pref.refresh_hz),
+            pixel_clock_khz: pref.pixel_clock_khz,
+        };
+        let cm = core_modeset_for(&eng, 0, &mode).unwrap();
+        assert_eq!(cm.head, 0);
+        assert_eq!(cm.sor, 0);
+        assert_eq!(cm.sor_protocol, SOR_PROTOCOL_DP_A);
+        assert_eq!(cm.display_id, 1); // output 0 -> bit 0
+        assert_eq!(cm.window, Some(0));
+        assert_eq!(cm.viewport_in_w, mode.width as u16);
+        assert_eq!(cm.viewport_in_h, mode.height as u16);
+        assert_eq!(cm.pclk_khz, mode.pixel_clock_khz);
+        // Real DTD blanking: totals exceed active size.
+        assert_eq!(cm.h_total, (mode.width + u32::from(pref.hblank)) as u16);
+        assert_eq!(cm.v_total, (mode.height + u32::from(pref.vblank)) as u16);
+        assert_eq!(cm.h_blank_start, mode.width as u16);
+        assert!(!cm.interlaced);
+        // Second output -> head 1 / SOR 1 / TMDS.
+        let cm1 = core_modeset_for(&eng, 1, &mode).unwrap();
+        assert_eq!(cm1.sor, 1);
+        assert_eq!(cm1.sor_protocol, SOR_PROTOCOL_SINGLE_TMDS_A);
+        assert_eq!(cm1.display_id, 2);
+        // Unknown head -> None.
+        assert!(core_modeset_for(&eng, 3, &mode).is_none());
+        // The modeset actually encodes into a core-channel pushbuffer.
+        let mut buf = [0u32; 4096];
+        let mut pb = PushBuf::new(&mut buf);
+        encode_core_modeset(&mut pb, ArchFamily::Blackwell2, &cm).unwrap();
+        assert!(pb.byte_offset() > 0);
+    }
+
+    #[test]
+    fn phase_d_window_flip_builder_and_encoding() {
+        let eng = two_output_engine();
+        assert_eq!(head_for_target(&eng, CHILD_UID_BASE), Some(0));
+        assert_eq!(head_for_target(&eng, CHILD_UID_BASE + 1), Some(1));
+        assert_eq!(head_for_target(&eng, 0xdead), None);
+        let flip = window_flip_for(
+            0,
+            0x1_0000_0000,
+            C9_ADDR_LO_APERTURE_VIDMEM,
+            d3ddi_format_to_fourcc(22),
+            3840 * 4,
+            3840,
+            2160,
+        )
+        .unwrap();
+        assert_eq!(flip.surface_addr, 0x1_0000_0000);
+        assert_eq!(flip.aperture, C9_ADDR_LO_APERTURE_VIDMEM);
+        assert_eq!(flip.drm_fourcc, DRM_FORMAT_XRGB8888);
+        assert_eq!(flip.width, 3840);
+        assert_eq!(flip.height, 2160);
+        assert_eq!(flip.pitch_bytes_or_blocks, 3840 * 4);
+        assert_eq!(flip.update_flags, WIN_UPDATE);
+        let mut buf = [0u32; 4096];
+        let mut pb = PushBuf::new(&mut buf);
+        encode_window_flip(&mut pb, ArchFamily::Blackwell2, &flip).unwrap();
+        assert!(pb.byte_offset() > 0);
+        assert!(window_flip_for(9, 0, 0, 0, 0, 0, 0).is_none());
+        assert_eq!(d3ddi_format_to_fourcc(21), DRM_FORMAT_ARGB8888);
+        assert_eq!(d3ddi_format_to_fourcc(0xdead), DRM_FORMAT_XRGB8888);
     }
 }

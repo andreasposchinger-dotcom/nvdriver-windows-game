@@ -242,6 +242,53 @@ impl DispChannelManager {
         }
     }
 
+    /// Offline-test constructor: a ready manager with both channels present and
+    /// pre-allocated pushbuffer rings, mirroring the end state of `allocate_live`
+    /// without any GSP-RM traffic (test builds only).
+    #[cfg(test)]
+    pub(crate) fn offline_manager_for_tests() -> Self {
+        let mut m = Self {
+            lock: SpinLock::uninit(),
+            ready: true,
+            profile: DisplayProfile::for_family(ArchFamily::Blackwell2),
+            next_handle: 0x6d00_0001,
+            channels: [DispChannel::empty(), DispChannel::empty()],
+        };
+        unsafe { m.lock.init() };
+        for (idx, class) in [0xca7d_u32, 0xca7e].into_iter().enumerate() {
+            let kind = DispChannelClass::from_rm_class(class).expect("known class");
+            let num = idx as u32;
+            let ch = &mut m.channels[idx];
+            ch.present = true;
+            ch.class = class;
+            ch.channel_num = num;
+            ch.object_handle = 0x6d00_0001 + idx as u32;
+            ch.user_area = nvdisp_user_area(kind, num);
+            ch.pushbuf = Some(
+                unsafe {
+                    DmaAllocation::alloc_coherent(DISP_PUSHBUFFER_BYTES, DEFAULT_DMA_MAX_PHYS)
+                }
+                .expect("host mock allocates"),
+            );
+            ch.gpu_va = 0;
+            ch.put = 0;
+        }
+        m
+    }
+
+    /// Offline-test accessor: reads one little-endian pushbuffer word of channel
+    /// `ch_idx` at byte offset `byte_off` (test builds only).
+    #[cfg(test)]
+    pub(crate) fn test_pushbuf_word(&self, ch_idx: usize, byte_off: usize) -> Option<u32> {
+        let ch = self.channels.get(ch_idx)?;
+        let pb = ch.pushbuf.as_ref()?;
+        if byte_off.checked_add(4)? > DISP_PUSHBUFFER_BYTES {
+            return None;
+        }
+        let p = unsafe { pb.as_ptr().add(byte_off) }.cast::<u32>();
+        Some(unsafe { p.read_unaligned() })
+    }
+
     fn alloc_handle(&mut self) -> u32 {
         let h = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1);
