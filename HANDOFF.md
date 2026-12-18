@@ -89,6 +89,16 @@ per AGENTS.md §2):**
 
 ---
 
+## Stage-1 0x10E root-cause CONFIRMED + fixes landed · 2026-12-18 (HEAD e7451c3, gate 6/6, offline [V])
+
+Root cause (from MEMORY.DMP evidence, not hypothesis): dxgmms2 issued `DxgkDdiBuildPagingBuffer` with **operation 12 = DXGK_OPERATION_FLUSH_TLB** (VA [0x10000,0x11000), private 0x1190) right after a second process created a device; our driver returned raw **STATUS_NOT_SUPPORTED** → dxgmms2 raise site builds `KeBugCheckEx(0x10E, 0xb, DXGKARG, status, …)`; dxgmms2 accepted set (dump-disassembled) = non-negative status or 0xC01E0001 only. Why unservable: we advertise GPU-MMU paging caps unconditionally (`fill_gpu_mmu_caps` ignores identity, MemoryManagementCaps 0x77) but the flush path is gated on preemption caps only the verified GB202/R620 producer populates — GB203 (chip 0x1b3) keeps default all-false → every flush NOT_SUPPORTED. Contributing: StartDevice ignored the rejected 0xca7d display alloc (DispAlEr c=0x36) and returned SUCCESS.
+
+Fixes (each gate 6/6 before commit): `7bdc50b` (a) `paging_contract_status` applies the stock outer() suppression filter at every BuildPagingBuffer exit — no dxgmms2-invalid status crosses the DDI boundary; `6c85bce` (b)+(c) StartDevice fails cleanly on rejected display alloc (`DispFail`, before access.bind()) and on unservable paging caps (`PgGate` via new `Capabilities::paging_flush_servable()`); `e7451c3` regression set `tests/miniport/stage1_10e.rs` (5) + 8 in-crate tests incl. DDI-level incident-shape test + byte-exact dump Arg2 pinning. Gate 6/6 at e7451c3, miniport callbacks 254 passed. Negative finding documented: Stops::route op-17 gate correct (wrong-encoding hypothesis disproven, not committed).
+
+Re-attempt conditions (target/agent-notes/crash-10e.md): expected post-fix behavior on this GB203 host = **clean StartDevice failure (Code 10, iGPU desktop, NO bugcheck)** — first re-attempt verifies exactly that; mandatory independent pre-live review vs docs/PRE_LIVE_CHECKLIST.md (AGENTS.md §2 rule bf648c5); service stays Disabled until one explicitly approved attempt; INF recommendation StartType 3→4 at nvdriver_wddm.inf:92 (user decision, not changed); stages 2+ NO-GO; open follow-ups: why GSP-RM rejected 0xca7d (status 0x36) — REA vs stock before display bring-up; RootFail void-DDI silence; QAITYPE 47.
+
+---
+
 ## Stage-1 attempt #1 · 2026-12-18 · bugcheck 0x10E on driver start (RTX 5070 Ti GB203 bare metal)
 
 Bind sequence executed with user go: Disable-PnpDevice (quiesce, iGPU desktop stayed alive) → pnputil /add-driver … /install (bound oem152.inf to the disabled device) → Enable-PnpDevice → **bugcheck 0x10E VIDEO_MEMORY_MANAGEMENT_INTERNAL** at driver start, then boot crash-loop; user unplugged the GPU to break the loop. **No retry without root-cause fix + explicit user approval.**
