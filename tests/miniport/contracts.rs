@@ -3074,6 +3074,79 @@ fn active_dma_requires_recovery_before_cleanup() {
     })
 }
 
+/// [V] R6 fence-49 rule pinned on the restart path (parity.md:2393/2381
+/// [D]): an entry merely waiting in the FIFO has not necessarily reached
+/// the +22fc publication, and no reset/restart path may fabricate a
+/// DMA-completed value for it ("under no circumstances treat an aborted
+/// fence as GPU completion", parity.md:2219).
+///
+/// DEFERRED ITEM: the stock restart reconciliation copy (parity.md:2381 —
+/// read the published +22fc into +26dc/+2abc per visited pair, without a
+/// maximum and without a DMA-completed notification) is NOT implemented.
+/// See target/agent-notes/risk-code.md for the assessment: the port's
+/// processed/cleaned cursors are sequence-valued while the published
+/// value (state.issued_fence, stamped at begin_issue per the
+/// 140e3ae8e..af21 pin that contains stock's 140e3af21 publication) is
+/// fence-valued, and every fence-valued copy target is a Windows-visible
+/// completion indicator that the H3 fix explicitly protects (dxgk.rs
+/// reset_from_timeout: "never overwrite submitted with issued_fence").
+/// This test pins the current safe behavior: restart moves no counter
+/// and emits no notification, even when a lane's published fence is
+/// ahead of its completed fence. Re-base only when the deferred spec in
+/// risk-code.md is implemented.
+#[test]
+fn r6_restart_from_timeout_fabricates_no_completion() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        // Lane A (node 2): fence 48 retired; fence 49 issued (published
+        // at begin_issue) but never completed, so the published value
+        // (issued_fence = 49) is ahead of completed (48).
+        let a = gp_lane(2, 0).unwrap();
+        let t1 = accept_submission(&ctx.lanes[a], &mut ctx.tracking[a], 1, 48, 7, true);
+        assert!(ctx.tracking[a].begin_issue(t1, 7, 4000));
+        assert!(ctx.tracking[a].end_issue(t1, true));
+        assert_eq!(ctx.tracking[a].retire(|_| false), Some(48));
+        ctx.lanes[a].completed.store(48, Ordering::Release);
+        let t2 = accept_submission(&ctx.lanes[a], &mut ctx.tracking[a], 2, 49, 7, true);
+        assert!(ctx.tracking[a].begin_issue(t2, 7, 5000));
+        assert!(ctx.tracking[a].end_issue(t2, false));
+        // Lane B (node 0): accepted but never issued — the fence-49
+        // shape: an entry that never reached the publication.
+        let b = gp_lane(0, 0).unwrap();
+        accept_submission(&ctx.lanes[b], &mut ctx.tracking[b], 1, 7, 7, true);
+        ctx.lanes[b].queued.store(1, Ordering::Release);
+        // Sanity: lane A's published value is ahead of completion;
+        // lane B has no published value at all.
+        let ca = ctx.tracking[a].cursors();
+        assert_eq!((ca.issued_fence, ca.fence), (49, 48));
+        assert_eq!(ctx.lanes[a].completed.load(Ordering::Acquire), 48);
+        let cb = ctx.tracking[b].cursors();
+        assert_eq!(cb.issued_fence, 0);
+        // A TDR is in progress; restart completes it.
+        ctx.wddm_state.watchdog.begin_tdr_reset();
+        assert!(ctx.wddm_state.watchdog.tdr_in_progress);
+        let status = unsafe { dxgk_ddi_restart_from_timeout(from_mut(ctx).cast()) };
+        assert_eq!(status, 0);
+        assert!(!ctx.wddm_state.watchdog.tdr_in_progress);
+        // No fabrication: no counter moved on either lane — in
+        // particular the published value was NOT copied into completed,
+        // submitted, or the processed/cleaned cursors.
+        assert_eq!(ctx.lanes[a].submitted.load(Ordering::Acquire), 49);
+        assert_eq!(ctx.lanes[a].completed.load(Ordering::Acquire), 48);
+        assert_eq!(ctx.tracking[a].cursors(), ca);
+        assert_eq!(ctx.lanes[b].submitted.load(Ordering::Acquire), 7);
+        assert_eq!(ctx.lanes[b].completed.load(Ordering::Acquire), 0);
+        assert_eq!(ctx.lanes[b].queued.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.tracking[b].cursors(), cb);
+        // ... and no completion or preemption notification was emitted.
+        assert!(trace.packets.is_empty());
+        assert_eq!(trace.dpcs, 0);
+    });
+}
+
 #[test]
 fn adapter_requires_a_matching_release_from_each_sibling() {
     with_adapter(|ctx| {
