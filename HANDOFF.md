@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 09:10 UTC • Combined primary queue storage, offline only
+
+Based on d849361. Added an explicit separate/combined queue-layout choice to the primary registration. The combined path requires one live DMA allocation, `fence_pb_va == gpfifo_va + GP bytes`, checked extent arithmetic, and no second PB allocation; GP and PB writes are bounded independently. The synthetic 17-node fixture uses the previously observed 0x2a080 geometry, not a new hardware constant. Through the actual deferred WDDM callbacks it produced 100 GP entries and 28 scheduling DWORDs, then retired the injected receipt as OS fence 49. Four corruption cases (wrong VA relation, second PB allocation, short allocation, VA overflow) were rejected before PUT or tracking-sentinel writes.
+
+Host verification: 213/213 release miniport tests, complete core workspace tests, 11/11 paging comparator tests, 10/10 dxgkrnl and 13/13 GPU-message Python tests, formatting, core Clippy, WDDM callback checks and 7/7 PE-gate self-tests passed. Standalone miniport Clippy retains the same 92 pre-existing diagnostics and reports none in the changed primary files. Windows PowerShell build/PE validation was not run in this Linux sandbox.
+
+The Linux 620.85.02 UVM paging-channel exports were inspected at NVIDIA open-gpu-kernel-modules f6913565e860631c94879f463d0f3e0a7e7da9e2. They are SR-IOV-heavy proxy-channel operations; map/push bodies delegate to closed RM RPC infrastructure and do not supply the missing Windows scheduler allocation, aliases, topology or lifetime providers. No productive `bind_primary` call was added and no FPS, stability or physical-hardware claim is made. Next still requires real shared/pad providers, full topology, cold start/rebind quiescence and teardown evidence.
+
+---
+
 ## 2026-12-18 08:16 UTC • Primary CE submission and receipt through the deferred worker
 
 Based on b4e2c9f, Windows p582a passed all six gates with 211 miniport tests, largest stack frame 952 bytes. Stock 621.01 software boot 20261217-224035 remains active. The 582a strict real NVIDIA comparison proved a first-slot difference in 57 of 57 eligible groups against the previous worker even though the independent core model matched. The new worker and receipt path have synthetic coverage through the WDDM callbacks. The registration and mock surface are supplied by the test. No custom hardware verification of this path.

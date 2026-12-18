@@ -18,6 +18,12 @@ use nv_win_core::{
     wddm_state::PAGING_NODE,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueueLayout {
+    Separate,
+    Combined,
+}
+
 /// Both mappings must already be live. The adapter's scheduler table
 /// remains pinned independently of channel-local GP, USERD and PB.
 pub struct Registration {
@@ -28,6 +34,7 @@ pub struct Registration {
     pub pad_bytes: usize,
     pub rows: u32,
     pub channel_flags: u32,
+    pub queue: QueueLayout,
 }
 
 /// Starting with an existing queue requires a quiescent publication
@@ -56,6 +63,7 @@ pub(super) struct Registered {
     owner: (u32, u32, u32),
     gp_bytes: usize,
     pb_bytes: usize,
+    queue: QueueLayout,
 }
 
 impl HwChannel {
@@ -104,6 +112,19 @@ impl HwChannel {
         let header = reg.rows as usize * 32;
         let gp_bytes = b.capacity as usize * 8;
         let pb_bytes = header + (b.usable as usize + 64) * 4;
+        if reg.queue == QueueLayout::Combined {
+            let queue_bytes = gp_bytes.checked_add(pb_bytes).ok_or(Failure::Mapping)?;
+            let pb_base = self
+                .gpfifo_va
+                .checked_add(gp_bytes as u64)
+                .ok_or(Failure::Mapping)?;
+            if self.fence_pb_dma.is_some()
+                || self.fence_pb_va != pb_base
+                || self.gpfifo_va.checked_add(queue_bytes as u64).is_none()
+            {
+                return Err(Failure::Mapping);
+            }
+        }
         // At most 28 words for a group and 120 for the wrap decision.
         // One lane is the sole producer, and a slot remains charged
         // through retirement. Even a full retained lane cannot lap PB.
@@ -150,6 +171,7 @@ impl HwChannel {
             gp_bytes,
             pb_bytes,
             header,
+            reg.queue,
         )?;
         if matches!(start, Start::Cold) {
             // 140e30674 sets exactly the tracking DWORD at raw +40.
@@ -164,6 +186,7 @@ impl HwChannel {
             owner: self.identity(),
             gp_bytes,
             pb_bytes,
+            queue: reg.queue,
         });
         Ok(())
     }
@@ -206,6 +229,7 @@ impl HwChannel {
             q.gp_bytes,
             q.pb_bytes,
             q.header,
+            q.queue,
         )?;
         let mut io = Io {
             storage,
@@ -221,9 +245,12 @@ impl HwChannel {
 
 struct Storage<'a> {
     gp: &'a mut DmaAllocation,
-    pb: &'a mut DmaAllocation,
+    pb: Option<&'a mut DmaAllocation>,
     userd: &'a mut DmaAllocation,
     header: usize,
+    gp_bytes: usize,
+    pb_bytes: usize,
+    pb_offset: usize,
 }
 
 impl<'a> Storage<'a> {
@@ -234,30 +261,72 @@ impl<'a> Storage<'a> {
         gp_bytes: usize,
         pb_bytes: usize,
         header: usize,
+        queue: QueueLayout,
     ) -> Result<Self, Failure> {
-        let gp = gp.as_mut().ok_or(Failure::Mapping)?;
-        let pb = pb.as_mut().ok_or(Failure::Mapping)?;
         let userd = userd.as_mut().ok_or(Failure::Mapping)?;
-        if gp.size() < gp_bytes
-            || pb.size() < pb_bytes
-            || userd.size() < USERD_GP_PUT as usize + 4
-            || gp.as_ptr().addr() & 7 != 0
-            || pb.as_ptr().addr() & 3 != 0
-            || userd.as_ptr().addr() & 3 != 0
-        {
+        if userd.size() < USERD_GP_PUT as usize + 4 || userd.as_ptr().addr() & 3 != 0 {
             return Err(Failure::Mapping);
         }
-        Ok(Self {
-            gp,
-            pb,
-            userd,
-            header,
-        })
+        match queue {
+            QueueLayout::Separate => {
+                let gp = gp.as_mut().ok_or(Failure::Mapping)?;
+                let pb = pb.as_mut().ok_or(Failure::Mapping)?;
+                if gp.size() < gp_bytes
+                    || pb.size() < pb_bytes
+                    || gp.as_ptr().addr() & 7 != 0
+                    || pb.as_ptr().addr() & 3 != 0
+                {
+                    return Err(Failure::Mapping);
+                }
+                Ok(Self {
+                    gp,
+                    pb: Some(pb),
+                    userd,
+                    header,
+                    gp_bytes,
+                    pb_bytes,
+                    pb_offset: 0,
+                })
+            }
+            QueueLayout::Combined => {
+                if pb.is_some() {
+                    return Err(Failure::Mapping);
+                }
+                let gp = gp.as_mut().ok_or(Failure::Mapping)?;
+                let queue_bytes = gp_bytes.checked_add(pb_bytes).ok_or(Failure::Mapping)?;
+                if gp.size() < queue_bytes || gp.as_ptr().addr() & 7 != 0 {
+                    return Err(Failure::Mapping);
+                }
+                Ok(Self {
+                    gp,
+                    pb: None,
+                    userd,
+                    header,
+                    gp_bytes,
+                    pb_bytes,
+                    pb_offset: gp_bytes,
+                })
+            }
+        }
     }
+
+    fn pb_ptr(&self) -> *const u8 {
+        match self.pb.as_deref() {
+            Some(pb) => pb.as_ptr(),
+            None => unsafe { self.gp.as_ptr().add(self.pb_offset) },
+        }
+    }
+
+    fn pb_mut_ptr(&mut self) -> *mut u8 {
+        match self.pb.as_deref_mut() {
+            Some(pb) => pb.as_mut_ptr(),
+            None => unsafe { self.gp.as_mut_ptr().add(self.pb_offset) },
+        }
+    }
+
     fn tracking_init(&mut self) {
         unsafe {
-            self.pb
-                .as_mut_ptr()
+            self.pb_mut_ptr()
                 .add(0x40)
                 .cast::<u32>()
                 .write_volatile(u32::MAX);
@@ -282,7 +351,7 @@ impl Controller for Io<'_> {
         let s = &self.storage;
         unsafe {
             match g {
-                Get::Tracking => s.pb.as_ptr().add(0x40),
+                Get::Tracking => s.pb_ptr().add(0x40),
                 Get::Userd => s.userd.as_ptr().add(USERD_GP_GET as usize),
             }
             .cast::<u32>()
@@ -294,7 +363,7 @@ impl Controller for Io<'_> {
         match ev {
             Event::Slot(i, entry) => {
                 // Ring guarantees a slot below the bound GP capacity.
-                assert!((i as usize) < s.gp.size() / 8);
+                assert!((i as usize) < s.gp_bytes / 8);
                 unsafe {
                     s.gp.as_mut_ptr()
                         .cast::<u64>()
@@ -331,8 +400,8 @@ impl Writer for Io<'_> {
     fn write(&mut self, offset: u32, words: &[u32]) {
         let s = &mut self.storage;
         let at = s.header + 4 * offset as usize;
-        assert!(at <= s.pb.size() && words.len() <= (s.pb.size() - at) / 4);
-        let p = unsafe { s.pb.as_mut_ptr().add(at).cast::<u32>() };
+        assert!(at <= s.pb_bytes && words.len() <= (s.pb_bytes - at) / 4);
+        let p = unsafe { s.pb_mut_ptr().add(at).cast::<u32>() };
         for (i, w) in words.iter().enumerate() {
             unsafe {
                 p.add(i).write_volatile(*w);
