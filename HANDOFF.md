@@ -6,10 +6,11 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ## 2026-12-18 18:00 UTC • Tier B prep: INF DEV_2C05 + 2472 parent review (GO) + fresh artifact + approved bare-metal plan
 
-**State:** main @ `9cfa274` (parent `3a15fc0`). `tools/validate_all.ps1` **6/6 PASSED** on the exact
-tree (clean detached worktree, logs `target/agent-notes/gate_wt_inf2.log` + `gate_wt_handoff.log`),
-largest stack 952 B, 0 SIMD, ntoskrnl/HAL imports only. **All evidence offline [V] — no live/VM/
-hardware run performed or claimed by this entry.**
+**State:** main @ `68300a8` (this entry's commit; driver code identical to `9cfa274` + `3a15fc0`).
+`tools/validate_all.ps1` **6/6 PASSED** on the exact tree (clean detached worktree, logs
+`target/agent-notes/gate_wt_inf2.log` + `gate_wt_handoff.log`), largest stack 952 B, 0 SIMD,
+ntoskrnl/HAL imports only. **All evidence offline [V] — no live/VM/hardware run performed or
+claimed by this entry.**
 
 **Landed / verified since the last top entry:**
 - `c065830` merge: game/main scheduler/paging/RM + display M1 + bug-2472 fixes (see
@@ -38,10 +39,17 @@ hardware run performed or claimed by this entry.**
   GPU HD-audio function `VEN_10DE&DEV_22E9` deliberately NOT added (Media-class, belongs to the
   NVIDIA HD Audio driver, not this Display-class miniport) — documented in an INF comment.
 
-**Fresh build artifact (built from this exact commit `9cfa274` in a clean detached worktree via
-`tools/build_sys.ps1`; hash verified twice, deterministic):**
-- `target/wddm/nvdriver_wddm.sys` — **368,640 bytes** — SHA-256
-  **`67e640e02acd3381f43fdbefbb47e5ed9509463f133c2f18c3e81834bd2537cf`**
+**Fresh build artifact (built via `tools/build_sys.ps1` from this exact tree. The Rust binary
+embeds its absolute build path, so the digest is path-dependent — both are recorded):**
+- **Canonical path (this repo `C:\Programmieren\nvdriver-windows`, HEAD `68300a8`) — this is the
+  file `tools/package_driver.ps1 -Sign` stages and the user installs:
+  `target/wddm/nvdriver_wddm.sys` — 368,640 bytes — SHA-256
+  `64b0819912943a8bb9a04903ff5feb942ac70dec8b8db7d4023962353713657f`**
+  (rebuilt twice, identical; `tools/check_kernel_module.py` passed on it: PE32+ native, largest
+  stack 952 B, 0 SIMD, ntoskrnl/HAL imports only)
+- Provenance build in a clean detached worktree at `9cfa274` (same driver code, different embedded
+  path): 368,640 bytes — SHA-256
+  `67e640e02acd3381f43fdbefbb47e5ed9509463f133c2f18c3e81834bd2537cf`
 - INF `packaging/inf/nvdriver_wddm.inf` @ `9cfa274` (DriverVer 12/17/2026,20.0.16.2472). Test-sign
   the package with `tools/package_driver.ps1 -Sign` before any install; record the catalog hash at
   install time.
