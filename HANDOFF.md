@@ -89,6 +89,20 @@ per AGENTS.md §2):**
 
 ---
 
+## Stage-1 attempt #1 · 2026-12-18 · bugcheck 0x10E on driver start (RTX 5070 Ti GB203 bare metal)
+
+Bind sequence executed with user go: Disable-PnpDevice (quiesce, iGPU desktop stayed alive) → pnputil /add-driver … /install (bound oem152.inf to the disabled device) → Enable-PnpDevice → **bugcheck 0x10E VIDEO_MEMORY_MANAGEMENT_INTERNAL** at driver start, then boot crash-loop; user unplugged the GPU to break the loop. **No retry without root-cause fix + explicit user approval.**
+
+Evidence (secured, gitignored): `C:\\temp\\stage1-crash\\MEMORY.DMP` (2 GB kernel dump, valid PAGEDU64; minidumps from the loop were corrupt/all-zero) + copies in `target/agent-notes/stage1-crash-{klog,analyze}.txt`.
+
+klog chain [O]: DxgkInit → AddDevice → BAR0/1/2 → ProbeOK → GspFwOk → GspPcfg (0x2c0510de = DEV_2C05) → GspRiscv → **GspReady (GSP-RM boot SUCCESS on GB203)** → **DispAlEr a=0xca7d b=0x6d000001 c=0x36 (GSP-RM rejected display core channel 0xca7d alloc)** → DispInit a=0xffff → DispBrd → crash.
+
+Dump [O]: Bugcheck **0x10E**, Arg1=0xb = „Driver returned an invalid error code from BuildPagingBuffer“, Arg3=0xffffffffc00000bb = **STATUS_NOT_SUPPORTED**; stack KeBugCheckEx ← watchdog!WdLogSingleEntry5 ← dxgmms2!VidMmInterface+… (host build 26300 vs 26100 symbols → line info approximate). Root-cause hypothesis: capability/implementation mismatch — driver advertises paging capability dxgkrnl uses, but DxgkDdiBuildPagingBuffer cannot serve the request and returns STATUS_NOT_SUPPORTED (invalid per contract → dxgmms2 bugchecks); compounded by StartDevice continuing after the rejected 0xca7d display alloc instead of failing cleanly.
+
+Containment [O]: nvdriver_wddm service set to **Disabled** (no auto-load on replug → no crash loop); device remains bound to oem152.inf; stock package + oem74.inf backed up at `C:\\temp\\stock-driver-backup`; rollback script target/agent-notes/host-rollback-tierB.ps1. Fix work: crash-10e agent (root fix + regression tests, offline only).
+
+---
+
 ## Stage-1 build record · 2026-12-18 (HEAD 16ee65f, Tier B admin session)
 
 Host prep complete [O]: Secure Boot off (Confirm-SecureBootUEFI=False) · Memory Integrity/HVCI off (HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity Enabled=0, SecurityServicesRunning={0}; VBS status 2 = hypervisor only) · bcdedit testsigning=Yes debug=Yes · WDK 10.1.26100.6584 installed (Inf2Cat.exe + km libs + Debuggers\\x64\\windbg.exe present) · BitLocker off on all volumes · both displays active 2560x1440 (NVIDIA + AMD iGPU, duplicate mode, two cables to same monitor — iGPU fallback verified live).
