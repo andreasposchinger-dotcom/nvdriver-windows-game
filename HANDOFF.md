@@ -4,6 +4,21 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Display M1 offline-complete + 2472 reproducer · 2026-12-17 (session on Win11 Pro host, RTX 5070 Ti GB203 target)
+
+Landed on main, every commit `validate_all.ps1` 6/6 green, largest stack 952 B, **offline [V] only — no live run**:
+`cc3499d` build fixes for hosts without WDK km libs (defs/ntoskrnl.def +8 exports, build.rs lib.exe fallback) ·
+`dccf555` Linux nvdriver display core ported into `src/nvidia/src/gpu/display/` (pmgr_i2c, outputs, nvdisp_pushbuf, channels, arch, kms; 46 new tests, 221 lib tests) ·
+`3e26351` ~50 VidPn/present `DXGKARG_*`/`D3DKMDT_*` layouts with size_of/offset_of proofs + `abi/wddm/vidpn-structs.json` ·
+`3c4fbb2`/`4657732`/`a5a76c0`/`e310e4b`/`971b15c` display phases A–E wired in `kernel-wddm`: GSP-RM display channel alloc (0xca7d/0xca7e, `disp_channel.rs`), real EDID/HPD from VBIOS DCB + PMGR I2C, VidPn topology/mode model, real modeset + DIRQL-safe scanout flip on pre-allocated pushbuffer + PUT 0x680000, real vblank arm/ISR/DPC (Blackwell2 0x611ef0+4h, retrigger 0x611f34), real GetScanLine (0x616340+head·0x800) ·
+`bd65a79` offline reproducer for the 2472 bugcheck (10 tests) with ranked root causes H1–H5 (analysis: `target/agent-notes/bug2472.md`).
+
+Still stubbed/gaps for the live run: dxgkrnl-owned VidPn topology/mode-set **vtables are never called** (CommitVidPn uses the preferred EDID mode, not the dxgkrnl-selected one); HPD polled (no interrupt); DP-AUX EDID fallback missing; vblank retrigger/W1C semantics unverified on GB203 (watch first-edge-then-stall → TDR); GSP-RM may reject display channel allocs (software-mirror fallback = black screen, no crash expected). DDI table stays WDDM 2.6.
+
+**Next:** implement the 2472 fixes per `bug2472.md` §5 (in progress) → then the approved **bare-metal** run on this host's RTX 5070 Ti (user approval given 2026-12-17): needs an ADMIN session, host `testsigning` + Secure Boot/test-cert + HVCI off (explicit host changes, user-initiated reboot), AMD iGPU keeps host display alive, WinDbg/KDNET attached, explicit timeouts, update this file with exact SHAs + artifact digests BEFORE loading `nvdriver_wddm.sys`. Live M1 goal: static test pattern on a monitor via CommitVidPn + SetVidPnSourceAddress on GB203 head 0. Never force a PCI reset; treat any TDR/BSOD as stop signal and capture the dump first.
+
+---
+
 ## S06, W01, W02 · 2026-12-17 12:21 UTC
 
 The current milestone covers process and device admission, reservations through DxgkCbReserveGpuVirtualAddress, publication lifetime, allocation admission and R620 startup. GSP_INIT matches the 64-bit ID, checks capacity and status, decodes 47 tags, selects interface versions and publishes only after success. See parity.md §8 for addresses, independent synthetic replays and open work. Windows validation 6/6, largest frame 952, 126 callback tests. No new driver load or FPS result.
