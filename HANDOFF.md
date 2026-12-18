@@ -4,6 +4,83 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 18:00 UTC • Tier B prep: INF DEV_2C05 + 2472 parent review (GO) + fresh artifact + approved bare-metal plan
+
+**State:** main @ `9cfa274` (parent `3a15fc0`). `tools/validate_all.ps1` **6/6 PASSED** on the exact
+tree (clean detached worktree, logs `target/agent-notes/gate_wt_inf2.log` + `gate_wt_handoff.log`),
+largest stack 952 B, 0 SIMD, ntoskrnl/HAL imports only. **All evidence offline [V] — no live/VM/
+hardware run performed or claimed by this entry.**
+
+**Landed / verified since the last top entry:**
+- `c065830` merge: game/main scheduler/paging/RM + display M1 + bug-2472 fixes (see
+  `target/agent-notes/merge-resolve.md`).
+- 2472 fixes `1b0f601` (H1: consume shared-queue head on every dispatch failure + FIFO reconcile
+  before reset bail-out), `bfc14b7` (H3: no artificial fence progress across reset + H4: reject
+  zero-private-size paging submissions), `9c7bbff` (H2: watchdog visibility for unissued heads +
+  real CollectDbgInfo progress records).
+- **Parent review of the 2472 fixes: GO** — all six invariants verified at HEAD (head consumption
+  per REA 140e39310; FIFO reconcile before the reset bail-out; `reset_engine` never writes
+  `acknowledged` + `submitted = completed`; `Batches::take` rejects private size != PRIVATE_SIZE
+  incl. 0 at both Batches and DDI level; `timed_out` fires for unissued heads via the enqueue tick;
+  CollectDbgInfo emits real per-lane records with finalized length/checksum + SUCCESS), bug2472.rs
+  **13/13** asserts the fixed behavior, REA pins cross-checked against parity.md. Residual risks
+  R1–R7 documented (reset bail-out gates before reconcile; primary credit-stall defer; H3
+  no-acknowledge vs stock pin parity.md:2217; port-defined TDR record format; restart-sequence REA
+  open). Full per-invariant verdicts: **`target/agent-notes/review-2472.md`**. Live stage 1 =
+  **conditional GO** (conditions below); stages 2+ = **NO-GO** until stage 1 passes clean.
+- `f3f8c0e` tools/perf: offline frame-latency capture + present-fence timing parser skeleton.
+- `b1f0e31` wddm: read-only live GPU clock/pstate query via GSP-RM (CLK_GET_INFO_V2 +
+  PERF_GET_CURRENT_PSTATE); `3a15fc0` wddm: gated clock/perf SET control via GSP-RM (default OFF) +
+  VF-offset sequence (concurrent clocks-pstate agent; additive, gate-green per its commit).
+- `9cfa274` packaging/inf: **RTX 5070 Ti (GB203) `PCI\VEN_10DE&DEV_2C05` added** to
+  `nvdriver_wddm.inf` (+ [Strings]) — the miniport could not bind without it. Generic HWID only,
+  matching the file's pattern (covers this host's SUBSYS_F33310B0; no SUBSYS-specific rows exist);
+  GPU HD-audio function `VEN_10DE&DEV_22E9` deliberately NOT added (Media-class, belongs to the
+  NVIDIA HD Audio driver, not this Display-class miniport) — documented in an INF comment.
+
+**Fresh build artifact (built from this exact commit `9cfa274` in a clean detached worktree via
+`tools/build_sys.ps1`; hash verified twice, deterministic):**
+- `target/wddm/nvdriver_wddm.sys` — **368,640 bytes** — SHA-256
+  **`67e640e02acd3381f43fdbefbb47e5ed9509463f133c2f18c3e81834bd2537cf`**
+- INF `packaging/inf/nvdriver_wddm.inf` @ `9cfa274` (DriverVer 12/17/2026,20.0.16.2472). Test-sign
+  the package with `tools/package_driver.ps1 -Sign` before any install; record the catalog hash at
+  install time.
+
+**Approved TIER B bare-metal plan (this host: RTX 5070 Ti GB203 VEN_10DE DEV_2C05 SUBSYS_F33310B0 +
+AMD iGPU VEN_1002 DEV_13C0 as fallback display; user-approved, every host change is a user action
+per AGENTS.md §2):**
+- **Prep (user runs, elevated):** `target/agent-notes/host-prep-tierB.ps1 -IAcceptHostChanges
+  -KDNETHostIp <second-windows-device-ip>` — records Secure Boot / VBS-HVCI / both display adapters
+  / current NVIDIA driver INF (for rollback), then sets `bcdedit testsigning on`, `debug on`,
+  `dbgsettings net hostip:<ip> port:50000 key:1.2.3.4`, and prints manual instructions for Memory
+  Integrity/HVCI (Windows Security UI) and Secure Boot (BIOS off or test-cert import via
+  `tools/package_driver.ps1 -Sign` output). **Reboot is the user's action.** Rollback:
+  `target/agent-notes/host-rollback-tierB.ps1` (testsigning/debug off + stock-driver reinstall
+  steps). Neither script was executed by any agent.
+- KDNET/WinDbg from a **second Windows device**; kernel memory dump (`%SystemRoot%\MEMORY.DMP`)
+  enabled; UDP 50000 firewall rule open.
+- **iGPU fallback requirement:** the AMD iGPU must be the active display BEFORE installing; the user
+  physically switches the monitor cable to the iGPU if the NVIDIA output fails. Honest limitation:
+  the iGPU protects against display lockout/TDR only — **a kernel BSOD crashes the whole host
+  regardless of the iGPU**.
+- **Staged gates** (live-test-plan.md table): **Stage 0** offline — gate 6/6 on the exact SHA +
+  this HANDOFF entry + INF DEV_2C05 (DONE) → **Stage 1** install the test-signed sys,
+  `DxgkDdiStartDevice` + GSP-RM boot, **10-min idle, KDNET attached, no workload** (Present path
+  still stubbed — no scanout expected; success = clean load + GSP Ready + no bugcheck/TDR;
+  conditional GO per review-2472.md) → **Stage 2** read-only wire probe + minimal Vulkan
+  (`vulkaninfo`/`vkcube`, timeout-bounded) → **Stage 3** Minecraft Vulkan sub-gates 3a–3d →
+  **Stage 4** sustained 30–60 min. Stages 2+ remain NO-GO until stage 1 passes clean on this exact
+  commit.
+- **Stop conditions (any stage):** any bugcheck (0x141/0x116/0x117/0x124), TDR, or timeout →
+  capture `MEMORY.DMP` + WinDbg trace **FIRST**, then stop; no hot PnP rebind, no PCI reset/FLR, no
+  silent rebind to stock `nvlddmkm`; cold power cycle only as the user's decision; offline REA
+  analysis before any retry.
+- **Open prerequisites before stage 1:** GB203 GSP firmware filename REA check (live-test-plan.md
+  §0.1.4); test-signed package of this exact commit; host prep + user reboot; KDNET second device;
+  user acceptance of the residual risks R1–R7 in `target/agent-notes/review-2472.md`.
+
+---
+
 ## Display M1 offline-complete + 2472 reproducer · 2026-12-17 (session on Win11 Pro host, RTX 5070 Ti GB203 target)
 
 Landed on main, every commit `validate_all.ps1` 6/6 green, largest stack 952 B, **offline [V] only — no live run**:
