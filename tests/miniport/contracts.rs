@@ -2694,6 +2694,48 @@ fn idle_engine_reset_keeps_preemption_visible_without_acknowledging_it() {
     });
 }
 
+/// [V] R4 accepted open item (Option B — parent decision), pinned end to
+/// end at the DDI level. Stock DOES acknowledge the preemption *request*
+/// on a successful reset (parity.md:2217, :2379) and that acknowledge is
+/// separate from DMA completion (:2221, :2375), so :2219 does not by
+/// itself justify our deviation. The decisive unknown — whether stock's
+/// reset-time acknowledge emits the type-2 DxgkCbNotifyInterrupt — is
+/// unpinned, and a silent acknowledge risks recreating the dump1
+/// VidSchiSwitchFromSuspendedDevices hang (bug2472.md §1). This test
+/// pins the current deliberate deviation on the engine-reset path: the
+/// reset neither acknowledges nor notifies, AND the request is not lost
+/// — it still completes later through the normal drained-lane path,
+/// which does emit the type-2 notification. Re-base only when a stock
+/// TDR capture (captures/golden/) resolves the unknown.
+#[test]
+fn r4_reset_defers_the_acknowledge_to_the_notifying_confirm_path() {
+    with_adapter(|ctx| {
+        ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
+        ctx.access.bind();
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let i = gp_lane(2, 0).unwrap();
+        ctx.lanes[i].preemption.request(6);
+        let mut arg = [2u32, 0, 0xabcd];
+        let status =
+            unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
+        assert_eq!(status, 0);
+        // No silent acknowledge: no packet, no DPC, the acknowledged
+        // baseline is untouched and the request stays visible.
+        assert_eq!(ctx.lanes[i].preemption.pending(), Some(6));
+        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 0);
+        assert!(trace.packets.is_empty());
+        assert_eq!(trace.dpcs, 0);
+        // No lost request either: the normal drained-lane path confirms
+        // it and emits the type-2 notification — the exact property a
+        // silent reset-time acknowledge would break (the dump1 hang).
+        assert!(unsafe { service_preemption(ctx, i) });
+        assert_eq!(trace.packets, [[2, 6, 0, 2, 0, 0]]);
+        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 6);
+        assert_eq!(ctx.lanes[i].preemption.pending(), None);
+    });
+}
+
 #[test]
 fn admitted_paging_has_a_private_snapshot_without_a_false_issue_timestamp() {
     with_adapter(|ctx| {

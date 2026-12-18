@@ -175,6 +175,21 @@ impl Preemption {
     /// `acknowledged` is never written here. (Merge: keeps the game/main
     /// acknowledge/clear_claim helpers above, but the reset itself keeps
     /// the H3 fixed semantics instead of the pre-fix acknowledge-on-reset.)
+    ///
+    /// R4 accepted open item (Option B — deliberate, documented
+    /// deviation): stock DOES acknowledge the preemption *request* on a
+    /// successful reset (parity.md:2217, the +384c→+3c2c copy; :2379)
+    /// and that acknowledge is separate from DMA completion (:2221,
+    /// :2375) — so the :2219 fence rule does not by itself justify this
+    /// deviation. The decisive unknown is whether stock's reset-time
+    /// acknowledge emits the type-2 DxgkCbNotifyInterrupt; that is
+    /// unpinned in the available material, and a silent acknowledge
+    /// risks recreating the dump1 VidSchiSwitchFromSuspendedDevices
+    /// hang (bug2472.md §1). The no-acknowledge behavior therefore
+    /// stays until a stock TDR capture (captures/golden/) resolves the
+    /// unknown. The request is never lost: it confirms later through
+    /// the normal drained-lane path, which does emit the type-2
+    /// notification (dxgk.rs service_preemption / sync_notify_preemption).
     pub fn reset_engine(&self) {
         self.request.fetch_and(!DEFERRED, Ordering::AcqRel);
     }

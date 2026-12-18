@@ -965,6 +965,17 @@ fn successful_reset_reconciles_lane_counters() {
 /// progress ("under no circumstances treat an aborted fence as GPU
 /// completion", parity.md §8:2219) and a later genuine request confirms
 /// against the real baseline.
+///
+/// R4 accepted open item (Option B — this test is the designated pin):
+/// stock DOES acknowledge the preemption *request* on a successful
+/// reset (parity.md:2217, :2379) and that acknowledge is separate from
+/// DMA completion (:2221, :2375), so :2219 does not by itself justify
+/// the deviation. The decisive unknown — whether stock's reset-time
+/// acknowledge emits the type-2 DxgkCbNotifyInterrupt — is unpinned,
+/// and a silent acknowledge risks recreating the dump1
+/// VidSchiSwitchFromSuspendedDevices hang. The no-ack behavior stays
+/// until a stock TDR capture (captures/golden/) exists; re-base this
+/// test only then.
 #[test]
 fn reset_engine_keeps_request_visible_without_artificial_acknowledgement() {
     let p = Preemption::new(0);
