@@ -6515,9 +6515,12 @@ unsafe fn report_observed(ctx: &WddmAdapterContext, index: usize) {
     }
 }
 
-// Only the poller consumes the adapter FIFO. An unresolved GSP lifetime
-// or a transient lack of ring space leaves the slot with the consumer.
-// A failed channel lookup ends this dispatch, without completing the DMA.
+// Only the poller consumes the adapter FIFO. Per 140e39310 a dispatch
+// failure consumes the head as well: the record is rejected and the head
+// advances, so an accepted-but-unserviced slot can never pin the lane
+// (bug 2472). Only Dispatch::Wait (teardown: hw_exec gone) leaves the
+// slot with the consumer. A failed channel lookup ends this dispatch
+// without completing the DMA.
 #[inline(never)]
 unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
     let mut any_pending = false;
@@ -6535,7 +6538,11 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
             any_pending = true;
             let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
             let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
-                break;
+                // Bug 2472 / 140e39310: even a corrupt slot is consumed;
+                // a pinned head would block the whole adapter FIFO.
+                ctx.d3d_q_head
+                    .store(head.wrapping_add(1), Ordering::Release);
+                continue;
             };
             let lane = &ctx.lanes[i];
             match scheduler::dispatch(!ctx.hw_exec.is_null(), true, false, item.kind) {
@@ -6545,27 +6552,54 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                 }
                 scheduler::Dispatch::Skip => {}
                 scheduler::Dispatch::Submit => {
-                    // Teardown waits for the poller epoch. Never wait on its
-                    // GSP guard here, and pin the channel through publication.
-                    let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
-                        break;
-                    };
-                    let hw = unsafe { &mut *ctx.hw_exec };
+                    // Bug 2472 / REA 140e39310: a dispatch failure CONSUMES
+                    // the FIFO head. An accepted-but-unserviced head must
+                    // never stay pinned (it blocked the lane forever in the
+                    // 2472 dumps); every failure below falls through to the
+                    // reject path (None), which marks the record rejected
+                    // and lets the head advance. Deferral must be an
+                    // explicit slot state, never a stuck head.
                     let withdrawn = {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
-                        let Some(r) = ctx.tracking[i].record(item.ticket) else {
-                            break;
-                        };
-                        r.withdrawn
+                        ctx.tracking[i].record(item.ticket).map(|r| r.withdrawn)
                     };
-                    let counts = &item.sub_counts[..item.sub_n as usize];
-                    let inline = &item.pre_gp[..item.pre_n as usize];
-                    let need_channel =
-                        nv_win_core::wddm_state::needs_channel(item.gp_count, inline.len(), counts);
-                    let done = if !need_channel {
-                        issue_record(&ctx.state_lock, &mut ctx.tracking[i], item.ticket, 0)
-                            .then_some(true)
-                    } else if let Some(ch_idx) = hw.find_channel(item.ch).filter(|_| !withdrawn) {
+                    let done = 'attempt: {
+                        // Teardown waits for the poller epoch. Never wait on
+                        // its GSP guard here, and pin the channel through
+                        // publication.
+                        let Some(_owner) = GspLockGuard::try_acquire(&ctx.gsp_lock) else {
+                            break 'attempt None;
+                        };
+                        let Some(withdrawn) = withdrawn else {
+                            break 'attempt None;
+                        };
+                        let hw = unsafe { &mut *ctx.hw_exec };
+                        let counts = &item.sub_counts[..item.sub_n as usize];
+                        let inline = &item.pre_gp[..item.pre_n as usize];
+                        let need_channel = nv_win_core::wddm_state::needs_channel(
+                            item.gp_count,
+                            inline.len(),
+                            counts,
+                        );
+                        if !need_channel {
+                            break 'attempt issue_record(
+                                &ctx.state_lock,
+                                &mut ctx.tracking[i],
+                                item.ticket,
+                                0,
+                            )
+                            .then_some(true);
+                        }
+                        let Some(ch_idx) = hw.find_channel(item.ch).filter(|_| !withdrawn) else {
+                            klog::record(
+                                b"D3dNoCh",
+                                u64::from(item.node_ord),
+                                u64::from(item.fence_id),
+                                u64::from(item.ch),
+                                u64::from(item.sequence),
+                            );
+                            break 'attempt None;
+                        };
                         // group_ready checks every required binding before any
                         // PUT. Capacity and staging failures here precede launch.
                         if !unsafe {
@@ -6578,7 +6612,7 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 counts,
                             )
                         } {
-                            break;
+                            break 'attempt None;
                         }
                         let channel = hw.channels[ch_idx].chan_handle;
                         if item.legacy {
@@ -6588,10 +6622,10 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 item.ticket,
                                 channel,
                             ) {
-                                break;
+                                break 'attempt None;
                             }
                             crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
-                            Some(unsafe {
+                            break 'attempt Some(unsafe {
                                 hw.submit_async(
                                     &mut ctx.bar0_map,
                                     ch_idx,
@@ -6600,60 +6634,48 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                     item.eng_ord,
                                     0,
                                 )
-                            })
-                        } else {
-                            let Some(done) = (unsafe {
-                                hw.submit_d3d_async(
-                                    &mut ctx.bar0_map,
-                                    ch_idx,
-                                    item.gp_va,
-                                    item.gp_count,
-                                    counts.len(),
-                                    &item.sub_counts,
-                                    &item.sub_offsets,
-                                    inline,
-                                    item.indexed,
-                                    item.sequence,
-                                    item.lane as usize,
-                                    item.fence_id,
-                                    item.eng_ord,
-                                    ctx.bar1_pa,
-                                    ctx.bar1_size,
-                                    || {
-                                        issue_record(
-                                            &ctx.state_lock,
-                                            &mut ctx.tracking[i],
-                                            item.ticket,
-                                            channel,
-                                        )
-                                    },
-                                )
-                            }) else {
-                                break;
-                            };
-                            Some(done)
+                            });
                         }
-                    } else {
-                        klog::record(
-                            b"D3dNoCh",
-                            u64::from(item.node_ord),
-                            u64::from(item.fence_id),
-                            u64::from(item.ch),
-                            u64::from(item.sequence),
-                        );
-                        None
+                        break 'attempt unsafe {
+                            hw.submit_d3d_async(
+                                &mut ctx.bar0_map,
+                                ch_idx,
+                                item.gp_va,
+                                item.gp_count,
+                                counts.len(),
+                                &item.sub_counts,
+                                &item.sub_offsets,
+                                inline,
+                                item.indexed,
+                                item.sequence,
+                                item.lane as usize,
+                                item.fence_id,
+                                item.eng_ord,
+                                ctx.bar1_pa,
+                                ctx.bar1_size,
+                                || {
+                                    issue_record(
+                                        &ctx.state_lock,
+                                        &mut ctx.tracking[i],
+                                        item.ticket,
+                                        channel,
+                                    )
+                                },
+                            )
+                        };
                     };
                     {
                         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
                         let records = &mut ctx.tracking[i];
                         if let Some(finished) = done {
-                            if !records.end_issue(item.ticket, finished) {
-                                break;
-                            }
-                        } else if let Some(record) = records.record(item.ticket) {
-                            record.check_channel(false, !withdrawn);
-                        } else {
-                            break;
+                            // A record that vanished between issue and
+                            // completion was already retired; the slot is
+                            // consumed either way (140e39310).
+                            let _ = records.end_issue(item.ticket, finished);
+                        } else if let (Some(record), Some(w)) =
+                            (records.record(item.ticket), withdrawn)
+                        {
+                            record.check_channel(false, !w);
                         }
                         lane.queued.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -7268,13 +7290,39 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         return NtStatus::UNSUCCESSFUL.raw();
     }
     let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+    // Bug 2472 / 140e39310: reconcile the shared FIFO BEFORE any status
+    // bail-out below (14009fab0 consumes the entire deferred FIFO; no
+    // completion interrupt and no advance to an unissued OS fence). An
+    // accepted-but-unserviced head must not survive this reset attempt:
+    // consume every slot, dispose records that never reached a channel
+    // (they can never be issued now) and keep the per-lane queued counts
+    // honest. Issued records are left for the DMA completion path; a
+    // consumed preemption slot activates its request exactly like the
+    // deferred worker would.
+    {
+        let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+        let mut head = ctx.d3d_q_head.load(Ordering::Acquire);
+        while head != tail {
+            let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
+            if let Some(i) = gp_lane(item.node_ord, item.eng_ord) {
+                match item.kind {
+                    scheduler::SUBMIT => {
+                        ctx.tracking[i].reconcile(item.ticket);
+                        ctx.lanes[i].queued.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    scheduler::PREEMPT => {
+                        ctx.lanes[i].preemption.activate(item.preempt_ticket);
+                    }
+                    _ => {}
+                }
+            }
+            head = head.wrapping_add(1);
+        }
+        ctx.d3d_q_head.store(tail, Ordering::Release);
+    }
     if ctx.tracking.iter().any(scheduler::Tracking::unresolved_dma) {
         return NtStatus::UNSUCCESSFUL.raw();
     }
-    // 14009fab0 consumes the entire deferred FIFO. No completion
-    // interrupt and no advance to an unissued OS fence.
-    ctx.d3d_q_head
-        .store(ctx.d3d_q_tail.load(Ordering::Acquire), Ordering::Release);
     for (lane, records) in ctx.lanes.iter().zip(ctx.tracking.iter_mut()) {
         records.discard();
         lane.queued.store(0, Ordering::Release);

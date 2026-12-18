@@ -1516,7 +1516,13 @@ fn rejected_channel_releases_head_without_advancing_reported_fences() {
         unsafe {
             service_deferred_submissions(ctx);
         }
-        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
+        // Bug 2472 fix (140e39310): the unavailable GSP lock no longer
+        // pins the head. Both slots are consumed and their records
+        // rejected; the reported fences still do not advance.
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
+        for i in [0, index] {
+            assert_eq!(ctx.lanes[i].queued.load(Ordering::Acquire), 0);
+        }
         ctx.gsp_lock.store(0, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
@@ -1576,14 +1582,18 @@ fn rejection_preempt_respects_adapter_fifo_across_nodes() {
         unsafe {
             service_deferred_submissions(ctx);
         }
-        let premature = trace.packets.clone();
+        // Bug 2472 fix (140e39310): node 0's unserviced head is consumed
+        // (rejected) instead of pinning the FIFO, so the idle node 2 lane
+        // confirms its preemption in the same pass — a stuck head on one
+        // node can no longer block an unrelated node's preemption wait.
+        assert_eq!(trace.packets, [[2, 7, 0, 2, 0, 0]]);
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
         ctx.gsp_lock.store(0, Ordering::Release);
         unsafe {
             service_deferred_submissions(ctx);
         }
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
-        assert!(premature.is_empty(), "{premature:?}");
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 2);
         assert_eq!(trace.packets, [[2, 7, 0, 2, 0, 0]]);
         assert_eq!(trace.dpcs, 1);
@@ -1725,14 +1735,19 @@ fn tracking_withdrawn_context_cannot_reach_a_replacement_channel() {
         unsafe {
             service_deferred_submissions(ctx);
         }
-        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 0);
-        assert_eq!(ctx.tracking[0].outstanding(), 1);
+        // Bug 2472 fix (140e39310): the group_ready failure consumes the
+        // head and rejects the record instead of pinning it; the rejected
+        // record retires without any GPU observation.
+        assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 1);
+        assert_eq!(ctx.tracking[0].outstanding(), 0);
         ctx.tracking[0].withdraw(c.handle);
         unsafe {
             service_deferred_submissions(ctx);
         }
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
+        // The rejected/withdrawn record never reached any channel: no
+        // completion, no observation, no interrupt packet.
         assert_eq!(ctx.d3d_q_head.load(Ordering::Acquire), 1);
         assert_eq!(ctx.tracking[0].outstanding(), 0);
         assert_eq!(ctx.lanes[0].completed.load(Ordering::Acquire), 0);

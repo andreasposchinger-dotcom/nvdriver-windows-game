@@ -469,6 +469,27 @@ impl Tracking {
         }
     }
 
+    /// 140e39310 consumption semantics for the software ring (bug 2472,
+    /// H1). A record whose adapter-FIFO slot was consumed without dispatch
+    /// — a dispatch failure in the deferred worker or the reset FIFO
+    /// reconciliation — can never reach hardware. Mark it rejected and
+    /// withdrawn so in-order retirement never waits for a GPU observation
+    /// that cannot happen and so a later issue attempt refuses it. An
+    /// issued record is left untouched: only a real completion or the
+    /// synchronized reset may retire it. Returns true when the record was
+    /// reconciled.
+    pub fn reconcile(&mut self, ticket: u32) -> bool {
+        let Some(record) = self.record(ticket) else {
+            return false;
+        };
+        if record.issued {
+            return false;
+        }
+        record.check_channel(false, false);
+        record.withdrawn = true;
+        true
+    }
+
     /// Only an actual record can supply the completed fence. In
     /// particular fence-1 need not be a submission at all. The caller
     /// supplies observations from the corresponding channel under its
@@ -671,6 +692,44 @@ mod tests {
         queue.record(2).unwrap().flags &= !HOLD;
         assert_eq!(queue.retire(|_| true), Some(59));
         assert_eq!(queue.outstanding(), 0);
+    }
+
+    #[test]
+    fn consumed_unissued_records_are_reconciled_without_gpu_observation() {
+        let mut q = Tracking::new();
+        // Accepted-but-unissued head (the 2472 shape): no channel, no issue.
+        let open = q.accept(SubmissionRecord::new(1, 49, 7, true)).unwrap();
+        let mut issued = SubmissionRecord::new(2, 50, 7, true);
+        issued.issued = true;
+        issued.channel = 3;
+        let live = q.accept(issued).unwrap();
+        // A stale ticket and an issued record are left untouched.
+        assert!(!q.reconcile(99));
+        assert!(!q.reconcile(live));
+        assert!(!q.record(live).unwrap().withdrawn);
+        // The consumed head is marked rejected+withdrawn and can never be
+        // issued later, even if a channel handle reappears.
+        assert!(q.reconcile(open));
+        let r = q.record(open).unwrap();
+        assert_eq!(r.flags & REJECTED, REJECTED);
+        assert_eq!(r.status, MISSING_CHANNEL);
+        assert!(r.withdrawn);
+        assert!(!q.begin_issue(open, 3, 1_000));
+        // In-order retirement drops it without consulting any GPU
+        // observation, then stops at the issued-but-unfinished record,
+        // which is the only record the observation closure may see.
+        let mut observed = 0;
+        assert_eq!(
+            q.retire(|r| {
+                observed += 1;
+                assert_eq!(r.sequence, 2);
+                false
+            }),
+            None
+        );
+        assert_eq!(observed, 1);
+        assert_eq!(q.outstanding(), 1);
+        assert_eq!(q.front().unwrap().sequence, 2);
     }
 
     #[test]
