@@ -8023,16 +8023,18 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
                 // Retire the oldest queued flip for this head under state_lock
                 // (the DPC runs at DISPATCH_LEVEL -> lock_at_dpc; the same lock
                 // this routine already takes above for record_dpc_completed).
-                let completed = unsafe {
+                let (completed, completed_count) = unsafe {
                     let _guard = (*adapter).state_lock.lock_at_dpc();
-                    (*adapter).present_flips.complete_oldest(head)
+                    let rec = (*adapter).present_flips.complete_oldest(head);
+                    // Read the retired-flip counter under the same lock so the
+                    // field stays live in non-test builds (and the klog shows
+                    // the total completed count for first-live-run triage).
+                    (rec, (*adapter).present_flips.completed)
                 };
                 static DONE_LOG: AtomicU32 = AtomicU32::new(0);
                 if DONE_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
-                    let (seq, addr, seg) = completed.map_or((0u64, 0u64, 0u64), |r| {
-                        (r.seq, r.address, u64::from(r.segment))
-                    });
-                    klog::record(b"PrsDone", seq, addr, seg, u64::from(head));
+                    let (seq, addr) = completed.map_or((0u64, 0u64), |r| (r.seq, r.address));
+                    klog::record(b"PrsDone", seq, addr, u64::from(head), completed_count);
                 }
                 if let Some(notify) = iface.dxgk_cb_notify_interrupt {
                     // Target id for the head via the VidPn model (fallback: the
@@ -9611,5 +9613,618 @@ mod phase_e_ddi_tests {
         unsafe { dxgk_ddi_dpc_routine(ptr) };
         crate::host::set_irql(0);
         assert_eq!(NOTIFY_CALLS.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod phase_f_present_tests {
+    //! Offline tests for the phase-F present path — `DxgkDdiPresent` /
+    //! `DxgkDdiPresentToHwQueue` direct flip, the pre-allocated flip-completion
+    //! queue, vblank-DPC completion, and `DxgkDdiUpdateActiveVidPnPresentPath`.
+    //! No hardware: host mocks only (mock BAR0, pre-allocated pushbuffer
+    //! manager, mock dxgkrnl notify callback). Runs under the tests/miniport
+    //! `callbacks` target like the phase D/E DDI tests.
+    use super::*;
+    use crate::disp_channel::{DispChannelManager, DISP_CH_WINDOW};
+    use nv_win_abi::wddm::{
+        DxgkAllocationList, DxgkArgPresent, DxgkArgUpdateActiveVidPnPresentPath, DxgkPresentFlags,
+        Rect, DXGK_PRESENT_ALLOCATION_LIST_ELEMENTS, DXGK_PRESENT_DESTINATION_INDEX,
+        DXGK_PRESENT_FLAG_BLT, DXGK_PRESENT_FLAG_COLOR_FILL, DXGK_PRESENT_FLAG_DST_COLOR_KEY,
+        DXGK_PRESENT_FLAG_FLIP, DXGK_PRESENT_FLAG_FLIP_STEREO,
+        DXGK_PRESENT_FLAG_FLIP_WITH_MULTIPLANE_OVERLAY, DXGK_PRESENT_FLAG_FLIP_WITH_NO_WAIT,
+        DXGK_PRESENT_FLAG_LINEAR_TO_SRGB, DXGK_PRESENT_FLAG_REDIRECTED_FLIP,
+        DXGK_PRESENT_FLAG_ROTATE, DXGK_PRESENT_FLAG_SRC_COLOR_KEY, DXGK_PRESENT_SOURCE_INDEX,
+    };
+    use nv_win_core::gpu::display::nvdisp_pushbuf::{WIN_SET_CONTROL, WIN_UPDATE};
+    use nv_win_core::gpu::display::vidpn::VidPnModel;
+    use nv_win_core::gpu::display::{CHILD_UID_BASE, MAX_DISPLAY_HEADS};
+    use nv_win_core::gpu::MmioAccess;
+
+    const WIN_PUT_REG: u32 = 0x0069_0000;
+    const FLIP_ADDR: u64 = 0x1_0000_0000;
+    const FLIP_SEGMENT: u32 = 1;
+    const SRC_HANDLE: u64 = 0xabcd;
+
+    // Mock dxgkrnl notify capture. Only `phase_f_dpc_completes_oldest_flip_on_vblank`
+    // uses these statics, so parallel test threads cannot race on them.
+    static PF_NOTIFY_CALLS: AtomicU32 = AtomicU32::new(0);
+    static PF_NOTIFY_TYPE: AtomicU32 = AtomicU32::new(0);
+    static PF_NOTIFY_TARGET: AtomicU32 = AtomicU32::new(0);
+    static PF_NOTIFY_ADDR_LO: AtomicU32 = AtomicU32::new(0);
+    static PF_NOTIFY_ADDR_HI: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn pf_mock_notify(_h: Handle, data: *mut DxgkArgCbNotifyInterruptData) {
+        PF_NOTIFY_CALLS.fetch_add(1, Ordering::SeqCst);
+        let d = unsafe { &*data };
+        PF_NOTIFY_TYPE.store(d.interrupt_type, Ordering::SeqCst);
+        PF_NOTIFY_TARGET.store(d.submission_fence_id, Ordering::SeqCst);
+        // The CrtcVsync arm carries the displaying buffer's address at +0x10
+        // as the engine_ordinal/_pad1 pair (see `crtc_vsync`).
+        PF_NOTIFY_ADDR_LO.store(d.engine_ordinal, Ordering::SeqCst);
+        PF_NOTIFY_ADDR_HI.store(d._pad1, Ordering::SeqCst);
+    }
+
+    fn mode() -> DisplayMode {
+        DisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            bits_per_pixel: 32,
+        }
+    }
+
+    fn alloc_entry(handle: u64, segment: u32, address: u64) -> DxgkAllocationList {
+        DxgkAllocationList {
+            h_device_specific_allocation: handle,
+            flags: segment << 1, // WriteOperation=0, SegmentId in bits 1..=5
+            _pad: 0,
+            address,
+        }
+    }
+
+    /// Full-source direct-flip allocation list: element 0 always NULL,
+    /// element 1 = source with pre-patch info (segment + address), element 2 =
+    /// NULL destination (flip semantics per the WDK `DxgkDdiPresent` doc).
+    fn flip_entries() -> [DxgkAllocationList; DXGK_PRESENT_ALLOCATION_LIST_ELEMENTS] {
+        [
+            alloc_entry(0, 0, 0),
+            alloc_entry(SRC_HANDLE, FLIP_SEGMENT, FLIP_ADDR),
+            alloc_entry(0, 0, 0),
+        ]
+    }
+
+    fn present_arg(list: *const DxgkAllocationList) -> DxgkArgPresent {
+        DxgkArgPresent {
+            p_dma_buffer: 0,
+            dma_size: 0,
+            _pad: 0,
+            p_dma_buffer_private_data: 0,
+            dma_buffer_private_data_size: 0,
+            _pad2: 0,
+            p_allocation_list: list as u64,
+            p_patch_location_list_out: 0,
+            patch_location_list_out_size: 0,
+            multipass_offset: 0,
+            color: 0,
+            dst_rect: Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            src_rect: Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            sub_rect_cnt: 0,
+            p_dst_sub_rects: 0,
+            flip_interval: 0,
+            flags: DxgkPresentFlags {
+                value: DXGK_PRESENT_FLAG_FLIP,
+            },
+            dma_buffer_segment_id: 0,
+            _pad4: 0,
+            dma_buffer_physical_address: 0,
+            reserved: 0,
+            _pad5: 0,
+            dma_buffer_gpu_virtual_address: 0,
+            num_src_allocations: 1,
+            num_dst_allocations: 0,
+            private_driver_data_size: 0,
+            _pad6: 0,
+            p_private_driver_data: 0,
+        }
+    }
+
+    /// Context mirroring the post-AddDevice state the present path needs: mock
+    /// BAR0, pre-allocated display-channel pushbuffers, head 0 with a current
+    /// mode, empty VidPn model (head routing falls back to source 0).
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = std::boxed::Box::into_raw(storage) as *mut WddmAdapterContext;
+        unsafe {
+            let mut d = DisplayEngine::new();
+            d.init_zeroed();
+            (&raw mut (*p).display).write(d);
+            (&raw mut (*p).vidpn).write(VidPnModel::empty());
+            let mut ctx = std::boxed::Box::from_raw(p);
+            // A zeroed `Option<ProbedIdentity>` is `Some(zeroed)` (arch_family =
+            // Maxwell1); force the Blackwell2 fallback used by the DDIs.
+            ctx.adapter.identity = None;
+            ctx.state_lock = SpinLock::uninit();
+            ctx.state_lock.init();
+            ctx.wddm_state.init_zeroed();
+            ctx.present_flips = PresentFlipQueue::new();
+            ctx.bar0_map = MappedBar0::map(nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x800000,
+            })
+            .expect("host mock BAR0 map");
+            ctx.disp_channel = std::boxed::Box::into_raw(std::boxed::Box::new(
+                DispChannelManager::offline_manager_for_tests(),
+            ));
+            ctx.display.heads[0].connected = true;
+            ctx.display.heads[0].mode = mode();
+            ctx
+        }
+    }
+
+    fn context_wrapper(adapter: *mut WddmAdapterContext) -> WddmContextWrapper {
+        WddmContextWrapper {
+            device: 0,
+            factory: nv_win_core::wddm_state::context::Factory::Ordinary,
+            policy: nv_win_core::wddm_state::context::Policy::default(),
+            adapter,
+            handle: 1,
+            node_ordinal: 0,
+            physical_adapter: 0,
+        }
+    }
+
+    // ---- pure arg-parsing tests ----
+
+    #[test]
+    fn phase_f_parse_accepts_full_source_flip() {
+        let entries = flip_entries();
+        let arg = present_arg(entries.as_ptr());
+        let plan = parse_present_flip(&arg, &entries, mode()).expect("direct flip plan");
+        assert_eq!(plan.segment, FLIP_SEGMENT);
+        assert_eq!(plan.address, FLIP_ADDR);
+        // FlipWithNoWait does not block the MMIO flip fast path.
+        let mut arg = present_arg(entries.as_ptr());
+        arg.flags.value |= DXGK_PRESENT_FLAG_FLIP_WITH_NO_WAIT;
+        assert!(parse_present_flip(&arg, &entries, mode()).is_ok());
+        // Rects covering the whole head mode count as full-source.
+        let mut arg = present_arg(entries.as_ptr());
+        arg.src_rect = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        arg.dst_rect = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(parse_present_flip(&arg, &entries, mode()).is_ok());
+    }
+
+    #[test]
+    fn phase_f_parse_rejects_unsupported_shapes() {
+        let entries = flip_entries();
+        let base = present_arg(entries.as_ptr());
+        let flag_cases: &[(u32, PresentReject)] = &[
+            (0, PresentReject::NotFlip),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_BLT,
+                PresentReject::Blt,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_COLOR_FILL,
+                PresentReject::ColorFill,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_SRC_COLOR_KEY,
+                PresentReject::ColorKey,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_DST_COLOR_KEY,
+                PresentReject::ColorKey,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_ROTATE,
+                PresentReject::Transform,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_LINEAR_TO_SRGB,
+                PresentReject::Transform,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_FLIP_STEREO,
+                PresentReject::Stereo,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_FLIP_WITH_MULTIPLANE_OVERLAY,
+                PresentReject::MultiPlaneOverlay,
+            ),
+            (
+                DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_REDIRECTED_FLIP,
+                PresentReject::Redirected,
+            ),
+        ];
+        for (flags, want) in flag_cases {
+            let mut arg = base;
+            arg.flags.value = *flags;
+            assert_eq!(
+                parse_present_flip(&arg, &entries, mode()),
+                Err(*want),
+                "flags {flags:#x}"
+            );
+        }
+        // Classic DMA-buffer present: command generation is not implemented.
+        let mut arg = base;
+        arg.p_dma_buffer = 0x1000;
+        assert_eq!(
+            parse_present_flip(&arg, &entries, mode()),
+            Err(PresentReject::DmaBufferPresent)
+        );
+        // Missing or short allocation list.
+        let arg = present_arg(core::ptr::null());
+        assert_eq!(
+            parse_present_flip(&arg, &[], mode()),
+            Err(PresentReject::NoAllocationList)
+        );
+        assert_eq!(
+            parse_present_flip(&base, &entries[..2], mode()),
+            Err(PresentReject::NoAllocationList)
+        );
+        // Source handle NULL.
+        let mut e = flip_entries();
+        e[DXGK_PRESENT_SOURCE_INDEX].h_device_specific_allocation = 0;
+        assert_eq!(
+            parse_present_flip(&base, &e, mode()),
+            Err(PresentReject::NoSource)
+        );
+        // Destination handle set (blt semantics, not a flip).
+        let mut e = flip_entries();
+        e[DXGK_PRESENT_DESTINATION_INDEX].h_device_specific_allocation = 0x1234;
+        assert_eq!(
+            parse_present_flip(&base, &e, mode()),
+            Err(PresentReject::HasDestination)
+        );
+        // Sub-rects.
+        let mut arg = base;
+        arg.sub_rect_cnt = 1;
+        assert_eq!(
+            parse_present_flip(&arg, &entries, mode()),
+            Err(PresentReject::SubRects)
+        );
+        // Partial source rect.
+        let mut arg = base;
+        arg.src_rect = Rect {
+            left: 0,
+            top: 0,
+            right: 960,
+            bottom: 540,
+        };
+        assert_eq!(
+            parse_present_flip(&arg, &entries, mode()),
+            Err(PresentReject::PartialRect)
+        );
+        // No pre-patch info: SegmentId == 0 or address == 0.
+        let mut e = flip_entries();
+        e[DXGK_PRESENT_SOURCE_INDEX].flags = 0;
+        assert_eq!(
+            parse_present_flip(&base, &e, mode()),
+            Err(PresentReject::NoPrePatchInfo)
+        );
+        let mut e = flip_entries();
+        e[DXGK_PRESENT_SOURCE_INDEX].address = 0;
+        assert_eq!(
+            parse_present_flip(&base, &e, mode()),
+            Err(PresentReject::NoPrePatchInfo)
+        );
+    }
+
+    // ---- flip-completion queue unit tests ----
+
+    #[test]
+    fn phase_f_flip_queue_orders_and_completes_oldest() {
+        let mut q = PresentFlipQueue::new();
+        assert_eq!(q.push(0, 0x1000, 1), Some(1));
+        assert_eq!(q.push(1, 0x2000, 1), Some(2));
+        assert_eq!(q.push(0, 0x3000, 2), Some(3));
+        assert_eq!(q.push(0, 0x4000, 1), None); // depth 3: all slots pending
+                                                // Oldest pending flip retires first, filtered per head.
+        let r = q.complete_oldest(1).expect("head 1 flip");
+        assert_eq!((r.seq, r.address), (2, 0x2000));
+        let r = q.complete_oldest(0).expect("head 0 oldest");
+        assert_eq!((r.seq, r.address), (1, 0x1000));
+        let r = q.complete_oldest(0).expect("head 0 next");
+        assert_eq!((r.seq, r.address, r.segment), (3, 0x3000, 2));
+        assert!(q.complete_oldest(0).is_none());
+        assert!(q.complete_oldest(1).is_none());
+        assert_eq!(q.completed, 3);
+        // A retired slot frees capacity; rollback frees a still-pending record.
+        assert_eq!(q.push(0, 0x5000, 1), Some(4));
+        q.rollback(4);
+        assert_eq!(q.push(0, 0x6000, 1), Some(5));
+        // Rolling back an already-completed seq is a no-op.
+        let r = q.complete_oldest(0).expect("seq 5");
+        assert_eq!(r.seq, 5);
+        q.rollback(5);
+        assert!(q.complete_oldest(0).is_none());
+        assert_eq!(q.completed, 4);
+    }
+
+    // ---- DDI tests with the mock adapter context ----
+
+    #[test]
+    fn phase_f_present_full_source_flip_kicks_window_channel_no_alloc() {
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let mut wrapper = context_wrapper(adapter);
+        let entries = flip_entries();
+        let arg = present_arg(entries.as_ptr());
+        let put_before = ctx.bar0_map.read32(WIN_PUT_REG);
+        // The flip path is DIRQL-capable: it must not allocate. Arm the host
+        // pool-failure hook for the duration of the call, then disarm it so a
+        // stale arm cannot fail a later test on this thread.
+        crate::host::fail_next_allocation();
+        let st = unsafe {
+            dxgk_ddi_present(
+                std::ptr::from_mut(&mut wrapper).cast(),
+                &arg as *const DxgkArgPresent as Pvoid,
+            )
+        };
+        crate::host::fail_allocation(0);
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        // Window channel kicked: PUT advanced; stream is a window flip.
+        let put = ctx.bar0_map.read32(WIN_PUT_REG);
+        assert!(put > put_before && put % 4 == 0);
+        let mgr = unsafe { &*ctx.disp_channel };
+        let w0 = mgr.test_pushbuf_word(DISP_CH_WINDOW, 0).expect("pb word");
+        assert_eq!(w0 & 0xfffc, WIN_SET_CONTROL);
+        let tail_hdr = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put as usize - 8)
+            .expect("pb word");
+        let tail_val = mgr
+            .test_pushbuf_word(DISP_CH_WINDOW, put as usize - 4)
+            .expect("pb word");
+        assert_eq!(tail_hdr & 0xfffc, WIN_UPDATE);
+        assert_eq!(tail_val, 0x200);
+        // Software head state mirrored + exactly one flip record queued.
+        assert_eq!(ctx.display.heads[0].primary_address, FLIP_ADDR);
+        assert_eq!(ctx.display.heads[0].primary_segment, FLIP_SEGMENT);
+        assert_eq!(ctx.display.heads[0].flip_count, 1);
+        assert_eq!(ctx.present_flips.completed, 0);
+        let rec = ctx
+            .present_flips
+            .complete_oldest(0)
+            .expect("queued flip record");
+        assert_eq!(
+            (rec.seq, rec.address, rec.segment),
+            (1, FLIP_ADDR, FLIP_SEGMENT)
+        );
+        assert_eq!(ctx.present_flips.completed, 1);
+    }
+
+    #[test]
+    fn phase_f_present_rejects_unsupported_shapes_honestly() {
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let mut wrapper = context_wrapper(adapter);
+        let entries = flip_entries();
+        let put_before = ctx.bar0_map.read32(WIN_PUT_REG);
+        let h_ctx = std::ptr::from_mut(&mut wrapper).cast();
+
+        // Blt present -> NOT_SUPPORTED, nothing kicked, nothing queued.
+        let mut arg = present_arg(entries.as_ptr());
+        arg.flags.value = DXGK_PRESENT_FLAG_FLIP | DXGK_PRESENT_FLAG_BLT;
+        let st = unsafe { dxgk_ddi_present(h_ctx, &arg as *const _ as Pvoid) };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(ctx.bar0_map.read32(WIN_PUT_REG), put_before);
+        assert!(ctx.present_flips.complete_oldest(0).is_none());
+
+        // Classic DMA-buffer present (pDmaBuffer != NULL) -> NOT_SUPPORTED.
+        let mut arg = present_arg(entries.as_ptr());
+        arg.p_dma_buffer = 0x1000;
+        let st = unsafe { dxgk_ddi_present(h_ctx, &arg as *const _ as Pvoid) };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(ctx.bar0_map.read32(WIN_PUT_REG), put_before);
+
+        // No allocation list -> NOT_SUPPORTED.
+        let arg = present_arg(core::ptr::null());
+        let st = unsafe { dxgk_ddi_present(h_ctx, &arg as *const _ as Pvoid) };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+
+        // Null args -> INVALID_PARAMETER.
+        let st = unsafe { dxgk_ddi_present(h_ctx, core::ptr::null_mut()) };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+
+        // Null h_context (contextless present not routed yet) -> NOT_SUPPORTED.
+        let arg = present_arg(entries.as_ptr());
+        let st = unsafe { dxgk_ddi_present(core::ptr::null_mut(), &arg as *const _ as Pvoid) };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+
+        // Nothing was ever kicked or queued across all rejections.
+        assert_eq!(ctx.bar0_map.read32(WIN_PUT_REG), put_before);
+        assert!(ctx.present_flips.complete_oldest(0).is_none());
+        assert_eq!(ctx.present_flips.completed, 0);
+    }
+
+    #[test]
+    fn phase_f_present_to_hw_queue_aliases_direct_flip() {
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let mut hwq = WddmHwQueueWrapper { adapter, handle: 7 };
+        let entries = flip_entries();
+        let arg = present_arg(entries.as_ptr());
+        crate::host::fail_next_allocation();
+        let st = unsafe {
+            dxgk_ddi_present_to_hw_queue(
+                std::ptr::from_mut(&mut hwq).cast(),
+                &arg as *const DxgkArgPresent as Pvoid,
+            )
+        };
+        crate::host::fail_allocation(0);
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert!(ctx.bar0_map.read32(WIN_PUT_REG) > 0);
+        let rec = ctx
+            .present_flips
+            .complete_oldest(0)
+            .expect("queued flip record");
+        assert_eq!((rec.seq, rec.address), (1, FLIP_ADDR));
+        // Null queue handle -> INVALID_PARAMETER.
+        let st = unsafe {
+            dxgk_ddi_present_to_hw_queue(core::ptr::null_mut(), &arg as *const _ as Pvoid)
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+    }
+
+    #[test]
+    fn phase_f_present_queue_full_rejects_fourth_flip() {
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let mut wrapper = context_wrapper(adapter);
+        let entries = flip_entries();
+        let arg = present_arg(entries.as_ptr());
+        let h_ctx = std::ptr::from_mut(&mut wrapper).cast();
+        // Depth 3: three flips queue successfully...
+        for expected_seq in 1..=3u64 {
+            let st = unsafe { dxgk_ddi_present(h_ctx, &arg as *const _ as Pvoid) };
+            assert_eq!(st, NtStatus::SUCCESS.raw(), "present seq {expected_seq}");
+        }
+        let put_after_three = ctx.bar0_map.read32(WIN_PUT_REG);
+        assert!(put_after_three > 0);
+        // ...the fourth is rejected before any hardware programming.
+        let st = unsafe { dxgk_ddi_present(h_ctx, &arg as *const _ as Pvoid) };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(ctx.bar0_map.read32(WIN_PUT_REG), put_after_three);
+        // All three records still pending, retired oldest-first.
+        for expected_seq in 1..=3u64 {
+            let rec = ctx.present_flips.complete_oldest(0).expect("pending flip");
+            assert_eq!(rec.seq, expected_seq);
+        }
+        assert!(ctx.present_flips.complete_oldest(0).is_none());
+        assert_eq!(ctx.present_flips.completed, 3);
+    }
+
+    #[test]
+    fn phase_f_dpc_completes_oldest_flip_on_vblank() {
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let mut wrapper = context_wrapper(adapter);
+        let entries = flip_entries();
+        let arg = present_arg(entries.as_ptr());
+        let h_ctx = std::ptr::from_mut(&mut wrapper).cast();
+        // Two flips queued on head 0.
+        for _ in 0..2 {
+            let st = unsafe { dxgk_ddi_present(h_ctx, &arg as *const _ as Pvoid) };
+            assert_eq!(st, NtStatus::SUCCESS.raw());
+        }
+        PF_NOTIFY_CALLS.store(0, Ordering::SeqCst);
+        PF_NOTIFY_TYPE.store(0, Ordering::SeqCst);
+        PF_NOTIFY_TARGET.store(0, Ordering::SeqCst);
+        PF_NOTIFY_ADDR_LO.store(0, Ordering::SeqCst);
+        PF_NOTIFY_ADDR_HI.store(0, Ordering::SeqCst);
+        ctx.dxgk_interface.dxgk_cb_notify_interrupt = Some(pf_mock_notify);
+        // Vblank on head 0 -> the oldest flip retires and the CrtcVsync notify
+        // carries the retired flip's address in the +0x10 slot.
+        ctx.display_vblank_pending.store(1, Ordering::SeqCst);
+        crate::host::set_irql(2);
+        unsafe { dxgk_ddi_dpc_routine(adapter.cast()) };
+        crate::host::set_irql(0);
+        assert_eq!(PF_NOTIFY_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            PF_NOTIFY_TYPE.load(Ordering::SeqCst),
+            DXGK_INTERRUPT_CRTC_VSYNC
+        );
+        // Empty VidPn model -> fallback target id CHILD_UID_BASE + head 0.
+        assert_eq!(PF_NOTIFY_TARGET.load(Ordering::SeqCst), CHILD_UID_BASE);
+        assert_eq!(PF_NOTIFY_ADDR_LO.load(Ordering::SeqCst), FLIP_ADDR as u32);
+        assert_eq!(
+            PF_NOTIFY_ADDR_HI.load(Ordering::SeqCst),
+            (FLIP_ADDR >> 32) as u32
+        );
+        // Exactly one record retired; the second flip is still queued.
+        assert_eq!(ctx.present_flips.completed, 1);
+        let rec = ctx
+            .present_flips
+            .complete_oldest(0)
+            .expect("second flip still queued");
+        assert_eq!(rec.seq, 2);
+        // Second vblank retires the second flip.
+        ctx.display_vblank_pending.store(1, Ordering::SeqCst);
+        crate::host::set_irql(2);
+        unsafe { dxgk_ddi_dpc_routine(adapter.cast()) };
+        crate::host::set_irql(0);
+        assert_eq!(PF_NOTIFY_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(ctx.present_flips.completed, 2);
+        assert!(ctx.present_flips.complete_oldest(0).is_none());
+    }
+
+    #[test]
+    fn phase_f_update_active_vid_pn_present_path_reflips_primary() {
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let dev = adapter.cast();
+        // No primary flipped yet -> NOT_SUPPORTED (nothing to re-flip).
+        let mut arg: DxgkArgUpdateActiveVidPnPresentPath = unsafe { core::mem::zeroed() };
+        arg.vid_pn_present_path_info.vid_pn_source_id = 0;
+        arg.vid_pn_present_path_info.content_transformation.scaling = 1; // Identity
+        arg.vid_pn_present_path_info.content_transformation.rotation = 1; // Identity
+        let st =
+            unsafe { dxgk_ddi_update_active_vid_pn_present_path(dev, &mut arg as *mut _ as Pvoid) };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+
+        // With a stored primary, an identity update re-flips it through the
+        // window channel and queues a completion record (no allocation).
+        ctx.display.heads[0].primary_segment = FLIP_SEGMENT;
+        ctx.display.heads[0].primary_address = FLIP_ADDR;
+        let put_before = ctx.bar0_map.read32(WIN_PUT_REG);
+        crate::host::fail_next_allocation();
+        let st =
+            unsafe { dxgk_ddi_update_active_vid_pn_present_path(dev, &mut arg as *mut _ as Pvoid) };
+        crate::host::fail_allocation(0);
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert!(ctx.bar0_map.read32(WIN_PUT_REG) > put_before);
+        let rec = ctx
+            .present_flips
+            .complete_oldest(0)
+            .expect("queued re-flip record");
+        assert_eq!(
+            (rec.seq, rec.address, rec.segment),
+            (1, FLIP_ADDR, FLIP_SEGMENT)
+        );
+
+        // Non-identity scaling -> NOT_SUPPORTED (scaler programming not implemented).
+        let mut arg2: DxgkArgUpdateActiveVidPnPresentPath = unsafe { core::mem::zeroed() };
+        arg2.vid_pn_present_path_info.vid_pn_source_id = 0;
+        arg2.vid_pn_present_path_info.content_transformation.scaling = 3;
+        let put_before = ctx.bar0_map.read32(WIN_PUT_REG);
+        let st = unsafe {
+            dxgk_ddi_update_active_vid_pn_present_path(dev, &mut arg2 as *mut _ as Pvoid)
+        };
+        assert_eq!(st, NtStatus::NOT_SUPPORTED.raw());
+        assert_eq!(ctx.bar0_map.read32(WIN_PUT_REG), put_before);
+
+        // Source id beyond the head count -> INVALID_PARAMETER.
+        let mut arg3: DxgkArgUpdateActiveVidPnPresentPath = unsafe { core::mem::zeroed() };
+        arg3.vid_pn_present_path_info.vid_pn_source_id = MAX_DISPLAY_HEADS as u32;
+        let st = unsafe {
+            dxgk_ddi_update_active_vid_pn_present_path(dev, &mut arg3 as *mut _ as Pvoid)
+        };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+
+        // Null args -> INVALID_PARAMETER.
+        let st = unsafe { dxgk_ddi_update_active_vid_pn_present_path(dev, core::ptr::null_mut()) };
+        assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
     }
 }
