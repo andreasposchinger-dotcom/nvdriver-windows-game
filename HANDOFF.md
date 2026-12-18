@@ -89,6 +89,23 @@ per AGENTS.md §2):**
 
 ---
 
+## Risk-closure round R1–R7 + GB203 firmware · 2026-12-17 (HEAD ff5aec5, gate 6/6, offline [V] only)
+
+User decision: close residual risks offline BEFORE any host action. Landed (all gate-green, callbacks 240/240, bug2472 16/16, largest stack 952 B):
+`d1401e3` **R2 FIXED** — `reconcile_d3d_fifo` now runs on every ResetFromTimeout bail path (GSP-lock-held, pending-DMA inline; dispatch-mutex failure → `d3d_q_reconcile_pending` flag consumed by the deferred worker/next reset, cannot be skipped) ·
+`55f7176` **R3 PROVEN BOUNDED** (tests only) — permanent credit stall → H2 watchdog fires at limit_ms → reset reconciles; no unbounded path, no stall timeout introduced ·
+R1 re-checked: corrupt-slot path reachable only via pre-existing memory corruption; no code change (defensive fix would be harmful under corruption) ·
+`6ff0323` **R4 accepted open item (Option B kept)** — no-acknowledge-on-reset stays, rationale comment at scheduler.rs:179-192 (stock DOES ack the preemption request on reset, parity.md:2217/:2379, separate from DMA completion :2221/:2375; decisive unknown = type-2 DxgkCbNotifyInterrupt on reset-ack, unpinned; silent ack risks recreating dump1 hang) + DDI-level pin test ·
+`5bab89f` **R5 envelope aligned** — CollectDbgInfo now follows the derivable stock envelope (QPC before validation, 0x20 gate, staged body + terminator, additive checksum published only on full success, stage failure → partial writes + STATUS_UNSUCCESSFUL); per-lane progress body kept port-defined ·
+`ff5aec5` **R6 deferred with spec + fence-49 rule pinned** — restart reconciliation copy NOT implemented offline (processed/cleaned are sequence-valued vs fence-valued published value; copying would reintroduce artificial progress forbidden by H3/parity.md:2219); DDI-level pin `r6_restart_from_timeout_fabricates_no_completion`; 5-point deferred spec in target/agent-notes/risk-code.md §7 ·
+`a867674` **review condition 7 closed** — tools/stage_gsp_firmware.py `--arch gb203`: active DriverStore folder verified (nv_dispi.inf_amd64_a627cd0923d8a1e4 = oem74.inf, driver 32.0.16.2140), 34 BINDATA archives inventoried, H2 case byte-identical to GB202 heuristic (staged bytes identical, filenames differ), 31/31 unit tests; remaining unknowns [A]: GB203 selector never directly observed, v7 bootloader desc layout, driver-side gb203 filenames still hardcoded gb202 (bytes identical under H2).
+
+Fresh artifact at HEAD ff5aec5: `target/wddm/nvdriver_wddm.sys` 369,664 B, SHA-256 `22243473b2316662635e6b32d801a5384f165852f61d64650cd25ee17e129a74` (path-dependent digest).
+
+**Still open (need stock-driver observation material — captures/golden/ is empty, no reference binaries on this host):** R4 type-2-notify unknown, R5 body record layout, R6 reconciliation copy + fence-49 direct observation + 906f0102h routing. Parent action: capture a stock TDR/diagnostics transcript into captures/golden/ (plan needed; do not trigger destructive stock TDRs casually). Stage-1 conditions 1–6 from review-2472.md otherwise unchanged; stages 2+ remain NO-GO until stage 1 passes clean.
+
+---
+
 ## Display M1 offline-complete + 2472 reproducer · 2026-12-17 (session on Win11 Pro host, RTX 5070 Ti GB203 target)
 
 Landed on main, every commit `validate_all.ps1` 6/6 green, largest stack 952 B, **offline [V] only — no live run**:
