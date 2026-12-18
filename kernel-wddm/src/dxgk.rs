@@ -7404,6 +7404,11 @@ const _: () = {
 };
 
 unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {
+    use nv_win_core::rmapi::recovery::{
+        diagnostic_checksum, diagnostic_header, write_progress_record, NodeProgress,
+        CHECKSUM_OFFSET, HEAD_CHANNEL, HEAD_ISSUED, HEAD_PRESENT, HEAD_WITHDRAWN, LENGTH_OFFSET,
+        PROGRESS_RECORD_SIZE,
+    };
     if adapter.is_null() || args.is_null() {
         return NtStatus::UNSUCCESSFUL.raw();
     }
@@ -7414,15 +7419,74 @@ unsafe extern "system" fn dxgk_ddi_collect_dbg_info(adapter: Pvoid, args: Pvoid)
     // SAFETY: Dxgkrnl provides DXGKARG_COLLECTDBGINFO and owns the
     // writable output. Leave its size and optional extension alone.
     let request = unsafe { &*args.cast::<CollectDebugInfo>() };
-    if !request.buffer.is_null() {
-        if let Some(header) = nv_win_core::rmapi::recovery::diagnostic_header(request.capacity) {
-            unsafe {
-                request.buffer.cast::<[u8; 28]>().write(header);
+    if request.buffer.is_null() {
+        return NtStatus::UNSUCCESSFUL.raw();
+    }
+    let Some(header) = diagnostic_header(request.capacity) else {
+        return NtStatus::UNSUCCESSFUL.raw();
+    };
+    let ctx = unsafe { &*adapter.cast::<WddmAdapterContext>() };
+    let capacity = request.capacity;
+    // SAFETY: dxgkrnl owns `capacity` writable bytes at `buffer`; the
+    // header gate above guarantees at least 0x20 of them.
+    let out = unsafe { core::slice::from_raw_parts_mut(request.buffer.cast::<u8>(), capacity) };
+    out[..28].copy_from_slice(&header);
+    // Bug 2472 (H2): emit real per-node progress records (sent /
+    // completed / processed + head state) after the NVCD header instead
+    // of leaving length/checksum zero — the 2472 TDR sections carried
+    // only the 28-byte header and hid the stuck queue. The record layout
+    // is the clean-room port format; the stock body is still under REA.
+    let mut written = 28usize;
+    {
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        for (index, lane) in ctx.lanes.iter().enumerate() {
+            let records = &ctx.tracking[index];
+            let submitted = lane.submitted.load(Ordering::Acquire);
+            let completed = lane.completed.load(Ordering::Acquire);
+            if submitted == completed && records.outstanding() == 0 {
+                continue;
             }
+            let mut head_state = 0u32;
+            let mut head_ticks = 0u64;
+            if let Some(r) = records.front() {
+                head_state |= HEAD_PRESENT;
+                if r.issued {
+                    head_state |= HEAD_ISSUED;
+                }
+                if r.channel != 0 {
+                    head_state |= HEAD_CHANNEL;
+                }
+                if r.withdrawn || r.flags & (scheduler::REJECTED | scheduler::ABORTED) != 0 {
+                    head_state |= HEAD_WITHDRAWN;
+                }
+                // An accepted-but-unissued head reports its enqueue tick
+                // so the dump shows when the lane stopped making progress.
+                head_ticks = if r.issued || r.channel != 0 {
+                    r.issue_ticks
+                } else {
+                    r.enqueue_ticks
+                };
+            }
+            let rec = NodeProgress {
+                node: (index / 8) as u32,
+                engine: (index % 8) as u32,
+                submitted,
+                completed,
+                processed: records.cursors().processed,
+                head_state,
+                head_ticks,
+            };
+            if written + PROGRESS_RECORD_SIZE > capacity {
+                break;
+            }
+            write_progress_record(&mut out[written..], &rec);
+            written += PROGRESS_RECORD_SIZE;
         }
     }
-    // The required RM diagnostic serializer is not yet available.
-    NtStatus::UNSUCCESSFUL.raw()
+    let checksum = diagnostic_checksum(&out[28..written]);
+    out[LENGTH_OFFSET..LENGTH_OFFSET + 4].copy_from_slice(&(written as u32).to_le_bytes());
+    out[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4].copy_from_slice(&checksum.to_le_bytes());
+    NtStatus::SUCCESS.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_query_current_fence(adapter: Pvoid, args: Pvoid) -> NtStatusRaw {

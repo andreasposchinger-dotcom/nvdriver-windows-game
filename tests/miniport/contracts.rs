@@ -1230,26 +1230,38 @@ fn engine_reset_orders_physical_node_and_irql_and_preserves_rejected_outputs() {
 }
 
 #[test]
-fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
+fn diagnostics_sample_before_buffer_checks_and_publish_progress_records() {
     with_adapter(|ctx| {
         use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2};
+        use nv_win_core::rmapi::recovery::{
+            CHECKSUM_OFFSET, HEAD_PRESENT, LENGTH_OFFSET, PROGRESS_RECORD_SIZE,
+        };
         let p = from_mut(ctx).cast();
-        let mut b = [0xc5u8; 48];
+        let mut b = [0xc5u8; 96];
         for length in [0usize, 31, 32, 48] {
             b.fill(0xc5);
             let ticks = 0x0102_0304_0506_0780u64 + length as u64;
             crate::host::set_ticks(ticks as i64);
             let mut args = [0x117usize, b.as_mut_ptr() as usize, length, 0];
-            assert_eq!(
-                unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) },
-                NtStatus::UNSUCCESSFUL.raw()
-            );
+            let status = unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) };
             if length < 32 {
-                assert_eq!(b, [0xc5; 48]);
+                // Too small for the NVCD header: nothing is written.
+                assert_eq!(status, NtStatus::UNSUCCESSFUL.raw());
+                assert_eq!(b, [0xc5; 96]);
             } else {
+                // Bug 2472 (H2) FIXED: the header is finalized (length and
+                // checksum) and the call succeeds. The adapter is idle, so
+                // no progress records are emitted and the tail stays untouched.
+                assert_eq!(status, NtStatus::SUCCESS.raw());
                 assert_eq!(&b[..4], b"NVCD");
-                assert_eq!(&b[20..28], &[0; 8]);
-                assert_eq!(&b[length..], &[0xc5; 48][length..]);
+                assert_eq!(&b[LENGTH_OFFSET..LENGTH_OFFSET + 4], &28u32.to_le_bytes());
+                assert_eq!(
+                    &b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4],
+                    &0u32.to_le_bytes(),
+                    "empty body checksum"
+                );
+                assert_eq!(&b[28..length], &[0xc5; 96][28..length]);
+                assert_eq!(&b[length..], &[0xc5; 96][length..]);
             }
             let mut packet = [0; 0x54];
             for (i, v) in [
@@ -1266,6 +1278,58 @@ fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
             assert_eq!(ctx.rm_server.dispatch_nvl_escape(None, &mut packet), Ok(84));
             assert_eq!(&packet[76..84], &ticks.to_le_bytes());
         }
+        // With lane activity the TDR section carries a real per-node
+        // progress record instead of only the zeroed 28-byte header.
+        let lane = gp_lane(0, 0).unwrap();
+        ctx.lanes[lane].submitted.store(49, Ordering::Release);
+        let mut r = scheduler::SubmissionRecord::new(1, 49, 7, true);
+        r.enqueue_ticks = 42;
+        assert_eq!(ctx.tracking[lane].accept(r), Some(0));
+        b.fill(0xc5);
+        crate::host::set_ticks(999);
+        let mut args = [0x117usize, b.as_mut_ptr() as usize, b.len(), 0];
+        assert_eq!(
+            unsafe { dxgk_ddi_collect_dbg_info(p, args.as_mut_ptr().cast()) },
+            NtStatus::SUCCESS.raw()
+        );
+        assert_eq!(&b[..4], b"NVCD");
+        let total =
+            u32::from_le_bytes(b[LENGTH_OFFSET..LENGTH_OFFSET + 4].try_into().unwrap()) as usize;
+        assert_eq!(total, 28 + PROGRESS_RECORD_SIZE);
+        assert_ne!(&b[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4], &[0u8; 4]);
+        let rec = &b[28..total];
+        assert_eq!(u32::from_le_bytes(rec[0..4].try_into().unwrap()), 0, "node");
+        assert_eq!(
+            u32::from_le_bytes(rec[4..8].try_into().unwrap()),
+            0,
+            "engine"
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[8..12].try_into().unwrap()),
+            49,
+            "sent fence"
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[12..16].try_into().unwrap()),
+            0,
+            "completed fence"
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[16..20].try_into().unwrap()),
+            0,
+            "processed cursor"
+        );
+        assert_ne!(
+            u32::from_le_bytes(rec[20..24].try_into().unwrap()) & HEAD_PRESENT,
+            0,
+            "head present"
+        );
+        assert_eq!(
+            u64::from_le_bytes(rec[24..32].try_into().unwrap()),
+            42,
+            "enqueue tick of the accepted-but-unissued head"
+        );
+        assert_eq!(&b[total..], &[0xc5; 96][total..], "tail untouched");
     });
 }
 
@@ -1485,6 +1549,81 @@ fn enqueue_paging_fill(
     a.flags = 1;
     a.node_ordinal = c.node_ordinal;
     unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) }
+}
+
+#[test]
+fn zero_private_size_paging_submission_is_rejected_before_queue_entry() {
+    // Bug 2472 (H4) regression at the DDI level: the exact 2472 WDLOG
+    // shape (84-byte KMD paging batch at GPUVA 0x400000, fence 49,
+    // flags 1, private pointer nonnull, private size 0) is rejected
+    // before the record can enter the shared queue or the tracking ring.
+    with_adapter(|ctx| {
+        ctx.hw_exec = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ctx.hw_exec.is_null());
+        let mut c = context(ctx);
+        c.node_ordinal = 2;
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        let mut words = [0u32; 512];
+        let id = paging::Identity {
+            context: from_mut(&mut c) as usize,
+            private: private.as_mut_ptr() as usize,
+            base: 0x400000,
+        };
+        let size = ctx
+            .paging_batches
+            .append(
+                id,
+                0,
+                paging::Command::Fill {
+                    dst: 0x1_0040_0000,
+                    bytes: 4096,
+                    pattern: 0,
+                },
+                4096,
+                &mut words,
+                &mut private,
+            )
+            .unwrap();
+        assert_eq!(size, 84);
+        let mut a: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        a.h_context = from_mut(&mut c).cast();
+        a.dma_buffer_virtual_address = id.base;
+        a.dma_buffer_size = size as u32;
+        a.dma_buffer_private_data = private.as_mut_ptr().cast();
+        a.dma_buffer_private_data_size = 0; // the 2472 anomaly
+        a.submission_fence_id = 49;
+        a.flags = 1;
+        a.node_ordinal = 2;
+        let lane = gp_lane(2, 0).unwrap();
+        let tail_before = ctx.d3d_q_tail.load(Ordering::Acquire);
+        let seq_before = ctx.gp_sequences[lane];
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) },
+            NtStatus::INVALID_PARAMETER.raw()
+        );
+        assert_eq!(
+            ctx.d3d_q_tail.load(Ordering::Acquire),
+            tail_before,
+            "no queue slot reserved"
+        );
+        assert_eq!(ctx.gp_sequences[lane], seq_before, "no sequence reserved");
+        assert_eq!(
+            ctx.tracking[lane].outstanding(),
+            0,
+            "no tracking record accepted"
+        );
+        assert_eq!(ctx.lanes[lane].queued.load(Ordering::Acquire), 0);
+        // The healthy shape (full private block) is accepted.
+        a.dma_buffer_private_data_size = paging::PRIVATE_SIZE as u32;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command_virtual(from_mut(ctx).cast(), &a) },
+            0
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), tail_before + 1);
+        assert_eq!(ctx.tracking[lane].outstanding(), 1);
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = null_mut();
+    });
 }
 
 #[test]

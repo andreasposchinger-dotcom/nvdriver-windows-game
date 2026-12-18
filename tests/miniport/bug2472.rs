@@ -8,15 +8,21 @@
 //! per-lane `SchedulerLane`, `scheduler::Tracking`) against the *public*
 //! pure-Rust core in `nv-win-core` (`src/nvidia/src/scheduler*.rs`,
 //! `paging.rs`, `wddm_state.rs`, `rmapi::recovery`). No hardware, no VM, no
-//! driver code is executed; every assertion documents CURRENT (buggy)
-//! behavior as observed in the dumps, per the task: "assert current behavior
-//! first, documenting exactly which invariant is violated".
+//! driver code is executed.
+//!
+//! After the bug 2472 fixes (H1 queue-head consumption, H2 watchdog and
+//! diagnostic visibility, H3 no artificial fence progress on reset, H4
+//! paging private-size admission), these tests assert the FIXED behavior
+//! with the same scenario inputs as the original reproducer (GPUVA
+//! 0x400000, 84 bytes, fence 49, flags 1, node counters 1/0/0 and
+//! 49/48/48); the pre-fix buggy outcomes are documented in
+//! target/agent-notes/bug2472.md and fix-2472.md.
 //!
 //! Evidence tags: [V] these offline tests; [VFIO/D] dump findings quoted from
 //! parity.md §8 (lines 2211-2223) and the HANDOFF.md 2472 entries.
 
 use nv_win_core::paging::{self, Batches, Command, Identity};
-use nv_win_core::rmapi::recovery::{begin_diagnostic_collection, diagnostic_header};
+use nv_win_core::rmapi::recovery::{self, begin_diagnostic_collection, diagnostic_header};
 use nv_win_core::scheduler::reset;
 use nv_win_core::scheduler::{
     self, Observation, Preemption, SubmissionRecord, Tracking, DISPATCH_SLOTS,
@@ -39,6 +45,8 @@ const COLLECTOR_PRIVATE: usize = 0xFFFF_8000_1000_0000;
 const PREEMPT_ID_6: u32 = 6;
 /// Render channel handle used by node 2 submissions.
 const CH_HANDLE: u32 = 0xC4A11;
+/// Host QPC frequency used by the watchdog math (10 MHz).
+const HZ: i64 = 10_000_000;
 
 // ---- Adapter simulation mirroring kernel-wddm/src/dxgk.rs -----------------
 
@@ -72,7 +80,7 @@ impl LaneSim {
             tracking: Tracking::new(),
         }
     }
-    /// dxgk.rs:4006 `SchedulerLane::drained`.
+    /// dxgk.rs `SchedulerLane::drained`.
     fn drained(&self, completed: u32) -> bool {
         preempt_ready(
             self.submitted,
@@ -88,9 +96,17 @@ struct AdapterSim {
     q: [Option<Slot>; DISPATCH_SLOTS],
     lanes: [LaneSim; GP_LANES],
     /// Models `GspLockGuard::try_acquire(&ctx.gsp_lock)` failing inside
-    /// `service_deferred_submissions` (dxgk.rs:~6092): the consumer `break`s
-    /// WITHOUT advancing `d3d_q_head`.
+    /// `service_deferred_submissions` (dispatch attempt) and gating its
+    /// retire loop, as in production.
     gsp_lock_available: bool,
+    /// Models `ctx.hw_exec` being null (teardown): `Dispatch::Wait`.
+    hw_present: bool,
+    /// Models `hw.find_channel(item.ch)` finding no channel (D3dNoCh).
+    channel_missing: bool,
+    /// Models `hw.group_ready(...)` failing (ring storage not ready).
+    group_not_ready: bool,
+    /// QPC sample stamped on deferred accepts (`RecordSource::record`).
+    now_ticks: u64,
 }
 
 impl AdapterSim {
@@ -101,13 +117,19 @@ impl AdapterSim {
             q: [const { None }; DISPATCH_SLOTS],
             lanes: [const { LaneSim::new() }; GP_LANES],
             gsp_lock_available: true,
+            hw_present: true,
+            channel_missing: false,
+            group_not_ready: false,
+            now_ticks: 0,
         }
     }
 
-    /// Mirrors the accept path of `dxgk_ddi_submit_command_virtual`
-    /// (dxgk.rs:5821-5900): accept the record into per-lane `Tracking`, bump
-    /// `lane.submitted`, then either issue directly or enqueue a deferred FIFO
-    /// slot (`queued += 1`, `tail += 1`).
+    /// Mirrors the accept path of `dxgk_ddi_submit_command_virtual`: check
+    /// FIFO slot availability first (NO_MEMORY reserves nothing), accept
+    /// the record into per-lane `Tracking` (deferred accepts stamp the
+    /// enqueue tick like `RecordSource::record`), bump `lane.submitted`,
+    /// then either issue directly or enqueue a deferred FIFO slot
+    /// (`queued += 1`, `tail += 1`).
     fn submit_virtual(
         &mut self,
         node: u32,
@@ -120,16 +142,22 @@ impl AdapterSim {
         defer: bool,
     ) -> Option<u32> {
         let i = gp_lane(node, eng)?;
-        let seq = self.lanes[i].tracking.cursors().submitted.wrapping_add(1);
-        let mut rec = SubmissionRecord::new(seq, fence, context, private_present);
-        rec.flags = flags;
-        let ticket = self.lanes[i].tracking.accept(rec)?;
-        self.lanes[i].submitted = self.lanes[i].submitted.max(fence);
         if defer {
             let tail = self.tail;
             if tail.wrapping_add(1) == self.head || !scheduler::slot_available(self.head, tail) {
                 return None;
             }
+        }
+        let seq = self.lanes[i].tracking.cursors().submitted.wrapping_add(1);
+        let mut rec = SubmissionRecord::new(seq, fence, context, private_present);
+        rec.flags = flags;
+        if defer {
+            rec.enqueue_ticks = self.now_ticks;
+        }
+        let ticket = self.lanes[i].tracking.accept(rec)?;
+        self.lanes[i].submitted = self.lanes[i].submitted.max(fence);
+        if defer {
+            let tail = self.tail;
             self.q[scheduler::dispatch_slot(tail)] = Some(Slot {
                 kind: scheduler::SUBMIT,
                 ticket,
@@ -151,10 +179,14 @@ impl AdapterSim {
         Some(ticket)
     }
 
-    /// Mirrors `service_deferred_submissions` (dxgk.rs:6068-6210): the loop
-    /// `break`s on `Dispatch::Wait` (here: GSP lock unavailable) leaving the
-    /// head on the unissued slot; a missing channel rejects the record but
-    /// still advances the head (dxgk.rs:6168 `D3dNoCh` path).
+    /// Mirrors `service_deferred_submissions` after the bug 2472 H1 fix:
+    /// every dispatch failure CONSUMES the head (REA pin 140e39310) — the
+    /// slot is retired, its never-issued record rejected, and the head
+    /// advances — instead of breaking with the head pinned on the
+    /// unserviced slot. Only teardown (`Dispatch::Wait`, hw_exec gone)
+    /// still leaves the queue with its consumer. The production tail loop
+    /// also services ready preemptions; this model leaves that to the
+    /// explicit wait helpers for determinism.
     fn service_deferred(&mut self) -> bool {
         let mut any_pending = false;
         loop {
@@ -165,38 +197,66 @@ impl AdapterSim {
             let Some(item) = self.q[scheduler::dispatch_slot(self.head)] else {
                 break;
             };
-            // scheduler::dispatch(service, true, false, kind) with
-            // service == gsp_lock_available in this model.
-            match scheduler::dispatch(self.gsp_lock_available, true, false, item.kind) {
-                scheduler::Dispatch::Wait => break,
+            let Some(i) = gp_lane(item.node, item.eng) else {
+                // Corrupt slot: consumed like any other dispatch failure.
+                self.head = self.head.wrapping_add(1);
+                continue;
+            };
+            match scheduler::dispatch(self.hw_present, true, false, item.kind) {
+                scheduler::Dispatch::Wait => break, // teardown only
                 scheduler::Dispatch::Preempt => {
-                    self.lanes[gp_lane(item.node, item.eng).unwrap()]
-                        .preemption
-                        .activate(item.preempt_ticket);
+                    self.lanes[i].preemption.activate(item.preempt_ticket);
                 }
                 scheduler::Dispatch::Skip => {}
                 scheduler::Dispatch::Submit => {
-                    let i = gp_lane(item.node, item.eng).unwrap();
-                    if item.ch == 0 {
-                        if let Some(r) = self.lanes[i].tracking.record(item.ticket) {
-                            r.check_channel(false, true);
+                    // The labeled 'attempt block mirrors production: every
+                    // failure (GSP lock, missing channel, group not ready)
+                    // falls out with None and the record is rejected.
+                    let done: Option<bool> = 'attempt: {
+                        if !self.gsp_lock_available {
+                            break 'attempt None;
                         }
-                    } else {
+                        if self.channel_missing || item.ch == 0 {
+                            break 'attempt None;
+                        }
+                        if self.group_not_ready {
+                            break 'attempt None;
+                        }
                         self.lanes[i].tracking.begin_issue(item.ticket, item.ch, 2_000);
-                        self.lanes[i].tracking.end_issue(item.ticket, false);
+                        break 'attempt Some(false);
+                    };
+                    match done {
+                        Some(finished) => {
+                            self.lanes[i].tracking.end_issue(item.ticket, finished);
+                        }
+                        None => {
+                            if let Some(r) = self.lanes[i].tracking.record(item.ticket) {
+                                r.check_channel(false, true);
+                            }
+                        }
                     }
                     self.lanes[i].queued -= 1;
                 }
             }
             self.head = self.head.wrapping_add(1);
         }
+        // The poller's retire loop is gated on the GSP lifetime guard in
+        // production; mirror that gate so a rejected record stays
+        // outstanding (and visible to the watchdog) while the lock is held.
+        if self.gsp_lock_available {
+            for lane in &mut self.lanes {
+                if lane.submitted != lane.completed || lane.tracking.outstanding() != 0 {
+                    lane.tracking.retire(|_| false);
+                }
+            }
+        }
         any_pending
     }
 
     /// Mirrors the VidSchiSwitchFromSuspendedDevices wait: the scheduler
     /// waits until the lane is drained and the pending preemption can be
-    /// confirmed (`service_preemption`, dxgk.rs:6241-6264). Bounded here;
-    /// `None` means the wait would block forever (the first 141h stack).
+    /// confirmed (`service_preemption`). Bounded here; `None` means the
+    /// wait would block forever (the first 141h stack).
     fn wait_for_preemption(&mut self, node: u32, eng: u32, max_iters: u32) -> Option<u32> {
         let i = gp_lane(node, eng)?;
         for _ in 0..max_iters {
@@ -215,21 +275,44 @@ impl AdapterSim {
         None
     }
 
-    /// Mirrors `dxgk_ddi_reset_from_timeout` (dxgk.rs:6728-6763). Returns
-    /// Err(STATUS_UNSUCCESSFUL) on the production bail-out.
+    /// Mirrors `dxgk_ddi_reset_from_timeout` after the bug 2472 fixes: the
+    /// shared FIFO is reconciled BEFORE the unresolved-DMA bail-out (H1 —
+    /// consume every slot, reconcile never-issued records, activate
+    /// consumed preemption requests), and on success both lane counters
+    /// come from the same post-reset observation (H3 — `submitted` is not
+    /// overwritten with `issued_fence`). Production also bails earlier on
+    /// the dispatch-mutex / GSP-lock / pending-channel-DMA gates; those
+    /// are out of scope for this model.
     fn reset_from_timeout(&mut self) -> Result<(), u32> {
-        // dxgk.rs:6750: pending-DMA bail-out happens BEFORE queue
-        // reconciliation.
+        let tail = self.tail;
+        let mut head = self.head;
+        while head != tail {
+            if let Some(item) = self.q[scheduler::dispatch_slot(head)] {
+                if let Some(i) = gp_lane(item.node, item.eng) {
+                    match item.kind {
+                        scheduler::SUBMIT => {
+                            self.lanes[i].tracking.reconcile(item.ticket);
+                            self.lanes[i].queued -= 1;
+                        }
+                        scheduler::PREEMPT => {
+                            self.lanes[i].preemption.activate(item.preempt_ticket);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            head = head.wrapping_add(1);
+        }
+        self.head = tail;
+        // The unresolved-DMA bail-out now happens AFTER the reconciliation.
         if self.lanes.iter().any(|l| l.tracking.unresolved_dma()) {
             return Err(0xC000_0001);
         }
-        // dxgk.rs:6755-6762: consume the whole FIFO, discard records, and
-        // overwrite lane.submitted with the issued fence.
-        self.head = self.tail;
         for lane in &mut self.lanes {
             lane.tracking.discard();
             lane.queued = 0;
-            lane.submitted = lane.tracking.cursors().issued_fence;
+            // H3: both counters from the same post-reset observation.
+            lane.submitted = lane.completed;
             lane.preemption.reset_engine();
         }
         Ok(())
@@ -298,14 +381,16 @@ fn paging_84_byte_gpuva_400000_zero_private_size_is_rejected() {
 }
 
 /// [V] Second 141h, node 2 at sent/completed/processed = 49/48/48: 48 render
-/// fences complete, then the 84-byte paging submission (fence 49, flags 1,
-/// private size 0, owner = collector) is accepted into the shared queue and
-/// per-node tracking — and (with the GSP lock unavailable, as during the
-/// suspended-device switch) the queue head never advances, so the record is
-/// never issued.
+/// fences complete, then the 84-byte paging submission (fence 49, flags 1)
+/// is accepted into the shared queue while the GSP lock is unavailable (the
+/// suspended-device switch). H1 FIXED: the consumer now consumes the head
+/// on the dispatch failure instead of pinning it forever, and H2 FIXED: the
+/// accepted-but-unissued head stays visible to the watchdog through its
+/// enqueue tick.
 #[test]
-fn node2_49_48_48_accepted_paging_submission_never_issued() {
+fn node2_49_48_48_accepted_head_is_consumed_and_visible() {
     let mut sim = AdapterSim::new();
+    sim.now_ticks = 7_000;
     let (node, eng) = (2, 0);
     for f in 1..=48u32 {
         sim.submit_virtual(node, eng, f, 0, CH_HANDLE, true, CH_HANDLE, false)
@@ -315,47 +400,70 @@ fn node2_49_48_48_accepted_paging_submission_never_issued() {
     assert_eq!(sim.lanes[i].tracking.cursors().processed, 48);
     assert_eq!((sim.lanes[i].submitted, sim.lanes[i].completed), (48, 48));
 
-    // The 2472 paging submission: accepted, deferred (GSP lock unavailable),
-    // never issued. private pointer nonnull, private size 0 (WDLOG).
+    // The 2472 paging submission: accepted, deferred (GSP lock unavailable).
     sim.gsp_lock_available = false;
     let ticket = sim
         .submit_virtual(node, eng, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true)
-        .expect("BUG 2472: the 84-byte paging submission is accepted");
-    let _ = PRIVATE_SIZE_0;
-    assert_eq!(sim.lanes[i].tracking.cursors().submitted, FENCE_49);
-    assert_eq!(sim.lanes[i].tracking.cursors().processed, 48);
-    assert_eq!(sim.lanes[i].tracking.outstanding(), 1);
-    // The consumer cannot advance the head without the GSP lock.
+        .expect("accepted into the shared queue");
+    // Dump counters: sent/completed/processed = 49/48/48.
+    assert_eq!(
+        (
+            sim.lanes[i].submitted,
+            sim.lanes[i].completed,
+            sim.lanes[i].tracking.cursors().processed
+        ),
+        (49, 48, 48)
+    );
+
+    // H1 FIXED: the consumer no longer pins the head on the GSP-lock
+    // failure — the slot is consumed, the record rejected, queued drops.
     assert!(sim.service_deferred());
-    assert_eq!(sim.head, 0, "stale head: slot 0 never consumed");
-    assert_eq!(sim.tail, 1);
-    assert_eq!(sim.lanes[i].queued, 1);
-    // The record was accepted but never issued: no channel, no issue sample.
+    assert_eq!((sim.head, sim.tail), (1, 1), "head advanced past the unserviced slot");
+    assert_eq!(sim.lanes[i].queued, 0);
     let rec = sim.lanes[i].tracking.record(ticket).unwrap();
-    assert_eq!((rec.fence, rec.flags, rec.channel, rec.issued), (49, 1, 0, false));
-    // Progress snapshot (Tracking::progress, used by QueryEngineStatus at
-    // dxgk.rs:2705): submitted 49 / processed 48, and NO issue tick because
-    // the head record has channel == 0.
+    assert_eq!(rec.flags & scheduler::REJECTED, scheduler::REJECTED);
+    assert_eq!(
+        (rec.fence, rec.flags & FLAGS_PAGING, rec.issued, rec.channel),
+        (49, 1, false, 0)
+    );
+    // The retire loop is gated on the GSP guard like production, so the
+    // rejected record is still outstanding ...
+    assert_eq!(sim.lanes[i].tracking.outstanding(), 1);
+    // ... and H2 FIXED: the progress snapshot sees the accepted-but-unissued
+    // head through its enqueue tick, so the watchdog can fire for it.
     let p = sim.lanes[i].tracking.progress();
     assert_eq!((p.submitted, p.processed), (49, 48));
-    assert_eq!(p.issue_ticks, None, "no progress snapshot for the unissued head");
+    assert_eq!(
+        p.issue_ticks,
+        Some(7_000),
+        "unissued head visible via its enqueue tick"
+    );
+    let limit_ms = i64::from(p.limit_ms);
+    assert!(!p.timed_out(7_000 + (limit_ms - 1) * HZ / 1000, HZ));
+    assert!(p.timed_out(7_000 + limit_ms * HZ / 1000, HZ));
 }
 
 /// [V] First 141h, node 0 at sent/completed/processed = 1/0/0: a single
 /// accepted submission that never completes, and the preemption wait
-/// (VidSchiSwitchFromSuspendedDevices equivalent) can never be satisfied
-/// because the lane is not drained — the wait blocks forever.
+/// (VidSchiSwitchFromSuspendedDevices equivalent). H1 FIXED: the unserviced
+/// head is consumed instead of pinning the lane; the fence gap (submitted
+/// 1 != completed 0) still blocks the preemption until the OS escalation,
+/// but H2 FIXED makes the stuck head visible to the in-driver watchdog and
+/// H3 FIXED lets the post-reset wait confirm the pending request instead of
+/// blocking forever.
 #[test]
-fn node0_1_0_0_preemption_wait_blocks_forever() {
+fn node0_1_0_0_preemption_wait_recovers_after_reset() {
     let mut sim = AdapterSim::new();
     let (node, eng) = (0, 0);
+    sim.now_ticks = 5_000;
     sim.gsp_lock_available = false;
     sim.submit_virtual(node, eng, 1, 0, CH_HANDLE, true, CH_HANDLE, true)
         .unwrap();
     let i = gp_lane(node, eng).unwrap();
+    // Dump 1 counters: sent/completed/processed = 1/0/0.
     assert_eq!(
         (
-            sim.lanes[i].tracking.cursors().submitted,
+            sim.lanes[i].submitted,
             sim.lanes[i].completed,
             sim.lanes[i].tracking.cursors().processed
         ),
@@ -363,33 +471,57 @@ fn node0_1_0_0_preemption_wait_blocks_forever() {
     );
     // DdiPreemptCommand: status 0, flags 0, preemption ID 6.
     sim.lanes[i].preemption.request(PREEMPT_ID_6);
-    // Bounded model of the wait returns None => blocks forever while the
-    // head is stuck (dump 1: VidSchiSwitchFromSuspendedDevices).
-    assert_eq!(sim.wait_for_preemption(node, eng, 1_000), None);
-    assert_eq!(sim.lanes[i].preemption.pending(), Some(PREEMPT_ID_6));
+    // H1 FIXED: the unserviced head is consumed (record rejected) instead of
+    // pinning the lane ...
+    assert!(sim.service_deferred());
+    assert_eq!((sim.head, sim.tail), (1, 1));
+    assert_eq!(sim.lanes[i].queued, 0);
+    // ... but the fence gap (submitted 1 != completed 0) is by design until
+    // a reset, so the preemption still cannot confirm yet ...
+    assert_eq!(sim.wait_for_preemption(node, eng, 100), None);
     assert!(!sim.lanes[i].drained(sim.lanes[i].completed));
+    // ... and H2 FIXED: the in-driver watchdog now sees the stuck head.
+    let p = sim.lanes[i].tracking.progress();
+    assert_eq!(p.issue_ticks, Some(5_000));
+    assert!(p.timed_out(5_000 + 2_000 * HZ / 1000, HZ));
+    // Reset (the OS escalation): the counters reconcile from the same
+    // observation (H3) and the pending preemption — kept visible by H3 —
+    // now confirms instead of blocking forever.
+    assert_eq!(sim.reset_from_timeout(), Ok(()));
+    assert_eq!((sim.lanes[i].submitted, sim.lanes[i].completed), (0, 0));
+    assert!(sim.lanes[i].drained(sim.lanes[i].completed));
+    assert_eq!(sim.wait_for_preemption(node, eng, 100), Some(PREEMPT_ID_6));
+    assert_eq!(sim.lanes[i].preemption.acknowledged(), PREEMPT_ID_6);
 }
 
-/// [V] Watchdog asymmetry (VidSchiCheckHwProgress, second 141h): the port's
-/// `Progress::timed_out` fires ONLY when an issue sample exists. An
-/// accepted-but-never-issued record (node 0 shape) is invisible to the
-/// in-driver detector; an issued-but-unfinished record (fence 49 on node 2)
-/// does time out.
+/// [V] Watchdog (VidSchiCheckHwProgress, second 141h). H2 FIXED:
+/// `Progress::timed_out` now fires for an accepted-but-never-issued head
+/// (visible through its enqueue tick) as well as for an issued-but-
+/// unfinished record (fence 49 on node 2); previously only the latter
+/// could time out and the former was invisible to the in-driver detector.
 #[test]
-fn watchdog_fires_only_with_issue_sample() {
-    let hz: i64 = 10_000_000;
-    // Unissued accepted record: no issue_ticks -> never times out.
+fn watchdog_sees_unissued_head_and_issued_head() {
+    // Unissued accepted head: visible via the enqueue tick stamped on
+    // deferred accepts (RecordSource::record).
     let mut t = Tracking::new();
-    let r = SubmissionRecord::new(1, 1, CH_HANDLE, true);
+    let mut r = SubmissionRecord::new(1, 1, CH_HANDLE, true);
+    r.enqueue_ticks = 1_000;
     let _ticket = t.accept(r).unwrap();
     let p = t.progress();
-    assert_eq!((p.submitted, p.processed, p.issue_ticks), (1, 0, None));
+    assert_eq!((p.submitted, p.processed), (1, 0));
+    assert_eq!(
+        p.issue_ticks,
+        Some(1_000),
+        "H2: accepted-but-unissued head is visible"
+    );
+    let limit_ms = i64::from(p.limit_ms);
+    assert!(!p.timed_out(1_000 + (limit_ms - 1) * HZ / 1000, HZ));
     assert!(
-        !p.timed_out(i64::MAX / 2, hz),
-        "BUG 2472: unissued accepted head is invisible to the in-driver watchdog"
+        p.timed_out(1_000 + limit_ms * HZ / 1000, HZ),
+        "H2: watchdog fires for the unissued head"
     );
 
-    // Issued but unfinished (fence 49): times out after limit_ms.
+    // Issued but unfinished (fence 49): still times out after limit_ms.
     let mut t2 = Tracking::new();
     for f in 1..=48u32 {
         let mut r = SubmissionRecord::new(f, f, CH_HANDLE, true);
@@ -409,24 +541,52 @@ fn watchdog_fires_only_with_issue_sample() {
     assert_eq!((p2.submitted, p2.processed), (49, 48));
     assert_eq!(p2.issue_ticks, Some(2_000));
     let limit_ms = i64::from(p2.limit_ms);
-    assert!(!p2.timed_out(2_000 + (limit_ms - 1) * hz / 1000, hz));
+    assert!(!p2.timed_out(2_000 + (limit_ms - 1) * HZ / 1000, HZ));
     assert!(
-        p2.timed_out(2_000 + limit_ms * hz / 1000, hz),
+        p2.timed_out(2_000 + limit_ms * HZ / 1000, HZ),
         "VidSchiCheckHwProgress fires on the issued fence 49"
     );
-    // Engine status bit (dxgk.rs:2705-2712) reports "responsive" until timeout.
-    assert_eq!(p2.status(0, 2_000, hz) & 1, 1);
-    assert_eq!(p2.status(0, 2_000 + limit_ms * hz / 1000, hz) & 1, 0);
+    // Engine status bit reports "responsive" until timeout.
+    assert_eq!(p2.status(0, 2_000, HZ) & 1, 1);
+    assert_eq!(p2.status(0, 2_000 + limit_ms * HZ / 1000, HZ) & 1, 0);
+}
+
+/// [V] H2 regression: a rejected head retires without advancing the
+/// processed cursor (a fence gap by design), so the old sequence-indexed
+/// progress lookup would keep reading the stale slot. The front-based
+/// snapshot must follow the live head behind it.
+#[test]
+fn progress_snapshots_the_live_front_not_a_retired_slot() {
+    let mut t = Tracking::new();
+    let mut r1 = SubmissionRecord::new(1, 48, CH_HANDLE, true);
+    r1.enqueue_ticks = 100;
+    let tk1 = t.accept(r1).unwrap();
+    t.record(tk1).unwrap().check_channel(false, true);
+    t.retire(|_| false);
+    assert_eq!(t.cursors().processed, 0, "rejected head leaves a fence gap");
+    // The live head behind the retired slot is what the watchdog must see.
+    let mut r2 = SubmissionRecord::new(2, 49, CH_HANDLE, true);
+    r2.enqueue_ticks = 200;
+    let tk2 = t.accept(r2).unwrap();
+    assert!(t.begin_issue(tk2, CH_HANDLE, 300));
+    t.end_issue(tk2, false);
+    let p = t.progress();
+    assert_eq!((p.submitted, p.processed), (2, 0));
+    assert_eq!(
+        p.issue_ticks,
+        Some(300),
+        "live front record, not the retired sequence slot"
+    );
 }
 
 /// [V] Reset escalation path (the 0x116): when the accepted paging fence 49
-/// was issued but never finished, `unresolved_dma()` is true and
-/// `dxgk_ddi_reset_from_timeout` (dxgk.rs:6750) returns STATUS_UNSUCCESSFUL
-/// BEFORE reconciling the shared queue — the head stays stale, Windows
-/// escalates to adapter reset, and per HANDOFF.md "a failed adapter reset can
-/// trigger a Windows bugcheck" (the 116h, arg4 = 0xd global history limit).
+/// was issued but never finished, `unresolved_dma()` is true and the reset
+/// still reports UNSUCCESSFUL — but H1 FIXED: the shared FIFO is reconciled
+/// BEFORE that bail-out, so the head no longer stays stale and the slots
+/// behind the stuck work are disposed (their never-issued records
+/// reconciled) even though the reset fails.
 #[test]
-fn reset_from_timeout_fails_with_unresolved_dma_and_stale_head() {
+fn reset_reconciles_fifo_before_unresolved_dma_bail() {
     let mut sim = AdapterSim::new();
     let (node, eng) = (2, 0);
     for f in 1..=48u32 {
@@ -447,28 +607,32 @@ fn reset_from_timeout_fails_with_unresolved_dma_and_stale_head() {
 
     // Later node traffic queued behind the stuck work, then the reset.
     sim.gsp_lock_available = false;
-    sim.submit_virtual(node, eng, 50, 0, CH_HANDLE, true, CH_HANDLE, true)
+    let tk50 = sim
+        .submit_virtual(node, eng, 50, 0, CH_HANDLE, true, CH_HANDLE, true)
         .unwrap();
-    let head_before = sim.head;
-    let tail_before = sim.tail;
+    assert_eq!((sim.head, sim.tail), (1, 2));
+    // H1 FIXED: the reset reconciles the FIFO BEFORE the unresolved-DMA
+    // bail-out — the stale head and the undisposed slot are gone even
+    // though the reset still reports UNSUCCESSFUL for the live DMA.
     assert_eq!(sim.reset_from_timeout(), Err(0xC000_0001));
-    assert_eq!(
-        (sim.head, sim.tail),
-        (head_before, tail_before),
-        "BUG 2472: UNSUCCESSFUL reset leaves the stale head, slots undisposed"
-    );
+    assert_eq!(sim.head, sim.tail, "FIFO reconciled before the bail-out");
+    assert_eq!(sim.lanes[i].queued, 0);
+    let r50 = sim.lanes[i].tracking.record(tk50).unwrap();
+    assert_eq!(r50.flags & scheduler::REJECTED, scheduler::REJECTED);
+    assert!(r50.withdrawn, "never-issued record reconciled away");
+    // The issued-but-unfinished fence 49 record is left for the DMA path.
     assert!(sim.lanes[i].tracking.unresolved_dma());
 }
 
-/// [V] Even when the reset "succeeds" (no unresolved DMA), the production
-/// path sets `lane.submitted = issued_fence` (dxgk.rs:6760) while
-/// `lane.completed` keeps its old value, so `preempt_ready` stays false and
-/// the NEXT preemption wait blocks again — a stale head/fence persisting
-/// across the reset, blocking later nodes (HANDOFF 2472 postmortem: "A
-/// missing channel or stale head can persist across resets and block later
-/// nodes").
+/// [V] Even when the reset succeeds (no unresolved DMA), H3 FIXED: both
+/// lane counters now come from the same post-reset observation —
+/// `lane.submitted` is no longer overwritten with `issued_fence` (49)
+/// while `completed` keeps its old value (48) — so the lane is drained and
+/// the NEXT preemption wait confirms instead of blocking forever (HANDOFF
+/// 2472 postmortem: "A missing channel or stale head can persist across
+/// resets and block later nodes").
 #[test]
-fn successful_reset_leaves_lane_undrained_for_next_preemption() {
+fn successful_reset_reconciles_lane_counters() {
     let mut sim = AdapterSim::new();
     let (node, eng) = (2, 0);
     for f in 1..=48u32 {
@@ -476,9 +640,9 @@ fn successful_reset_leaves_lane_undrained_for_next_preemption() {
             .unwrap();
     }
     // Accepted paging fence 49, issued on the channel-less path
-    // (dxgk.rs:6114 `!need_channel` -> issue_record(..., 0)): issued_fence
-    // becomes 49, but unresolved_dma() stays false because channel == 0,
-    // so reset_from_timeout proceeds.
+    // (`!need_channel` -> issue_record(..., 0)): issued_fence becomes 49,
+    // but unresolved_dma() stays false because channel == 0, so the reset
+    // proceeds.
     sim.gsp_lock_available = false;
     let tk49 = sim
         .submit_virtual(node, eng, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true)
@@ -488,16 +652,25 @@ fn successful_reset_leaves_lane_undrained_for_next_preemption() {
     sim.lanes[i].tracking.end_issue(tk49, false);
     assert_eq!(sim.lanes[i].tracking.cursors().issued_fence, 49);
     assert!(!sim.lanes[i].tracking.unresolved_dma());
-    assert!(sim.reset_from_timeout().is_ok());
+    // H1+H3 FIXED: the reset consumes the FIFO slot first, then reconciles
+    // both counters from the same post-reset observation.
+    assert_eq!(sim.reset_from_timeout(), Ok(()));
     assert_eq!(sim.head, sim.tail);
+    assert_eq!(
+        (sim.lanes[i].submitted, sim.lanes[i].completed),
+        (48, 48),
+        "no artificial progress to issued_fence 49"
+    );
+    assert!(preempt_ready(
+        sim.lanes[i].submitted,
+        sim.lanes[i].completed,
+        false
+    ));
+    // The tracking cursor records the software abort, not a GPU completion.
     assert_eq!(sim.lanes[i].tracking.cursors().processed, 49);
-    // ... but lane.submitted was overwritten with issued_fence (49) while
-    // completed stayed 48: the lane is still not drained.
-    assert_eq!((sim.lanes[i].submitted, sim.lanes[i].completed), (49, 48));
-    assert!(!preempt_ready(sim.lanes[i].submitted, sim.lanes[i].completed, false));
-    // A subsequent preemption request can never be confirmed.
+    // The next preemption confirms instead of blocking forever.
     sim.lanes[i].preemption.request(7);
-    assert_eq!(sim.wait_for_preemption(node, eng, 100), None);
+    assert_eq!(sim.wait_for_preemption(node, eng, 100), Some(7));
 }
 
 /// [V] Bug 2472 H3 FIXED: `Preemption::reset_engine`
@@ -537,23 +710,119 @@ fn reset_engine_keeps_request_visible_without_artificial_acknowledgement() {
     assert_eq!(p.acknowledged(), 7);
 }
 
-/// [V] Missing progress snapshot: `dxgk_ddi_collect_dbg_info` (dxgk.rs:6830)
-/// writes only the 28-byte NVCD header (`diagnostic_header`, length and
-/// checksum left zero) and returns UNSUCCESSFUL; the TDR driver-specific
-/// section therefore contains NO progress records (parity.md §8:2213: "only
-/// 20 nonzero-prefix bytes ... no progress records"). The postmortem could
-/// not tell which request reached the card.
+/// [V] H3 regression for the deferred-request shape: a request deferred on
+/// the adapter FIFO is invisible until its slot is consumed; the reset
+/// reconciles that slot away, so `reset_engine` makes the request
+/// observable WITHOUT acknowledging it, and the stale queue ticket can no
+/// longer activate it.
 #[test]
-fn collect_dbg_info_emits_header_but_no_progress_snapshot() {
-    begin_diagnostic_collection(1234);
-    let header = diagnostic_header(0x4000).expect("capacity >= 0x20");
-    assert_eq!(&header[..4], b"NVCD");
+fn reset_makes_deferred_request_observable_without_acknowledging() {
+    let p = Preemption::new(0);
+    let ticket = p.defer(PREEMPT_ID_6);
     assert_eq!(
-        &header[20..28],
-        &[0u8; 8],
-        "BUG 2472: no progress snapshot, zero length/checksum"
+        p.ready(Observation::Synchronized),
+        None,
+        "deferred request is not yet observable"
     );
-    // Meanwhile the adapter really does have unreported progress:
+    p.reset_engine();
+    assert!(
+        !p.activate(ticket),
+        "stale queue ticket cannot activate after the reset"
+    );
+    assert_eq!(
+        p.ready(Observation::Synchronized),
+        Some(PREEMPT_ID_6),
+        "request observable once its queue slot was reconciled away"
+    );
+    assert_eq!(p.acknowledged(), 0, "reset records no artificial progress");
+    assert_eq!(
+        p.confirm(Observation::Synchronized, PREEMPT_ID_6, true, 0, None),
+        Some(scheduler::Preempted {
+            preemption: PREEMPT_ID_6,
+            completed: 0
+        })
+    );
+}
+
+/// [V] H1 regression: every dispatch-failure shape consumes the head and
+/// rejects the never-issued record (GSP lock unavailable, missing channel,
+/// group not ready); only teardown (Dispatch::Wait) may still leave the
+/// queue with its consumer. The healthy path still issues normally.
+#[test]
+fn every_dispatch_failure_consumes_the_head() {
+    for (lock, chan_missing, group_bad) in
+        [(false, false, false), (true, true, false), (true, false, true)]
+    {
+        let mut sim = AdapterSim::new();
+        sim.gsp_lock_available = lock;
+        sim.channel_missing = chan_missing;
+        sim.group_not_ready = group_bad;
+        let ticket = sim
+            .submit_virtual(0, 0, 1, 0, CH_HANDLE, true, CH_HANDLE, true)
+            .unwrap();
+        assert!(sim.service_deferred());
+        assert_eq!(
+            (sim.head, sim.tail),
+            (1, 1),
+            "head consumed (lock={lock} chan_missing={chan_missing} group_bad={group_bad})"
+        );
+        let i = gp_lane(0, 0).unwrap();
+        assert_eq!(sim.lanes[i].queued, 0);
+        match sim.lanes[i].tracking.record(ticket) {
+            Some(r) => assert_eq!(
+                r.flags & scheduler::REJECTED,
+                scheduler::REJECTED,
+                "record rejected (lock={lock} chan_missing={chan_missing} group_bad={group_bad})"
+            ),
+            // Already retired by the GSP-gated retire loop (lock available).
+            None => assert!(lock),
+        }
+    }
+    // Teardown (hw_exec gone) is the only path that still waits.
+    let mut sim = AdapterSim::new();
+    sim.hw_present = false;
+    let ticket = sim
+        .submit_virtual(0, 0, 1, 0, CH_HANDLE, true, CH_HANDLE, true)
+        .unwrap();
+    assert!(sim.service_deferred());
+    assert_eq!(
+        (sim.head, sim.tail),
+        (0, 1),
+        "teardown leaves the queue with its consumer"
+    );
+    let i = gp_lane(0, 0).unwrap();
+    assert_eq!(sim.lanes[i].queued, 1);
+    assert_eq!(
+        sim.lanes[i].tracking.record(ticket).unwrap().flags & scheduler::REJECTED,
+        0,
+        "teardown does not reject the record"
+    );
+    // Healthy control: the submission is issued, not rejected.
+    let mut sim = AdapterSim::new();
+    let ticket = sim
+        .submit_virtual(0, 0, 1, 0, CH_HANDLE, true, CH_HANDLE, true)
+        .unwrap();
+    assert!(sim.service_deferred());
+    assert_eq!((sim.head, sim.tail), (1, 1));
+    let i = gp_lane(0, 0).unwrap();
+    let r = sim.lanes[i].tracking.record(ticket).unwrap();
+    assert!(r.issued);
+    assert_eq!(r.flags & scheduler::REJECTED, 0);
+}
+
+/// [V] Diagnostics, bug 2472 H2 FIXED: the TDR driver-specific section now
+/// carries real per-node progress records after the 28-byte NVCD header —
+/// sent/completed/processed plus the head state and its issue (or enqueue)
+/// tick — with the header length and checksum finalized. Previously the
+/// port wrote only the header with zero length/checksum and returned
+/// UNSUCCESSFUL (parity.md §8:2213: "only 20 nonzero-prefix bytes ... no
+/// progress records"), so the postmortem could not tell which request
+/// reached the card. The record layout is the clean-room port format; the
+/// stock body is still under REA.
+#[test]
+fn collect_dbg_info_emits_progress_records() {
+    begin_diagnostic_collection(1234);
+    // The adapter really has unreported progress (49/48/48 shape) ...
     let mut t = Tracking::new();
     for f in 1..=48u32 {
         let mut r = SubmissionRecord::new(f, f, CH_HANDLE, true);
@@ -565,53 +834,118 @@ fn collect_dbg_info_emits_header_but_no_progress_snapshot() {
     t.retire(|_| true);
     let mut r = SubmissionRecord::new(49, FENCE_49, COLLECTOR_CTX, true);
     r.flags = FLAGS_PAGING;
+    r.enqueue_ticks = 42;
     let tk = t.accept(r).unwrap();
     t.begin_issue(tk, CH_HANDLE, 42);
     t.end_issue(tk, false);
     let p = t.progress();
     assert_eq!((p.submitted, p.processed), (49, 48));
-    // The diagnostic body the stock driver fills (sent/completed/processed
-    // per node) is absent: zero records emitted by the port.
-    let progress_records_emitted: usize = 0;
-    assert_ne!(p.submitted, p.processed);
-    assert_eq!(progress_records_emitted, 0);
+    // ... and the port now serializes it into the TDR section.
+    let mut block = [0u8; 28 + recovery::PROGRESS_RECORD_SIZE];
+    let header = diagnostic_header(block.len()).expect("capacity >= 0x20");
+    block[..28].copy_from_slice(&header);
+    let front = t.front().unwrap();
+    let rec = recovery::NodeProgress {
+        node: 2,
+        engine: 0,
+        submitted: 49,
+        completed: 48,
+        processed: p.processed,
+        head_state: recovery::HEAD_PRESENT | recovery::HEAD_ISSUED | recovery::HEAD_CHANNEL,
+        head_ticks: front.issue_ticks,
+    };
+    assert!(recovery::write_progress_record(&mut block[28..], &rec));
+    // A truncated record is refused rather than partially written.
+    let mut short = [0u8; recovery::PROGRESS_RECORD_SIZE - 1];
+    assert!(!recovery::write_progress_record(&mut short, &rec));
+    assert_eq!(short, [0u8; recovery::PROGRESS_RECORD_SIZE - 1]);
+    // Finalize the header: total length and body checksum (both were zero
+    // in the 2472 dumps).
+    let checksum = recovery::diagnostic_checksum(&block[28..]);
+    let total = block.len() as u32;
+    block[recovery::LENGTH_OFFSET..recovery::LENGTH_OFFSET + 4]
+        .copy_from_slice(&total.to_le_bytes());
+    block[recovery::CHECKSUM_OFFSET..recovery::CHECKSUM_OFFSET + 4]
+        .copy_from_slice(&checksum.to_le_bytes());
+    assert_eq!(&block[..4], b"NVCD");
+    assert_ne!(&block[20..28], &[0u8; 8], "length/checksum finalized");
+    assert_eq!(
+        u32::from_le_bytes(block[recovery::LENGTH_OFFSET..recovery::LENGTH_OFFSET + 4]
+            .try_into()
+            .unwrap()),
+        (28 + recovery::PROGRESS_RECORD_SIZE) as u32
+    );
+    assert_eq!(checksum, recovery::diagnostic_checksum(&block[28..]));
+    assert_ne!(checksum, 0);
+    // The record round-trips: node, sent/completed/processed, head state.
+    let body = &block[28..];
+    assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 2, "node");
+    assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 49, "sent");
+    assert_eq!(
+        u32::from_le_bytes(body[12..16].try_into().unwrap()),
+        48,
+        "completed"
+    );
+    assert_eq!(
+        u32::from_le_bytes(body[16..20].try_into().unwrap()),
+        48,
+        "processed"
+    );
+    assert_ne!(
+        u32::from_le_bytes(body[20..24].try_into().unwrap()) & recovery::HEAD_PRESENT,
+        0,
+        "head state present"
+    );
+    assert_eq!(
+        u64::from_le_bytes(body[24..32].try_into().unwrap()),
+        42,
+        "head issue tick"
+    );
 }
 
-/// [V] Full 2472 sequence in one pass: shared queue + per-node tracking +
-/// deferred preemption + 84-byte paging acceptance + watchdog + reset,
-/// asserting the exact dump counters at each step.
+/// [V] Full 2472 sequence in one pass with the fixes landed: shared queue +
+/// per-node tracking + deferred preemption + 84-byte paging acceptance +
+/// watchdog + reset + diagnostics, asserting the exact dump counters at
+/// each step and the fixed outcome of every previously-buggy step.
 #[test]
-fn full_2472_sequence_repro() {
+fn full_2472_sequence_fixed() {
     let mut sim = AdapterSim::new();
+    sim.now_ticks = 1_000;
 
-    // --- First 141h: node 0, one submission, 1/0/0, preemption wait stuck.
+    // --- First 141h shape: node 0, one submission, 1/0/0, preemption wait.
     sim.gsp_lock_available = false; // suspended-device switch: GSP owner busy
-    sim.submit_virtual(0, 0, 1, 0, CH_HANDLE, true, CH_HANDLE, true);
+    sim.submit_virtual(0, 0, 1, 0, CH_HANDLE, true, CH_HANDLE, true)
+        .unwrap();
     let n0 = gp_lane(0, 0).unwrap();
     assert_eq!(
         (
-            sim.lanes[n0].tracking.cursors().submitted,
+            sim.lanes[n0].submitted,
             sim.lanes[n0].completed,
             sim.lanes[n0].tracking.cursors().processed
         ),
         (1, 0, 0)
     );
     sim.lanes[n0].preemption.request(PREEMPT_ID_6);
-    assert_eq!(
-        sim.wait_for_preemption(0, 0, 100),
-        None,
-        "dump 1: VidSchiSwitchFromSuspendedDevices waits for preemption"
-    );
+    // H1: the head is consumed; the wait is still bounded by the fence gap ...
+    assert!(sim.service_deferred());
+    assert_eq!((sim.head, sim.tail), (1, 1));
+    assert_eq!(sim.wait_for_preemption(0, 0, 100), None);
+    // H2: ... and the watchdog sees the accepted-but-unissued head.
+    let p0 = sim.lanes[n0].tracking.progress();
+    assert_eq!(p0.issue_ticks, Some(1_000));
+    assert!(p0.timed_out(1_000 + 2_000 * HZ / 1000, HZ));
 
-    // --- Second 141h: node 2, 48 completed, then the 84-byte paging sub.
+    // --- Second 141h shape: node 2, 48 completed, then fence 49 paging.
     for f in 1..=48u32 {
-        sim.submit_virtual(2, 0, f, 0, CH_HANDLE, true, CH_HANDLE, false);
+        sim.submit_virtual(2, 0, f, 0, CH_HANDLE, true, CH_HANDLE, false)
+            .unwrap();
     }
-    sim.submit_virtual(2, 0, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true);
+    sim.submit_virtual(2, 0, FENCE_49, FLAGS_PAGING, COLLECTOR_CTX, true, CH_HANDLE, true)
+        .unwrap();
     let n2 = gp_lane(2, 0).unwrap();
     assert_eq!(
         (
-            sim.lanes[n2].tracking.cursors().submitted,
+            sim.lanes[n2].submitted,
             sim.lanes[n2].completed,
             sim.lanes[n2].tracking.cursors().processed
         ),
@@ -625,24 +959,55 @@ fn full_2472_sequence_repro() {
     sim.service_deferred();
     assert!(sim.lanes[n2].tracking.unresolved_dma());
     let p = sim.lanes[n2].tracking.progress();
-    assert!(p.timed_out(2_000 + i64::from(p.limit_ms) * 10_000_000 / 1000, 10_000_000));
-    // Reset attempt -> UNSUCCESSFUL with stale head -> adapter escalation.
-    sim.gsp_lock_available = false;
-    sim.submit_virtual(2, 0, 50, 0, CH_HANDLE, true, CH_HANDLE, true);
-    let head_before = sim.head;
-    assert_eq!(sim.reset_from_timeout(), Err(0xC000_0001));
-    assert_eq!(sim.head, head_before, "stale head survives the failed reset");
+    assert!(p.timed_out(2_000 + i64::from(p.limit_ms) * HZ / 1000, HZ));
 
-    // --- Diagnostics: no progress snapshot in the TDR section.
-    let header = diagnostic_header(0x4000).unwrap();
-    assert_eq!(&header[20..28], &[0u8; 8]);
+    // --- Diagnostics: the TDR section now carries the progress record.
+    let mut block = [0u8; 28 + recovery::PROGRESS_RECORD_SIZE];
+    let header = diagnostic_header(block.len()).unwrap();
+    block[..28].copy_from_slice(&header);
+    let front = sim.lanes[n2].tracking.front().unwrap();
+    let rec = recovery::NodeProgress {
+        node: 2,
+        engine: 0,
+        submitted: sim.lanes[n2].submitted,
+        completed: sim.lanes[n2].completed,
+        processed: sim.lanes[n2].tracking.cursors().processed,
+        head_state: recovery::HEAD_PRESENT | recovery::HEAD_ISSUED | recovery::HEAD_CHANNEL,
+        head_ticks: front.issue_ticks,
+    };
+    assert!(recovery::write_progress_record(&mut block[28..], &rec));
+    let checksum = recovery::diagnostic_checksum(&block[28..]);
+    let total = block.len() as u32;
+    block[recovery::LENGTH_OFFSET..recovery::LENGTH_OFFSET + 4]
+        .copy_from_slice(&total.to_le_bytes());
+    block[recovery::CHECKSUM_OFFSET..recovery::CHECKSUM_OFFSET + 4]
+        .copy_from_slice(&checksum.to_le_bytes());
+    assert_eq!(&block[..4], b"NVCD");
+    assert_ne!(&block[20..28], &[0u8; 8], "length/checksum finalized");
+    assert_eq!(u32::from_le_bytes(block[36..40].try_into().unwrap()), 49, "sent");
+    assert_eq!(
+        u32::from_le_bytes(block[40..44].try_into().unwrap()),
+        48,
+        "completed"
+    );
+
+    // --- Reset attempt with more traffic behind: H1 reconciles the FIFO
+    // before the unresolved-DMA bail-out.
+    sim.gsp_lock_available = false;
+    sim.submit_virtual(2, 0, 50, 0, CH_HANDLE, true, CH_HANDLE, true)
+        .unwrap();
+    assert_eq!(sim.reset_from_timeout(), Err(0xC000_0001));
+    assert_eq!(sim.head, sim.tail, "FIFO reconciled before the bail-out");
+    assert!(sim.lanes[n2].tracking.unresolved_dma());
 }
 
-/// [V] The synchronized reset worker (140e36d00 / 140e37340 selected by
-/// capability bit 0x2d, parity.md §8:1163-1186) marks the accepted paging
-/// record ABORTED and reports `aborted = fence 49` as LastAbortedFenceId to
-/// Windows even though the DMA never completed — the abort outcome shape the
-/// 2472 reset logs used.
+/// [V] PRESERVED stock shape (not changed by the 2472 fixes): the
+/// synchronized reset worker (140e36d00 / 140e37340 selected by capability
+/// bit 0x2d, parity.md §8:1163-1186) marks the accepted paging record
+/// ABORTED and reports `aborted = fence 49` as LastAbortedFenceId to
+/// Windows even though the DMA never completed — the abort outcome shape
+/// the 2472 reset logs used. LastAbortedFenceId is an abort report, not a
+/// completion; the H3 fix keeps it out of the acknowledged/progress path.
 #[test]
 fn synchronized_reset_marks_paging_record_aborted() {
     let mut t = Tracking::new();
@@ -696,7 +1061,7 @@ fn synchronized_reset_marks_paging_record_aborted() {
             descriptor_flags: 0,
         },
         &mut out2,
-        |_| {}
+        |_| {},
     ));
     assert_eq!(out2.aborted, FENCE_49);
 }

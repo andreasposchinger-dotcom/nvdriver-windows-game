@@ -353,15 +353,32 @@ impl Tracking {
     }
 
     pub fn progress(&self) -> query::Progress {
+        // Bug 2472 (H2): snapshot the FIRST PENDING record (the ring
+        // front), not a sequence-indexed slot. A rejected record retires
+        // without advancing the processed cursor, so the old
+        // sequence-slot lookup could keep reading a stale slot and stay
+        // blind to the live head. An accepted-but-unissued head (no
+        // channel yet) is now visible through its enqueue tick, so
+        // Progress::timed_out fires for it instead of never firing.
+        let front = (self.start != self.end).then(|| &self.records[Self::slot(self.start)]);
         let next = self.state.processed.wrapping_add(1);
-        let r = &self.records[(next % TRACKING_LIMIT) as usize];
-        let present = r.sequence == next && r.context != 0 && r.channel != 0 && !r.withdrawn;
+        let (sample, limit_ms) = match front {
+            Some(r) if r.context != 0 && !r.withdrawn => {
+                let sample = if r.issued || r.channel != 0 {
+                    r.issue_ticks
+                } else {
+                    r.enqueue_ticks
+                };
+                (sample, r.limit_ms)
+            }
+            _ => (0, self.records[(next % TRACKING_LIMIT) as usize].limit_ms),
+        };
         query::Progress {
             submitted: self.state.submitted,
             processed: self.state.processed,
-            issue_ticks: present.then_some(r.issue_ticks),
+            issue_ticks: (sample != 0).then_some(sample),
             completion_ticks: self.completion_ticks,
-            limit_ms: r.limit_ms,
+            limit_ms,
         }
     }
 
@@ -760,5 +777,38 @@ mod tests {
         q.clear();
         assert_eq!(q.outstanding(), 0);
         assert!(q.front().is_none());
+    }
+
+    #[test]
+    fn progress_sees_accepted_but_unissued_head_and_the_live_front() {
+        let hz = 10_000_000i64;
+        // Bug 2472 (H2): an accepted-but-unissued head is visible through
+        // its enqueue tick, so the watchdog can fire for it.
+        let mut q = Tracking::new();
+        let mut r = SubmissionRecord::new(1, 49, 7, true);
+        r.enqueue_ticks = 1_000;
+        let ticket = q.accept(r).unwrap();
+        let p = q.progress();
+        assert_eq!((p.submitted, p.processed), (1, 0));
+        assert_eq!(p.issue_ticks, Some(1_000));
+        assert!(!p.timed_out(1_000 + 1_999 * hz / 1000, hz));
+        assert!(p.timed_out(1_000 + 2_000 * hz / 1000, hz));
+        // A rejected head retires without advancing the processed cursor;
+        // the snapshot must follow the live front, not the stale slot the
+        // old sequence-indexed lookup would keep reading.
+        q.record(ticket).unwrap().check_channel(false, true);
+        q.retire(|_| false);
+        assert_eq!(q.cursors().processed, 0);
+        let mut r2 = SubmissionRecord::new(2, 50, 7, true);
+        r2.enqueue_ticks = 200;
+        let ticket2 = q.accept(r2).unwrap();
+        assert!(q.begin_issue(ticket2, 0x1234, 300));
+        q.end_issue(ticket2, false);
+        let p2 = q.progress();
+        assert_eq!((p2.submitted, p2.processed), (2, 0));
+        assert_eq!(p2.issue_ticks, Some(300));
+        // A withdrawn front (reset reconciliation) is not reported as live.
+        q.withdraw(7);
+        assert_eq!(q.progress().issue_ticks, None);
     }
 }

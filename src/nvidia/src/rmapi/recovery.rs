@@ -131,3 +131,136 @@ pub fn diagnostic_header(capacity: usize) -> Option<[u8; 28]> {
     bytes[12..20].copy_from_slice(&0xb09e_f59a_942f_4a24u64.to_be_bytes());
     Some(bytes)
 }
+
+// Bug 2472 (H2): the 2472 TDR sections carried only the 28-byte NVCD
+// header with the length and checksum fields still zero, which hid the
+// failure from the dump. The stock diagnostic body and its finalization
+// are still under REA (docs/parity.md §8, function 2213); the layout
+// below is the clean-room port format: the 28-byte header followed by
+// one fixed-size progress record per node/engine with unreported work.
+
+/// Byte offset of the total block length inside the NVCD header.
+pub const LENGTH_OFFSET: usize = 20;
+/// Byte offset of the body checksum inside the NVCD header.
+pub const CHECKSUM_OFFSET: usize = 24;
+/// Size of one serialized per-node progress record.
+pub const PROGRESS_RECORD_SIZE: usize = 32;
+
+/// Head-state bits for [`NodeProgress::head_state`].
+pub const HEAD_PRESENT: u32 = 1;
+pub const HEAD_ISSUED: u32 = 2;
+pub const HEAD_CHANNEL: u32 = 4;
+pub const HEAD_WITHDRAWN: u32 = 8;
+
+/// One per-node progress sample for the TDR diagnostic block.
+///
+/// `submitted`/`completed` are the lane's fence counters (work sent to
+/// the driver vs. reported complete), `processed` is the scheduler's
+/// retirement cursor, and `head_ticks` is the front record's issue tick
+/// — or its enqueue tick when the head was accepted but never issued,
+/// which is exactly the state the 2472 watchdog could not see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeProgress {
+    pub node: u32,
+    pub engine: u32,
+    pub submitted: u32,
+    pub completed: u32,
+    pub processed: u32,
+    pub head_state: u32,
+    pub head_ticks: u64,
+}
+
+/// Serialize one progress record at the start of `out`.
+///
+/// Returns false when `out` cannot hold a full record; nothing is
+/// written in that case so a truncated record never enters the dump.
+pub fn write_progress_record(out: &mut [u8], rec: &NodeProgress) -> bool {
+    if out.len() < PROGRESS_RECORD_SIZE {
+        return false;
+    }
+    out[0..4].copy_from_slice(&rec.node.to_le_bytes());
+    out[4..8].copy_from_slice(&rec.engine.to_le_bytes());
+    out[8..12].copy_from_slice(&rec.submitted.to_le_bytes());
+    out[12..16].copy_from_slice(&rec.completed.to_le_bytes());
+    out[16..20].copy_from_slice(&rec.processed.to_le_bytes());
+    out[20..24].copy_from_slice(&rec.head_state.to_le_bytes());
+    out[24..32].copy_from_slice(&rec.head_ticks.to_le_bytes());
+    true
+}
+
+/// Port-defined body checksum (clean-room; the stock finalization is
+/// still under REA): the wrapping sum of the body's little-endian u32
+/// words, zero-padded on a partial tail word.
+pub fn diagnostic_checksum(body: &[u8]) -> u32 {
+    body.chunks(4).fold(0u32, |acc, chunk| {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        acc.wrapping_add(u32::from_le_bytes(word))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_capacity_gate_and_layout_are_preserved() {
+        assert!(diagnostic_header(0).is_none());
+        assert!(diagnostic_header(31).is_none());
+        let h = diagnostic_header(32).unwrap();
+        assert_eq!(&h[..4], b"NVCD");
+        assert_eq!(&h[LENGTH_OFFSET..CHECKSUM_OFFSET], &[0u8; 4]);
+        assert_eq!(&h[CHECKSUM_OFFSET..28], &[0u8; 4]);
+    }
+
+    #[test]
+    fn progress_record_round_trips_and_refuses_truncation() {
+        let rec = NodeProgress {
+            node: 2,
+            engine: 0,
+            submitted: 49,
+            completed: 48,
+            processed: 48,
+            head_state: HEAD_PRESENT | HEAD_ISSUED | HEAD_CHANNEL,
+            head_ticks: 0x1122_3344_5566_7788,
+        };
+        let mut short = [0u8; PROGRESS_RECORD_SIZE - 1];
+        assert!(!write_progress_record(&mut short, &rec));
+        assert_eq!(short, [0u8; PROGRESS_RECORD_SIZE - 1]);
+        let mut out = [0u8; PROGRESS_RECORD_SIZE];
+        assert!(write_progress_record(&mut out, &rec));
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(out[8..12].try_into().unwrap()), 49);
+        assert_eq!(u32::from_le_bytes(out[12..16].try_into().unwrap()), 48);
+        assert_eq!(u32::from_le_bytes(out[16..20].try_into().unwrap()), 48);
+        assert_eq!(
+            u32::from_le_bytes(out[20..24].try_into().unwrap()),
+            HEAD_PRESENT | HEAD_ISSUED | HEAD_CHANNEL
+        );
+        assert_eq!(
+            u64::from_le_bytes(out[24..32].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+    }
+
+    #[test]
+    fn checksum_is_wrapping_and_zero_for_empty_body() {
+        assert_eq!(diagnostic_checksum(&[]), 0);
+        assert_eq!(diagnostic_checksum(&[1, 0, 0, 0]), 1);
+        // Partial tail word is zero-padded.
+        assert_eq!(diagnostic_checksum(&[0xff, 0xff]), 0xffff);
+        // Wrapping sum of the 2472-shape record body.
+        let rec = NodeProgress {
+            node: 2,
+            engine: 0,
+            submitted: 49,
+            completed: 48,
+            processed: 48,
+            head_state: HEAD_PRESENT | HEAD_ISSUED | HEAD_CHANNEL,
+            head_ticks: 2_000,
+        };
+        let mut out = [0u8; PROGRESS_RECORD_SIZE];
+        assert!(write_progress_record(&mut out, &rec));
+        assert_eq!(diagnostic_checksum(&out), 2 + 49 + 48 + 48 + 7 + 2_000);
+    }
+}
