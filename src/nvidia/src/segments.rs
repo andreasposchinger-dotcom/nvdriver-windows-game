@@ -195,3 +195,518 @@ impl Placement {
             || (allowed & LOCAL_MASK != 0 && local != 0 && size <= local)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_private() -> [u8; 0x24a] {
+        let mut private = [0u8; 0x24a];
+        let word = |private: &mut [u8], i: usize, v: u32| {
+            private[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        word(&mut private, 0, nv_win_abi::wddm::NVL_ESC_SIGNATURE);
+        word(&mut private, 4, 1 << 16);
+        word(&mut private, 8, 0x24a);
+        word(&mut private, 12, 1);
+        private
+    }
+
+    fn set_word(private: &mut [u8], i: usize, v: u32) {
+        private[i..i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn segment_constants_are_one_based_ids_with_matching_masks() {
+        assert_eq!(COUNT, 2);
+        assert_eq!(APERTURE, 1);
+        assert_eq!(LOCAL, 2);
+        assert_eq!(APERTURE_MASK, 1);
+        assert_eq!(LOCAL_MASK, 2);
+    }
+
+    #[test]
+    fn gmmu_aperture_maps_only_local_to_video() {
+        assert_eq!(gmmu_aperture(LOCAL), Aperture::Video);
+        assert_eq!(gmmu_aperture(APERTURE), Aperture::SystemCoherent);
+        assert_eq!(gmmu_aperture(0), Aperture::SystemCoherent);
+        assert_eq!(gmmu_aperture(u32::MAX), Aperture::SystemCoherent);
+    }
+
+    #[test]
+    fn local_bytes_clamps_below_one_mib_and_above_thirty_gib() {
+        assert_eq!(local_bytes(0), 0x1000_0000);
+        assert_eq!(local_bytes((1 << 20) - 1), 0x1000_0000);
+        assert_eq!(local_bytes(1 << 20), 1 << 20);
+        assert_eq!(local_bytes(8 << 30), 8 << 30);
+        assert_eq!(local_bytes((30 << 30) - 1), (30 << 30) - 1);
+        assert_eq!(local_bytes(30 << 30), 30 << 30);
+        assert_eq!(local_bytes(u64::MAX), 30 << 30);
+    }
+
+    #[test]
+    fn aperture_bytes_uses_measured_or_eight_gib_default() {
+        assert_eq!(aperture_bytes(None), 8 << 30);
+        assert_eq!(aperture_bytes(Some(0)), 0);
+        assert_eq!(aperture_bytes(Some(4 << 30)), 4 << 30);
+        assert_eq!(aperture_bytes(Some(u64::MAX)), u64::MAX);
+    }
+
+    #[test]
+    fn decode_rejects_wrong_length() {
+        assert!(Selectors::decode(&[0u8; 0x249]).is_none());
+        assert!(Selectors::decode(&[0u8; 0x24b]).is_none());
+        assert!(Selectors::decode(&[]).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_bad_header_fields() {
+        let mut private = valid_private();
+        set_word(&mut private, 0, 0);
+        assert!(Selectors::decode(&private).is_none());
+
+        let mut private = valid_private();
+        set_word(&mut private, 4, 2 << 16);
+        assert!(Selectors::decode(&private).is_none());
+
+        let mut private = valid_private();
+        set_word(&mut private, 8, 0x248);
+        assert!(Selectors::decode(&private).is_none());
+
+        let mut private = valid_private();
+        set_word(&mut private, 12, 0);
+        assert!(Selectors::decode(&private).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_invalid_selector_bits() {
+        let mut private = valid_private();
+        set_word(&mut private, 0x72, 0x10);
+        assert!(Selectors::decode(&private).is_none());
+
+        let mut private = valid_private();
+        set_word(&mut private, 0x7a, 3);
+        assert!(Selectors::decode(&private).is_none());
+
+        let mut private = valid_private();
+        set_word(&mut private, 0x7a, 0);
+        assert!(Selectors::decode(&private).is_none());
+
+        let mut private = valid_private();
+        set_word(&mut private, 0x72, 0x80);
+        set_word(&mut private, 0x20, 0x10000);
+        assert!(Selectors::decode(&private).is_none());
+    }
+
+    #[test]
+    fn decode_accepts_valid_header_and_reads_selectors() {
+        let mut private = valid_private();
+        set_word(&mut private, 0x72, 2);
+        set_word(&mut private, 0x76, 1);
+        set_word(&mut private, 0x7a, 2);
+        let s = Selectors::decode(&private).unwrap();
+        assert_eq!(s.read, 2);
+        assert_eq!(s.write, 1);
+        assert_eq!(s.preferred, 2);
+        assert_eq!(s.explicit, 0);
+    }
+
+    #[test]
+    fn decode_reads_explicit_only_on_type_five() {
+        let mut private = valid_private();
+        set_word(&mut private, 0x7a, 2);
+        private[0x7e] = 7;
+        set_word(&mut private, 0x1e6, 5);
+        assert_eq!(Selectors::decode(&private).unwrap().explicit, 7);
+
+        let mut private = valid_private();
+        set_word(&mut private, 0x7a, 2);
+        private[0x7e] = 7;
+        set_word(&mut private, 0x1e6, 4);
+        assert_eq!(Selectors::decode(&private).unwrap().explicit, 0);
+    }
+
+    #[test]
+    fn decode_allows_bit_seven_without_the_word_20_gate() {
+        let mut private = valid_private();
+        set_word(&mut private, 0x72, 0x80);
+        set_word(&mut private, 0x7a, 2);
+        let s = Selectors::decode(&private).unwrap();
+        assert_eq!(s.read, 0x80);
+    }
+
+    #[test]
+    fn fold_maps_bit_three_to_bit_one_and_enforces_nonzero() {
+        let mut s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 0,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!((s.read, s.write, s.preferred), (2, 2, 2));
+
+        let mut s = Selectors {
+            read: 8,
+            write: 8,
+            preferred: 8,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!((s.read, s.write, s.preferred), (2, 2, 2));
+
+        let mut s = Selectors {
+            read: 0x22,
+            write: 0x22,
+            preferred: 8,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!((s.read, s.write, s.preferred), (0x22, 0x22, 2));
+
+        let mut s = Selectors {
+            read: 1,
+            write: 2,
+            preferred: 0,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!((s.read, s.write, s.preferred), (1, 0, 2));
+    }
+
+    #[test]
+    fn fold_write_is_masked_by_read_before_folding() {
+        let mut s = Selectors {
+            read: 0xa,
+            write: 8,
+            preferred: 2,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!(s.write, 2);
+
+        let mut s = Selectors {
+            read: 2,
+            write: 8,
+            preferred: 2,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!(s.write, 0);
+        assert_eq!(s.read, 2);
+
+        let mut s = Selectors {
+            read: 1,
+            write: 8,
+            preferred: 2,
+            explicit: 0,
+        };
+        s.fold();
+        assert_eq!(s.write, 0);
+        assert_eq!(s.read, 1);
+    }
+
+    #[test]
+    fn force_overwrites_all_direction_selectors() {
+        let mut s = Selectors {
+            read: 1,
+            write: 2,
+            preferred: 8,
+            explicit: 3,
+        };
+        s.force(0x40);
+        assert_eq!((s.read, s.write, s.preferred), (0x40, 0x40, 0x40));
+        assert_eq!(s.explicit, 3);
+    }
+
+    #[test]
+    fn resolve_explicit_id_replaces_both_masks() {
+        let s = Selectors {
+            read: 0xff,
+            write: 0xff,
+            preferred: 0xff,
+            explicit: APERTURE as u8,
+        };
+        let p = s.resolve(false);
+        assert_eq!(p.read, APERTURE_MASK);
+        assert_eq!(p.write, APERTURE_MASK);
+        assert_eq!(p.eviction, APERTURE_MASK);
+
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 0,
+            explicit: LOCAL as u8,
+        };
+        let p = s.resolve(true);
+        assert_eq!(p.read, LOCAL_MASK);
+        assert_eq!(p.write, LOCAL_MASK);
+
+        let s = Selectors {
+            read: 0xff,
+            write: 0xff,
+            preferred: 0xff,
+            explicit: 99,
+        };
+        let p = s.resolve(false);
+        assert_eq!(p.read, 0);
+        assert_eq!(p.write, 0);
+    }
+
+    #[test]
+    fn resolve_maps_selector_bits_to_segment_masks() {
+        let s = Selectors {
+            read: 0x6a,
+            write: 0x6a,
+            preferred: 2,
+            explicit: 0,
+        };
+        let p = s.resolve(false);
+        assert_eq!(p.read, APERTURE_MASK);
+        assert_eq!(p.write, APERTURE_MASK);
+
+        let s = Selectors {
+            read: 1,
+            write: 1,
+            preferred: 1,
+            explicit: 0,
+        };
+        let p = s.resolve(false);
+        assert_eq!(p.read, LOCAL_MASK);
+        assert_eq!(p.write, LOCAL_MASK);
+
+        let s = Selectors {
+            read: 1,
+            write: 1,
+            preferred: 1,
+            explicit: 0,
+        };
+        let p = s.resolve(true);
+        assert_eq!(p.read, 0);
+        assert_eq!(p.write, 0);
+
+        let s = Selectors {
+            read: 0x6b,
+            write: 0x6b,
+            preferred: 2,
+            explicit: 0,
+        };
+        let p = s.resolve(false);
+        assert_eq!(p.read, APERTURE_MASK | LOCAL_MASK);
+        assert_eq!(p.write, APERTURE_MASK | LOCAL_MASK);
+    }
+
+    #[test]
+    fn resolve_always_sets_eviction_to_aperture() {
+        for explicit in [0, 1, 2, 99] {
+            let s = Selectors {
+                read: 0,
+                write: 0,
+                preferred: 0,
+                explicit,
+            };
+            assert_eq!(s.resolve(false).eviction, APERTURE_MASK);
+            assert_eq!(s.resolve(true).eviction, APERTURE_MASK);
+        }
+    }
+
+    #[test]
+    fn pack_emits_preferred_first_at_slot_zero() {
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 2,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(APERTURE_MASK), APERTURE);
+
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 1,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(LOCAL_MASK), LOCAL);
+    }
+
+    #[test]
+    fn pack_skips_ineligible_preferred() {
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 2,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(LOCAL_MASK), 0);
+
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 1,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(APERTURE_MASK), 0);
+    }
+
+    #[test]
+    fn pack_unconditional_selectors_ignore_eligible() {
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 0x20,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(0), APERTURE);
+
+        let s = Selectors {
+            read: 0,
+            write: 0,
+            preferred: 0x40,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(0), APERTURE);
+    }
+
+    #[test]
+    fn pack_promotes_cursor_past_slot_one_after_preferred() {
+        let s = Selectors {
+            read: 2,
+            write: 2,
+            preferred: 2,
+            explicit: 0,
+        };
+        let packed = s.pack(APERTURE_MASK);
+        assert_eq!(packed & 0x3f, APERTURE);
+        assert_eq!((packed >> 6) & 0x3f, 0);
+        assert_eq!((packed >> 12) & 0x3f, 0);
+    }
+
+    #[test]
+    fn pack_rest_excludes_preferred_bits() {
+        let s = Selectors {
+            read: 3,
+            write: 3,
+            preferred: 1,
+            explicit: 0,
+        };
+        let packed = s.pack(LOCAL_MASK | APERTURE_MASK);
+        assert_eq!(packed & 0x3f, LOCAL);
+        assert_eq!((packed >> 6) & 0x3f, 0);
+        assert_eq!((packed >> 12) & 0x3f, APERTURE);
+    }
+
+    #[test]
+    fn pack_local_rest_emits_at_slot_two() {
+        let s = Selectors {
+            read: 3,
+            write: 3,
+            preferred: 2,
+            explicit: 0,
+        };
+        let packed = s.pack(LOCAL_MASK | APERTURE_MASK);
+        assert_eq!(packed & 0x3f, APERTURE);
+        assert_eq!((packed >> 12) & 0x3f, LOCAL);
+    }
+
+    #[test]
+    fn pack_replicates_last_entry_at_bit_24() {
+        let s = Selectors {
+            read: 3,
+            write: 3,
+            preferred: 1,
+            explicit: 0,
+        };
+        let packed = s.pack(LOCAL_MASK | APERTURE_MASK);
+        assert_eq!((packed >> 24) & 31, APERTURE);
+
+        let s = Selectors {
+            read: 3,
+            write: 3,
+            preferred: 2,
+            explicit: 0,
+        };
+        let packed = s.pack(LOCAL_MASK | APERTURE_MASK);
+        assert_eq!((packed >> 24) & 31, LOCAL);
+    }
+
+    #[test]
+    fn pack_replicates_zero_when_slot_one_is_empty() {
+        let s = Selectors {
+            read: 2,
+            write: 2,
+            preferred: 2,
+            explicit: 0,
+        };
+        let packed = s.pack(APERTURE_MASK);
+        assert_eq!((packed >> 24) & 31, 0);
+    }
+
+    #[test]
+    fn pack_ignores_absent_b8_selector() {
+        let s = Selectors {
+            read: 0x80,
+            write: 0x80,
+            preferred: 0,
+            explicit: 0,
+        };
+        assert_eq!(s.pack(APERTURE_MASK | LOCAL_MASK), 0);
+    }
+
+    #[test]
+    fn pack_no_replication_at_cursor_five() {
+        let s = Selectors {
+            read: 0x4b,
+            write: 0x4b,
+            preferred: 8,
+            explicit: 0,
+        };
+        let packed = s.pack(LOCAL_MASK | APERTURE_MASK);
+        assert_eq!(packed & 0x3f, APERTURE);
+        assert_eq!((packed >> 6) & 0x3f, 0);
+        assert_eq!((packed >> 12) & 0x3f, LOCAL);
+        assert_eq!((packed >> 18) & 0x3f, APERTURE);
+        assert_eq!((packed >> 24) & 0x3f, APERTURE);
+    }
+
+    #[test]
+    fn fits_accepts_covering_capacity_on_any_allowed_segment() {
+        let p = Placement {
+            read: APERTURE_MASK,
+            write: 0,
+            preferred: 0,
+            eviction: 0,
+        };
+        assert!(p.fits(4096, 0, 4096));
+        assert!(!p.fits(4097, 0, 4096));
+        assert!(!p.fits(4096, 0, 0));
+        assert!(!p.fits(4096, 4096, 0));
+
+        let p = Placement {
+            read: 0,
+            write: LOCAL_MASK,
+            preferred: 0,
+            eviction: 0,
+        };
+        assert!(p.fits(4096, 4096, 0));
+        assert!(!p.fits(4097, 4096, 0));
+        assert!(!p.fits(4096, 0, 0));
+
+        let p = Placement {
+            read: APERTURE_MASK,
+            write: LOCAL_MASK,
+            preferred: 0,
+            eviction: 0,
+        };
+        assert!(p.fits(4096, 4096, 0));
+        assert!(p.fits(4096, 0, 4096));
+        assert!(!p.fits(4096, 0, 0));
+
+        let p = Placement {
+            read: 0,
+            write: 0,
+            preferred: 0,
+            eviction: 0,
+        };
+        assert!(!p.fits(0, u64::MAX, u64::MAX));
+    }
+}

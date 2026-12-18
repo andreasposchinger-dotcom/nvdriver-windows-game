@@ -969,10 +969,13 @@ fn gr_token_failure(stop: usize) {
             };
             (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
         } else {
-            let t = (0x4000_0000 | (object - g)).to_le_bytes();
+            let t;
             let p = match op {
                 PROMOTE => &[0; 0x230][..],
-                TOKEN => &t[..],
+                TOKEN => {
+                    t = (0x4000_0000 | (object - g)).to_le_bytes();
+                    &t[..]
+                }
                 ENABLE => &[1, 0, 0][..],
                 _ => unreachable!(),
             };
