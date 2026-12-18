@@ -3342,6 +3342,15 @@ pub const DXGK_PRESENT_FLAG_BLT: u32 = 1 << 0;
 pub const DXGK_PRESENT_FLAG_COLOR_FILL: u32 = 1 << 1;
 pub const DXGK_PRESENT_FLAG_FLIP: u32 = 1 << 2;
 pub const DXGK_PRESENT_FLAG_FLIP_WITH_NO_WAIT: u32 = 1 << 3;
+pub const DXGK_PRESENT_FLAG_SRC_COLOR_KEY: u32 = 1 << 4;
+pub const DXGK_PRESENT_FLAG_DST_COLOR_KEY: u32 = 1 << 5;
+pub const DXGK_PRESENT_FLAG_LINEAR_TO_SRGB: u32 = 1 << 6;
+pub const DXGK_PRESENT_FLAG_ROTATE: u32 = 1 << 7;
+pub const DXGK_PRESENT_FLAG_FLIP_STEREO: u32 = 1 << 8;
+pub const DXGK_PRESENT_FLAG_FLIP_STEREO_TEMPORARY_MONO: u32 = 1 << 9;
+pub const DXGK_PRESENT_FLAG_FLIP_STEREO_PREFER_RIGHT: u32 = 1 << 10;
+pub const DXGK_PRESENT_FLAG_BLT_STEREO_USE_RIGHT: u32 = 1 << 11;
+pub const DXGK_PRESENT_FLAG_FLIP_WITH_MULTIPLANE_OVERLAY: u32 = 1 << 12;
 pub const DXGK_PRESENT_FLAG_REDIRECTED_FLIP: u32 = 1 << 13;
 
 /// `DXGKARG_PRESENT` (km d3dkmddi.h). Offsets match the raw reads in
@@ -3539,6 +3548,55 @@ const _: () = assert!(offset_of!(DxgkDisplayInformation, acpi_id) == 0x1c);
 /// Bytes zeroed by the `dxgk.rs:6886` handler `[D]`.
 pub const DXGK_DISPLAY_INFORMATION_ZEROED_BY_PORT: usize = 0x28;
 
+/// `DXGK_ALLOCATIONLIST` (km d3dkmddi.h) — one element of the
+/// `DXGKARG_PRESENT.pAllocationList` array. Layout machine-checked against the
+/// public WDK syntax block on learn.microsoft.com (`ns-d3dkmddi-_dxgk_allocationlist`):
+/// `HANDLE hDeviceSpecificAllocation`; bitfield `WriteOperation:1 | SegmentId:5 |
+/// Reserved:26`; then, for `DXGKDDI_INTERFACE_VERSION >= WDDM2_0`, a union of
+/// `PHYSICAL_ADDRESS PhysicalAddress` / `D3DGPU_VIRTUAL_ADDRESS VirtualAddress`.
+/// Natural x64 alignment places the union at +0x10 (8-byte aligned) `[A]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct DxgkAllocationList {
+    pub h_device_specific_allocation: Handle,
+    /// `WriteOperation` (bit 0) | `SegmentId` (bits 1..=5, mask 0x2E) | `Reserved`.
+    pub flags: u32,
+    pub _pad: u32,
+    /// Union arm (`PhysicalAddress` / `VirtualAddress`, WDDM 2.0+). Valid pre-patch
+    /// information only when `segment_id() != 0` (WDK `DxgkDdiPresent` remarks).
+    pub address: u64,
+}
+const _: () = assert!(size_of::<DxgkAllocationList>() == 0x18);
+const _: () = assert!(offset_of!(DxgkAllocationList, h_device_specific_allocation) == 0x00);
+const _: () = assert!(offset_of!(DxgkAllocationList, flags) == 0x08);
+const _: () = assert!(offset_of!(DxgkAllocationList, address) == 0x10);
+
+impl DxgkAllocationList {
+    /// `WriteOperation` bit (allocation can be written anywhere in the DMA buffer).
+    pub const fn write_operation(self) -> bool {
+        self.flags & 0x1 != 0
+    }
+    /// `SegmentId` bitfield (bits 1..=5). Nonzero => pre-patch info is provided
+    /// for this element (WDK `DxgkDdiPresent` remarks `[A]`).
+    pub const fn segment_id(self) -> u32 {
+        (self.flags & 0x2e) >> 1
+    }
+}
+
+/// Index of the source allocation inside `DXGKARG_PRESENT.pAllocationList`.
+/// `[A]` MicrosoftDocs `DXGKARG_PRESENT` page: the source handle is read from
+/// "`pAllocationList`[`DXGK_PRESENT_SOURCE_INDEX`] (that is, **element 1**)",
+/// the destination from "**element 2**", and "the first element (**element 0**)
+/// is always **NULL**". The `#define` itself lives in the km header, which is
+/// not installed on this host — flagged verify-vs-km-header.
+pub const DXGK_PRESENT_SOURCE_INDEX: usize = 1;
+/// Index of the destination allocation inside `DXGKARG_PRESENT.pAllocationList`
+/// (see `DXGK_PRESENT_SOURCE_INDEX`; verify-vs-km-header).
+pub const DXGK_PRESENT_DESTINATION_INDEX: usize = 2;
+/// Number of leading `DXGK_ALLOCATIONLIST` elements a present arg carries
+/// (element 0 always NULL + source + destination) `[A]`.
+pub const DXGK_PRESENT_ALLOCATION_LIST_ELEMENTS: usize = 3;
+
 #[cfg(test)]
 mod vidpn_tests {
     use super::*;
@@ -3676,7 +3734,50 @@ mod vidpn_tests {
         assert_eq!(DXGK_SET_TIMING_RESULT_CONNECTION_STATUS_CHANGES, 1);
         assert_eq!(DXGKARG_COMMITVIDPN_FLAG_USE_VID_PN_SCALING, 1);
         assert_eq!(DXGK_PRESENT_FLAG_FLIP, 4);
+        assert_eq!(DXGK_PRESENT_FLAG_BLT, 1);
+        assert_eq!(DXGK_PRESENT_FLAG_COLOR_FILL, 2);
+        assert_eq!(DXGK_PRESENT_FLAG_FLIP_WITH_NO_WAIT, 8);
+        assert_eq!(DXGK_PRESENT_FLAG_SRC_COLOR_KEY, 1 << 4);
+        assert_eq!(DXGK_PRESENT_FLAG_DST_COLOR_KEY, 1 << 5);
+        assert_eq!(DXGK_PRESENT_FLAG_LINEAR_TO_SRGB, 1 << 6);
+        assert_eq!(DXGK_PRESENT_FLAG_ROTATE, 1 << 7);
+        assert_eq!(DXGK_PRESENT_FLAG_FLIP_WITH_MULTIPLANE_OVERLAY, 1 << 12);
+        assert_eq!(DXGK_PRESENT_FLAG_REDIRECTED_FLIP, 1 << 13);
+        assert_eq!(DXGK_PRESENT_SOURCE_INDEX, 1);
+        assert_eq!(DXGK_PRESENT_DESTINATION_INDEX, 2);
+        assert_eq!(DXGK_PRESENT_ALLOCATION_LIST_ELEMENTS, 3);
         assert_eq!(DXGK_CONNECTION_CHANGE_TARGET_ID_MASK, 0x00ff_ffff);
         assert_eq!(DXGK_DISPLAYDETECTCONTROL_NON_DESTRUCTIVE_ONLY, 1 << 28);
+    }
+
+    #[test]
+    fn present_allocation_list_layout_matches_wdk_syntax() {
+        // DXGK_ALLOCATIONLIST per the learn.microsoft.com syntax block [A]:
+        // HANDLE @0x00, WriteOperation:1|SegmentId:5|Reserved:26 @0x08,
+        // PhysicalAddress/VirtualAddress union @0x10, size 0x18.
+        assert_eq!(size_of::<DxgkAllocationList>(), 0x18);
+        assert_eq!(
+            offset_of!(DxgkAllocationList, h_device_specific_allocation),
+            0x00
+        );
+        assert_eq!(offset_of!(DxgkAllocationList, flags), 0x08);
+        assert_eq!(offset_of!(DxgkAllocationList, address), 0x10);
+        // Bitfield helpers: WriteOperation bit0, SegmentId bits 1..=5 (mask 0x2E).
+        let e = DxgkAllocationList {
+            h_device_specific_allocation: 0xdea_d00d,
+            flags: 0x1 | (0x15 << 1),
+            _pad: 0,
+            address: 0x1_0000_0000,
+        };
+        assert!(e.write_operation());
+        assert_eq!(e.segment_id(), 0x15);
+        let e2 = DxgkAllocationList {
+            h_device_specific_allocation: 0,
+            flags: 0,
+            _pad: 0,
+            address: 0,
+        };
+        assert!(!e2.write_operation());
+        assert_eq!(e2.segment_id(), 0);
     }
 }
