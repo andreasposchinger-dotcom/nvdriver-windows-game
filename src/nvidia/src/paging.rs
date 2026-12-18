@@ -386,7 +386,15 @@ impl<const N: usize> Batches<N> {
         private_used: u32,
         out: &mut [u64; DESCRIPTORS],
     ) -> Result<usize, Error> {
-        if private_used != 0 && (private_used as usize) != PRIVATE_SIZE {
+        // Bug 2472 (H4): a KMD-built paging buffer always carries its
+        // full private block — DxgkDdiBuildPagingBuffer requires
+        // dma_buffer_private_data_size >= PRIVATE_SIZE and stock
+        // publishes 1190h on the VA path (14190a225, parity.md section
+        // 8). A submission reporting private size 0 for such a buffer is
+        // anomalous (the 2472 WDLOG: 84 bytes at GPUVA 0x400000, fence
+        // 49, private pointer nonnull, private size 0) and is rejected
+        // here, before the record can enter the shared queue.
+        if (private_used as usize) != PRIVATE_SIZE {
             return Err(Error::Invalid);
         }
         // SubmitCommandVirtual carries the slice start, not necessarily
@@ -634,21 +642,36 @@ mod tests {
             batches.append(missing, 0, FILL, 4096, &mut w, &mut p),
             Err(Error::Invalid)
         );
-        assert_eq!(batches.take(missing, 84, 0, &mut gp), Err(Error::Invalid));
+        assert_eq!(
+            batches.take(missing, 84, PRIVATE_SIZE as u32, &mut gp),
+            Err(Error::Invalid)
+        );
         assert_eq!(batches.append(id, 0, FILL, 4096, &mut w, &mut p), Ok(84));
         assert_eq!(batches.take(id, 84, 4, &mut gp), Err(Error::Invalid));
-        assert_eq!(batches.take(id, 80, 0, &mut gp), Err(Error::Invalid));
+        // Bug 2472 (H4): a zero private size is rejected for KMD-built
+        // paging submissions (the 84-byte GPUVA 0x400000 fence-49 shape).
+        assert_eq!(batches.take(id, 84, 0, &mut gp), Err(Error::Invalid));
+        assert_eq!(
+            batches.take(id, 80, PRIVATE_SIZE as u32, &mut gp),
+            Err(Error::Invalid)
+        );
         for other in [
             Identity { context: 3, ..id },
             Identity { base: 4096, ..id },
             Identity { private: 4, ..id },
         ] {
-            assert_eq!(batches.take(other, 84, 0, &mut gp), Err(Error::Invalid));
+            assert_eq!(
+                batches.take(other, 84, PRIVATE_SIZE as u32, &mut gp),
+                Err(Error::Invalid)
+            );
         }
         p.fill(0xcc);
-        assert_eq!(batches.take(id, 84, 0, &mut gp), Ok(1));
+        assert_eq!(batches.take(id, 84, PRIVATE_SIZE as u32, &mut gp), Ok(1));
         assert_eq!(gp[0], id.base | (21 << 42));
-        assert_eq!(batches.take(id, 84, 0, &mut gp), Err(Error::Invalid));
+        assert_eq!(
+            batches.take(id, 84, PRIVATE_SIZE as u32, &mut gp),
+            Err(Error::Invalid)
+        );
     }
 
     #[test]
@@ -673,13 +696,19 @@ mod tests {
             batches.append(other, 0, FILL, 4096, &mut w, &mut p),
             Err(Error::Full)
         );
-        assert_eq!(batches.take(id, 128, 0, &mut gp), Ok(2));
+        assert_eq!(batches.take(id, 128, PRIVATE_SIZE as u32, &mut gp), Ok(2));
         assert_eq!(gp[..2], [id.base | (21 << 42), (id.base + 84) | (11 << 42)]);
         assert_eq!(batches.append(id, 0, FILL, 4096, &mut w, &mut p), Ok(84));
         assert_eq!(batches.append(id, 0, COPY, 4096, &mut w, &mut p), Ok(44));
-        assert_eq!(batches.take(id, 84, 0, &mut gp), Err(Error::Invalid));
+        assert_eq!(
+            batches.take(id, 84, PRIVATE_SIZE as u32, &mut gp),
+            Err(Error::Invalid)
+        );
         batches.discard_context(id.context);
-        assert_eq!(batches.take(id, 44, 0, &mut gp), Err(Error::Invalid));
+        assert_eq!(
+            batches.take(id, 44, PRIVATE_SIZE as u32, &mut gp),
+            Err(Error::Invalid)
+        );
         assert_eq!(batches.append(other, 0, FILL, 4096, &mut w, &mut p), Ok(84));
     }
     #[test]
@@ -701,7 +730,7 @@ mod tests {
             };
             assert_eq!(b.append(id, 0, fill, 0x10000, &mut w, &mut p), Ok(84));
             if submit_first {
-                assert_eq!(b.take(id, 84, 0, &mut gp), Ok(1));
+                assert_eq!(b.take(id, 84, PRIVATE_SIZE as u32, &mut gp), Ok(1));
             }
             let next = Identity {
                 base: id.base + 84,
@@ -712,13 +741,19 @@ mod tests {
                 Ok(84)
             );
             if !submit_first {
-                assert_eq!(b.take(id, 84, 0, &mut gp), Ok(1));
+                assert_eq!(b.take(id, 84, PRIVATE_SIZE as u32, &mut gp), Ok(1));
             }
             assert_eq!(gp[0], id.base | (21 << 42));
-            assert_eq!(b.take(id, 168, 0, &mut gp), Err(Error::Invalid));
-            assert_eq!(b.take(next, 84, 0, &mut gp), Ok(1));
+            assert_eq!(
+                b.take(id, 168, PRIVATE_SIZE as u32, &mut gp),
+                Err(Error::Invalid)
+            );
+            assert_eq!(b.take(next, 84, PRIVATE_SIZE as u32, &mut gp), Ok(1));
             assert_eq!(gp[0], next.base | (21 << 42));
-            assert_eq!(b.take(next, 84, 0, &mut gp), Err(Error::Invalid));
+            assert_eq!(
+                b.take(next, 84, PRIVATE_SIZE as u32, &mut gp),
+                Err(Error::Invalid)
+            );
         }
     }
 
@@ -744,7 +779,10 @@ mod tests {
                 assert_eq!(offset, 4104);
             }
         }
-        assert_eq!(b.take(id, 4096, 0, &mut gp), Err(Error::Invalid));
+        assert_eq!(
+            b.take(id, 4096, PRIVATE_SIZE as u32, &mut gp),
+            Err(Error::Invalid)
+        );
         assert_eq!(
             b.take(
                 Identity {
@@ -752,7 +790,7 @@ mod tests {
                     ..id
                 },
                 8,
-                0,
+                PRIVATE_SIZE as u32,
                 &mut gp
             ),
             Err(Error::Invalid)
@@ -764,12 +802,12 @@ mod tests {
                     ..id
                 },
                 440,
-                0,
+                PRIVATE_SIZE as u32,
                 &mut gp
             ),
             Ok(10)
         );
-        assert_eq!(b.take(id, 4104, 0, &mut gp), Ok(54));
+        assert_eq!(b.take(id, 4104, PRIVATE_SIZE as u32, &mut gp), Ok(54));
         assert_eq!(gp[53], (id.base + 4052) | (11 << 42));
         for i in 0..384 {
             b.append(id, i * 84, FILL, 4096 + i as usize * 84, &mut w, &mut p)
@@ -779,6 +817,6 @@ mod tests {
             b.append(id, 384 * 84, FILL, 4096 + 384 * 84, &mut w, &mut p),
             Err(Error::Full)
         );
-        assert_eq!(b.take(id, 384 * 84, 0, &mut gp), Ok(384));
+        assert_eq!(b.take(id, 384 * 84, PRIVATE_SIZE as u32, &mut gp), Ok(384));
     }
 }

@@ -240,13 +240,16 @@ impl AdapterSim {
 // Tests
 // ---------------------------------------------------------------------------
 
-/// [V] Paging layer: an 84-byte submission at GPUVA 0x400000 with private
-/// size 0 is ACCEPTED by `paging::Batches::take` (the guard
-/// `private_used != 0 && != PRIVATE_SIZE` lets zero through) once a matching
-/// collector batch exists. This is the exact accepted submission from the
-/// second 141h WDLOG record (parity.md §8:2219).
+/// [V] Paging layer, bug 2472 H4 FIXED: the 84-byte submission at GPUVA
+/// 0x400000 with private size 0 — the exact accepted submission from the
+/// second 141h WDLOG record (parity.md §8:2219) — is now REJECTED by
+/// `paging::Batches::take`. A KMD-built paging buffer always carries its
+/// full private block (DxgkDdiBuildPagingBuffer requires
+/// dma_buffer_private_data_size >= PRIVATE_SIZE; stock publishes 1190h
+/// on the VA path at 14190a225), so the anomalous zero-size shape can no
+/// longer enter the shared queue.
 #[test]
-fn paging_84_byte_gpuva_400000_zero_private_size_is_accepted() {
+fn paging_84_byte_gpuva_400000_zero_private_size_is_rejected() {
     // The driver zero-initializes the NonPagedPool adapter context (all-zero
     // Batch denotes no outstanding builds); mirror that here.
     let mut batches: Batches<4> = unsafe { core::mem::zeroed() };
@@ -271,17 +274,27 @@ fn paging_84_byte_gpuva_400000_zero_private_size_is_accepted() {
         cursor += n;
     }
     assert_eq!(cursor as u32, DMA_BYTES_84);
-    // The 2472 submit: dma_buffer_size = 84, dma_buffer_private_data_size = 0.
     let mut out = [0u64; paging::DESCRIPTORS];
-    let n = batches
-        .take(id, DMA_BYTES_84, PRIVATE_SIZE_0, &mut out)
-        .expect("BUG 2472: 84-byte submission with private size 0 is accepted");
-    assert_eq!(n, 3);
-    // A second take of the same range is refused (already submitted) ...
-    assert!(batches.take(id, DMA_BYTES_84, PRIVATE_SIZE_0, &mut out).is_err());
-    // ... and a nonzero private size that is not PRIVATE_SIZE is refused:
-    // the zero size is precisely what slips through the guard.
-    assert!(batches.take(id, 84, 0x40, &mut out).is_err());
+    // The 2472 submit shape: dma_buffer_size = 84, private size 0 → rejected.
+    assert_eq!(
+        batches.take(id, DMA_BYTES_84, PRIVATE_SIZE_0, &mut out),
+        Err(paging::Error::Invalid)
+    );
+    // A nonzero private size that is not PRIVATE_SIZE is still refused ...
+    assert_eq!(
+        batches.take(id, DMA_BYTES_84, 0x40, &mut out),
+        Err(paging::Error::Invalid)
+    );
+    // ... and the healthy shape (full private block) is accepted once.
+    assert_eq!(
+        batches.take(id, DMA_BYTES_84, paging::PRIVATE_SIZE as u32, &mut out),
+        Ok(3)
+    );
+    // A second take of the same range is refused (already submitted).
+    assert_eq!(
+        batches.take(id, DMA_BYTES_84, paging::PRIVATE_SIZE as u32, &mut out),
+        Err(paging::Error::Invalid)
+    );
 }
 
 /// [V] Second 141h, node 2 at sent/completed/processed = 49/48/48: 48 render
@@ -487,27 +500,32 @@ fn successful_reset_leaves_lane_undrained_for_next_preemption() {
     assert_eq!(sim.wait_for_preemption(node, eng, 100), None);
 }
 
-/// [V] `Preemption::reset_engine` (src/nvidia/src/scheduler.rs:140-148, used
-/// by dxgk.rs:6761 and sync_reset_engine dxgk.rs:2757) copies the pending
-/// request ID into `acknowledged` — an aborted fence is recorded as
-/// acknowledged progress even though no GPU semaphore advanced
-/// (parity.md §8:2219 "Under no circumstances treat an aborted fence as GPU
-/// completion"; HANDOFF.md: "the old reset path still writes artificial fence
-/// progress").
+/// [V] Bug 2472 H3 FIXED: `Preemption::reset_engine`
+/// (src/nvidia/src/scheduler.rs, used by dxgk.rs reset paths) no longer
+/// copies the pending request ID into `acknowledged`. The request stays
+/// visible (only the DEFERRED bit is cleared — the reset reconciled the
+/// FIFO slot that would have activated it) and the acknowledged baseline
+/// is untouched, so an aborted preemption is never recorded as GPU
+/// progress ("under no circumstances treat an aborted fence as GPU
+/// completion", parity.md §8:2219) and a later genuine request confirms
+/// against the real baseline.
 #[test]
-fn reset_engine_writes_artificial_fence_progress() {
+fn reset_engine_keeps_request_visible_without_artificial_acknowledgement() {
     let p = Preemption::new(0);
     p.request(PREEMPT_ID_6);
     assert_eq!(p.acknowledged(), 0);
     p.reset_engine();
     assert_eq!(
-        p.acknowledged(),
-        PREEMPT_ID_6,
-        "BUG 2472: aborted preemption 6 recorded as acknowledged without GPU progress"
+        p.pending(),
+        Some(PREEMPT_ID_6),
+        "the request stays visible across the reset"
     );
-    assert_eq!(p.pending(), None);
-    // A later genuine request 7 is confirmed against the artificially
-    // advanced acknowledgement baseline.
+    assert_eq!(
+        p.acknowledged(),
+        0,
+        "no artificial acknowledged progress from the reset"
+    );
+    // A later genuine request confirms against the real baseline.
     p.request(7);
     assert_eq!(
         p.confirm(Observation::Synchronized, 7, true, 48, None),
@@ -516,6 +534,7 @@ fn reset_engine_writes_artificial_fence_progress() {
             completed: 48
         })
     );
+    assert_eq!(p.acknowledged(), 7);
 }
 
 /// [V] Missing progress snapshot: `dxgk_ddi_collect_dbg_info` (dxgk.rs:6830)

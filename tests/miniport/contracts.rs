@@ -1448,8 +1448,9 @@ fn enqueue_paging_fill(
     private: &mut [u8; paging::PRIVATE_SIZE],
     fence: u32,
 ) -> NtStatusRaw {
-    // VFIO 2472 DdiSubmitCommandVirtual WDLOG has the shape below.
-    // The original bytes were absent, so exercise a synthetic GB202 fill.
+    // VFIO 2472 DdiSubmitCommandVirtual WDLOG had this shape with private
+    // size 0; after the H4 fix healthy traffic carries the full private
+    // block and the zero-size shape is rejected (see bug2472.rs).
     let mut words = [0u32; 512];
     let id = paging::Identity {
         context: from_mut(c) as usize,
@@ -1477,7 +1478,9 @@ fn enqueue_paging_fill(
     a.dma_buffer_virtual_address = id.base;
     a.dma_buffer_size = size as u32;
     a.dma_buffer_private_data = private.as_mut_ptr().cast();
-    a.dma_buffer_private_data_size = 0;
+    // Bug 2472 (H4): a KMD-built paging buffer carries its full private
+    // block; the zero-size shape from the 2472 WDLOG is now rejected.
+    a.dma_buffer_private_data_size = paging::PRIVATE_SIZE as u32;
     a.submission_fence_id = fence;
     a.flags = 1;
     a.node_ordinal = c.node_ordinal;
@@ -1631,6 +1634,7 @@ fn queue_pressure_cannot_take_a_paging_batch_or_replace_preemption() {
         a.dma_buffer_virtual_address = 0x400000;
         a.dma_buffer_size = 84;
         a.dma_buffer_private_data = private.as_mut_ptr().cast();
+        a.dma_buffer_private_data_size = paging::PRIVATE_SIZE as u32;
         a.submission_fence_id = 1;
         a.flags = 1;
         assert_eq!(
@@ -2374,7 +2378,7 @@ fn synchronized_engine_reset_does_not_consume_work_on_sync_failure() {
 }
 
 #[test]
-fn idle_engine_reset_acknowledges_without_interrupt_even_without_a_channel() {
+fn idle_engine_reset_keeps_preemption_visible_without_acknowledging_it() {
     with_adapter(|ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
         ctx.access.bind();
@@ -2386,8 +2390,11 @@ fn idle_engine_reset_acknowledges_without_interrupt_even_without_a_channel() {
         let status =
             unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
         assert_eq!((status, arg[2]), (0, 0));
-        assert_eq!(ctx.lanes[0].preemption.pending(), None);
-        assert_eq!(ctx.lanes[0].preemption.acknowledged(), 17);
+        // Bug 2472 (H3): an engine reset is not a preemption interrupt;
+        // the pending request stays visible and the acknowledged
+        // baseline is not advanced artificially.
+        assert_eq!(ctx.lanes[0].preemption.pending(), Some(17));
+        assert_eq!(ctx.lanes[0].preemption.acknowledged(), 0);
         assert_eq!(ctx.lanes[8].preemption.pending(), Some(11));
         assert!(trace.packets.is_empty());
         assert_eq!(trace.dpcs, 0);
@@ -2536,8 +2543,11 @@ fn reset_with_queued_work(whole_adapter: bool) {
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
         assert_eq!(status, 0);
-        assert_eq!(ctx.lanes[i].preemption.pending(), None);
-        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 6);
+        // Bug 2472 (H3): the reset no longer records the pending request
+        // id as acknowledged progress; the request stays visible for the
+        // normal drained-lane confirmation path.
+        assert_eq!(ctx.lanes[i].preemption.pending(), Some(6));
+        assert_eq!(ctx.lanes[i].preemption.acknowledged(), 0);
         assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
         assert_eq!(
             ctx.d3d_q_head.load(Ordering::Acquire),
@@ -2572,7 +2582,7 @@ fn engine_equal_fences_do_not_cancel_the_deferred_record() {
 }
 
 #[test]
-fn adapter_clean_up_discards_deferred_work_and_acknowledges_preemption() {
+fn adapter_clean_up_discards_deferred_work_and_keeps_preemption_visible() {
     reset_with_queued_work(true)
 }
 
@@ -2630,7 +2640,10 @@ fn adapter_requires_a_matching_release_from_each_sibling() {
         unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
         ctx.hw_exec = null_mut();
         assert_eq!((result, value), (0, 9));
-        assert_eq!(ctx.lanes[8].preemption.acknowledged(), 12);
+        // Bug 2472 (H3): the successful reset keeps the request visible
+        // instead of recording it as acknowledged progress.
+        assert_eq!(ctx.lanes[8].preemption.pending(), Some(12));
+        assert_eq!(ctx.lanes[8].preemption.acknowledged(), 0);
     })
 }
 

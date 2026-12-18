@@ -136,13 +136,18 @@ impl Preemption {
         })
     }
 
-    /// 140e372ed and 140e37bd5 copy the request on successful engine
-    /// reset. This is not a DMA completion or a preemption interrupt.
+    /// Bug 2472 (H3): an engine reset is not a DMA completion and not a
+    /// preemption interrupt, so it must never record the pending request
+    /// id as acknowledged progress ("under no circumstances treat an
+    /// aborted fence as GPU completion", parity.md section 8). The
+    /// request stays visible: only the DEFERRED bit is cleared, because
+    /// the reset reconciled the adapter FIFO and the queue slot that
+    /// would have activated the request is gone — the request becomes
+    /// immediately observable and can still be confirmed through the
+    /// normal drained-lane path once the post-reset counters agree.
+    /// `acknowledged` is never written here.
     pub fn reset_engine(&self) {
-        let old = self
-            .request
-            .fetch_and(!(PENDING | DEFERRED), Ordering::AcqRel);
-        self.acknowledged.store(old as u32, Ordering::Release);
+        self.request.fetch_and(!DEFERRED, Ordering::AcqRel);
     }
 
     pub fn discard_pending(&self) {
@@ -596,11 +601,13 @@ mod tests {
         p.request(0x8000_0000);
         assert_eq!(p.ready(Observation::Synchronized), None);
         assert_eq!(p.ready(Observation::Polled), Some(0x8000_0000));
+        // Bug 2472 (H3): the reset keeps the request visible and never
+        // writes the acknowledged baseline.
         p.reset_engine();
-        assert_eq!((p.pending(), p.acknowledged()), (None, 0x8000_0000));
+        assert_eq!((p.pending(), p.acknowledged()), (Some(0x8000_0000), 0));
         p.request(0x8000_0001);
         p.discard_pending();
-        assert_eq!((p.pending(), p.acknowledged()), (None, 0x8000_0000));
+        assert_eq!((p.pending(), p.acknowledged()), (None, 0));
     }
 
     #[test]
@@ -619,8 +626,13 @@ mod tests {
         assert_eq!(p.ready(Observation::Synchronized), Some(3));
         let c = p.defer(4);
         p.reset_engine();
+        // The stale deferred ticket can no longer activate (the word
+        // changed), but the request itself stays visible and becomes
+        // immediately observable now that its queue slot is gone.
         assert!(!p.activate(c));
-        assert_eq!(p.acknowledged(), 4);
+        assert_eq!(p.acknowledged(), 2);
+        assert_eq!(p.pending(), Some(4));
+        assert_eq!(p.ready(Observation::Synchronized), Some(4));
     }
 
     #[test]

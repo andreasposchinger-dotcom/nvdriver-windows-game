@@ -7328,8 +7328,15 @@ unsafe extern "system" fn dxgk_ddi_reset_from_timeout(
         lane.queued.store(0, Ordering::Release);
         lane.tracked.store(false, Ordering::Release);
         lane.observed.store(0, Ordering::Release);
-        lane.submitted
-            .store(records.cursors().issued_fence, Ordering::Release);
+        // Bug 2472 (H3): never overwrite submitted with issued_fence
+        // while completed lags — that left the lane permanently
+        // undrained after a "successful" reset, so the next preemption
+        // wait blocked again. Both counters are set from the same
+        // post-reset observation: the last genuinely completed fence.
+        // A reset proves no new GPU progress, so an aborted fence is
+        // never reported as completed.
+        let completed = lane.completed.load(Ordering::Acquire);
+        lane.submitted.store(completed, Ordering::Release);
         lane.preemption.reset_engine();
     }
     NtStatus::from_nv_status(ctx.wddm_state.reset_from_timeout()).raw()
