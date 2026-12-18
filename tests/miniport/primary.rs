@@ -4,13 +4,19 @@
 use super::*;
 use crate::{
     dma::DmaAllocation,
-    hw_exec::primary::{Registration, Start},
+    hw_exec::{
+        primary::{QueueLayout, Registration, Start},
+        HwChannel,
+    },
 };
 use nv_win_abi::wddm::PciResourceBar;
 use nv_win_core::{
     fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT},
     scheduler::{
-        copy::{primary::Binding, Channel, Engine},
+        copy::{
+            primary::{Binding, Failure},
+            Channel, Engine,
+        },
         semaphore::{Layout, Topology},
     },
     wddm_state::PAGING_NODE as NODE,
@@ -22,6 +28,34 @@ fn dma(n: usize) -> DmaAllocation {
 
 fn with_primary(
     f: impl FnOnce(&mut WddmAdapterContext, &mut WddmContextWrapper, &mut DmaAllocation, usize) + Send,
+) {
+    with_primary_layout(QueueLayout::Separate, f);
+}
+
+fn with_primary_layout(
+    queue: QueueLayout,
+    f: impl FnOnce(&mut WddmAdapterContext, &mut WddmContextWrapper, &mut DmaAllocation, usize) + Send,
+) {
+    with_primary_config(
+        queue,
+        |_, _| {},
+        |ctx, c, table, lane, result| {
+            result.unwrap();
+            f(ctx, c, table, lane);
+        },
+    );
+}
+
+fn with_primary_config(
+    queue: QueueLayout,
+    configure: impl FnOnce(&mut HwChannel, &mut Registration) + Send,
+    f: impl FnOnce(
+            &mut WddmAdapterContext,
+            &mut WddmContextWrapper,
+            &mut DmaAllocation,
+            usize,
+            Result<(), Failure>,
+        ) + Send,
 ) {
     with_adapter(|ctx| {
         let bar = PciResourceBar {
@@ -46,10 +80,19 @@ fn with_primary(
         ch.chan_handle = 7;
         ch.work_submit_token = 11;
         ch.gpfifo_va = 0x10000000;
-        ch.fence_pb_va = 0x20000000;
-        ch.gpfifo_dma = Some(dma(0x20000));
         ch.userd_dma = Some(dma(0x1000));
-        ch.fence_pb_dma = Some(dma(0xb000));
+        match queue {
+            QueueLayout::Separate => {
+                ch.fence_pb_va = 0x20000000;
+                ch.gpfifo_dma = Some(dma(0x20000));
+                ch.fence_pb_dma = Some(dma(0xb000));
+            }
+            QueueLayout::Combined => {
+                ch.fence_pb_va = ch.gpfifo_va + 0x20000;
+                ch.gpfifo_dma = Some(dma(0x2a080));
+                ch.fence_pb_dma = None;
+            }
+        }
         let mut table = dma(65536);
         let engine = Engine {
             role: 0x1d,
@@ -90,7 +133,7 @@ fn with_primary(
                 None,
             )
             .unwrap();
-        let reg = Registration {
+        let mut reg = Registration {
             binding: b,
             layout,
             cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
@@ -98,10 +141,14 @@ fn with_primary(
             pad_bytes: 0x2000,
             rows: 4,
             channel_flags: 0x1826,
+            queue,
         };
-        unsafe { ch.bind_primary(reg, Start::Cold) }.unwrap();
-        ch.ready = true;
-        f(ctx, &mut c, &mut table, lane);
+        configure(ch, &mut reg);
+        let result = unsafe { ch.bind_primary(reg, Start::Cold) };
+        if result.is_ok() {
+            ch.ready = true;
+        }
+        f(ctx, &mut c, &mut table, lane, result);
         unsafe {
             core::ptr::drop_in_place(ctx.hw_exec);
             ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG);
@@ -189,6 +236,90 @@ fn fill_group_and_measured_receipt() {
         assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 49);
         assert_eq!(ctx.tracking[lane].cursors().cleaned, 1);
         assert_eq!(ctx.tracking[lane].outstanding(), 0);
+    });
+}
+
+#[test]
+fn combined_queue_uses_one_allocation_for_gp_tracking_and_pb() {
+    with_primary_layout(QueueLayout::Combined, |ctx, c, table, lane| {
+        let mut trace = InterruptTrace::default();
+        set_trace(ctx, &mut trace);
+        let mut private = [0u8; paging::PRIVATE_SIZE];
+        assert_eq!(enqueue_paging_fill(ctx, c, &mut private, 49), 0);
+        unsafe { service_deferred_submissions(ctx) };
+        {
+            let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+            let queue = ch.gpfifo_dma.as_ref().unwrap();
+            assert_eq!(queue.size(), 0x2a080);
+            assert!(ch.fence_pb_dma.is_none());
+            assert_eq!(ch.fence_pb_va, ch.gpfifo_va + 0x20000);
+            assert_eq!(ch.gp_put, 100);
+            let gp = unsafe { core::slice::from_raw_parts(queue.as_ptr().cast::<u64>(), 100) };
+            assert_eq!(&gp[..2], &[0x580010020080, 1 << 63]);
+            assert_eq!(&gp[2..98], &[0x40015000000; 96]);
+            assert_eq!(&gp[98..], &[0x540000400000, 0x1800100200d8]);
+            assert_eq!(sample(queue, 0x20040), u32::MAX);
+            let schedule = unsafe {
+                core::slice::from_raw_parts(queue.as_ptr().add(0x20080).cast::<u32>(), 28)
+            };
+            assert_eq!(
+                schedule,
+                &[
+                    0x20050017, 0x30000180, 0, 0, 0, 0x1003, 0x20050017, 0x30000500, 0, 1, 0, 1,
+                    0x20050017, 0x300003f0, 0, 0xfeed, 0, 0x1000, 0x2001801e, 1, 0x2001800d,
+                    0x28000000, 0x20038090, 0, 0x30000180, 1, 0x200180c0, 0x4c
+                ]
+            );
+            assert_eq!(
+                sample(ch.userd_dma.as_ref().unwrap(), USERD_GP_PUT as usize),
+                100
+            );
+        }
+        inject(table, 0x180, 1);
+        unsafe {
+            service_deferred_submissions(ctx);
+            service_deferred_submissions(ctx);
+        }
+        assert_eq!(trace.packets.len(), 1);
+        assert_eq!(&trace.packets[0][..4], &[1, 49, NODE, 0]);
+        assert_eq!(ctx.lanes[lane].completed.load(Ordering::Acquire), 49);
+    });
+}
+
+#[test]
+fn combined_queue_rejects_invalid_ownership_before_publication() {
+    fn rejected(configure: impl FnOnce(&mut HwChannel, &mut Registration) + Send) {
+        with_primary_config(QueueLayout::Combined, configure, |ctx, _, _, _, result| {
+            assert_eq!(result, Err(Failure::Mapping));
+            let ch = unsafe { &(*ctx.hw_exec).channels[0] };
+            assert!(!ch.primary_bound());
+            assert_eq!(ch.gp_put, 0);
+            assert_eq!(
+                sample(ch.userd_dma.as_ref().unwrap(), USERD_GP_PUT as usize),
+                0
+            );
+            let queue = ch.gpfifo_dma.as_ref().unwrap();
+            assert_eq!(sample(queue, 0), 0);
+            assert_eq!(sample(queue, 0x20040), 0);
+        });
+    }
+
+    rejected(|ch, reg| {
+        ch.fence_pb_va += 0x1000;
+        reg.binding.channel.tracking_base = Some(ch.fence_pb_va);
+        reg.binding.pb_base = ch.fence_pb_va + 128;
+    });
+    rejected(|ch, _| {
+        ch.fence_pb_dma = Some(dma(0xb000));
+    });
+    rejected(|ch, _| {
+        ch.gpfifo_dma = Some(dma(0x2a080 - 0x1000));
+    });
+    rejected(|ch, reg| {
+        ch.gpfifo_va = u64::MAX - 0xfff;
+        ch.fence_pb_va = ch.gpfifo_va.wrapping_add(0x20000);
+        reg.binding.channel.tracking_base = Some(ch.fence_pb_va);
+        reg.binding.pb_base = ch.fence_pb_va.wrapping_add(128);
     });
 }
 
@@ -342,6 +473,7 @@ fn replay(ctx: &mut WddmAdapterContext, line: &str, r: &mut Comparison) -> Optio
         pad_bytes: 0x2000,
         rows: 4,
         channel_flags: 0x1826,
+        queue: QueueLayout::Separate,
     };
     let ok = unsafe {
         ch.bind_primary(
