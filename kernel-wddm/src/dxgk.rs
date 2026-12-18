@@ -83,10 +83,16 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicBool;
 use nv_win_abi::wddm::{
-    is_supported_dxgk_interface_version, QueryAdapterInfoType,
+    is_supported_dxgk_interface_version, DxgkAllocationList, DxgkArgPresent, QueryAdapterInfoType,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
-    IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
-    UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
+    DXGK_PRESENT_ALLOCATION_LIST_ELEMENTS, DXGK_PRESENT_DESTINATION_INDEX, DXGK_PRESENT_FLAG_BLT,
+    DXGK_PRESENT_FLAG_BLT_STEREO_USE_RIGHT, DXGK_PRESENT_FLAG_COLOR_FILL,
+    DXGK_PRESENT_FLAG_DST_COLOR_KEY, DXGK_PRESENT_FLAG_FLIP, DXGK_PRESENT_FLAG_FLIP_STEREO,
+    DXGK_PRESENT_FLAG_FLIP_STEREO_PREFER_RIGHT, DXGK_PRESENT_FLAG_FLIP_STEREO_TEMPORARY_MONO,
+    DXGK_PRESENT_FLAG_FLIP_WITH_MULTIPLANE_OVERLAY, DXGK_PRESENT_FLAG_LINEAR_TO_SRGB,
+    DXGK_PRESENT_FLAG_REDIRECTED_FLIP, DXGK_PRESENT_FLAG_ROTATE, DXGK_PRESENT_FLAG_SRC_COLOR_KEY,
+    DXGK_PRESENT_SOURCE_INDEX, IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2,
+    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NtStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
@@ -158,6 +164,32 @@ const _: () = {
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, node_ordinal) == 0x0c);
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, engine_ordinal) == 0x10);
 };
+
+impl DxgkArgCbNotifyInterruptData {
+    /// Builds the `DXGK_INTERRUPT_CRTC_VSYNC` notification (phase F). The WDK
+    /// documents this interrupt type as the flip-completion signal ("the pending
+    /// flip address was latched into the DAC and scanned out"); its `CrtcVsync`
+    /// union arm — the union starts at +0x08 — carries `VidPnTargetId` at +0x08
+    /// (the `submission_fence_id` slot of the `DmaCompleted` arm) and the
+    /// displaying buffer's `PhysicalAddress` at +0x10 (the `engine_ordinal` /
+    /// `_pad1` pair) [A: learn.microsoft.com
+    /// `ns-d3dkmddi-_dxgkargcb_notify_interrupt_data`; km header not on host].
+    /// `address` is the port's tracked scanout address (a GPU VA where the WDK
+    /// arm expects a physical address) — flagged for the first live run.
+    fn crtc_vsync(vid_pn_target_id: u32, address: u64) -> Self {
+        Self {
+            interrupt_type: DXGK_INTERRUPT_CRTC_VSYNC,
+            _pad0: 0,
+            submission_fence_id: vid_pn_target_id,
+            node_ordinal: 0,
+            engine_ordinal: address as u32,
+            _pad1: (address >> 32) as u32,
+            payload_tail: [0; 6],
+            flags: 0,
+            _pad2: 0,
+        }
+    }
+}
 
 /// Exact x64 WDDM `DXGKRNL_INTERFACE` (`dispmprt.h`) passed as arg 3 to `DxgkDdiStartDevice`.
 #[repr(C)]
@@ -298,6 +330,91 @@ pub struct PendingD3dSub {
     pub pre_gp: [u64; paging::DESCRIPTORS],
 }
 
+/// Depth of the pre-allocated present flip queue. Direct-flip presents are
+/// enqueued at PASSIVE_LEVEL in `DxgkDdiPresent` and completed from the vblank
+/// DPC; the queue lives inline in `WddmAdapterContext` (NonPagedPool) so
+/// neither side ever allocates. Depth 3 covers the advertised
+/// `MaxQueuedFlipOnVSync = 1` plus in-flight independent flips.
+const PRESENT_FLIP_QUEUE_DEPTH: usize = 3;
+
+/// One tracked direct-flip present. A zeroed slot is free (`pending == false`).
+#[derive(Clone, Copy)]
+struct PresentFlipRecord {
+    seq: u64,
+    head: u32,
+    address: u64,
+    segment: u32,
+    pending: bool,
+}
+
+/// Pre-allocated flip-completion queue mapping direct-flip presents to the
+/// vblank that scans them out. Every method requires `ctx.state_lock` held
+/// (PASSIVE: `lock_raise_to_dpc`; DPC: `lock_at_dpc`) — the same lock the DPC
+/// already takes for `record_dpc_completed`, so no new lock ordering is
+/// introduced. Zero-valid.
+#[repr(C)]
+struct PresentFlipQueue {
+    records: [PresentFlipRecord; PRESENT_FLIP_QUEUE_DEPTH],
+    next_seq: u64,
+    completed: u64,
+}
+
+impl PresentFlipQueue {
+    const fn new() -> Self {
+        Self {
+            records: [PresentFlipRecord {
+                seq: 0,
+                head: 0,
+                address: 0,
+                segment: 0,
+                pending: false,
+            }; PRESENT_FLIP_QUEUE_DEPTH],
+            next_seq: 0,
+            completed: 0,
+        }
+    }
+
+    /// Enqueues a flip; returns its sequence number, or `None` when every slot
+    /// is still pending (vblank completions are not arriving).
+    fn push(&mut self, head: u32, address: u64, segment: u32) -> Option<u64> {
+        let slot = self.records.iter_mut().find(|r| !r.pending)?;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        *slot = PresentFlipRecord {
+            seq,
+            head,
+            address,
+            segment,
+            pending: true,
+        };
+        Some(seq)
+    }
+
+    /// Frees the record `seq` when it is still pending (flip programming failed
+    /// after the enqueue). A record a vblank already completed is left alone.
+    fn rollback(&mut self, seq: u64) {
+        if let Some(r) = self.records.iter_mut().find(|r| r.pending && r.seq == seq) {
+            r.pending = false;
+        }
+    }
+
+    /// Completes the oldest pending flip for `head` (lowest sequence number) —
+    /// the vblank that just fired scanned that flip out.
+    fn complete_oldest(&mut self, head: u32) -> Option<PresentFlipRecord> {
+        let idx = self
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.pending && r.head == head)
+            .min_by_key(|(_, r)| r.seq)
+            .map(|(i, _)| i)?;
+        let rec = self.records[idx];
+        self.records[idx].pending = false;
+        self.completed = self.completed.wrapping_add(1);
+        Some(rec)
+    }
+}
+
 /// Per-adapter kernel context allocated in NonPagedPool during `DxgkDdiAddDevice`.
 #[repr(C)]
 pub struct WddmAdapterContext {
@@ -351,6 +468,8 @@ pub struct WddmAdapterContext {
     /// Vblank-fired head bitmask handed off from the ISR (DIRQL) to the DPC
     /// (zero-alloc: atomic fetch_or in the ISR, swap in the DPC).
     pub display_vblank_pending: AtomicU32,
+    /// Direct-flip present completion queue (phase F); guarded by `state_lock`.
+    present_flips: PresentFlipQueue,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
     pub gsp_lock: AtomicU32,
@@ -1968,6 +2087,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
         c.display_vblank_pending = AtomicU32::new(0);
+        c.present_flips = PresentFlipQueue::new();
         c.marked_objects = AtomicU32::new(0);
         c.gsp_session = GspRuntimeSession::alloc_uninit();
         c.hw_exec = HwExecManager::alloc_uninit();
@@ -4346,26 +4466,305 @@ unsafe extern "system" fn dxgk_ddi_render(h_context: Pvoid, args: Pvoid) -> NtSt
     NtStatus::SUCCESS.raw()
 }
 
+/// Why a `DXGKARG_PRESENT` is not taken as a direct flip. Each reason maps to a
+/// stable code for the rate-limited `PrsRej` klog and the phase-F tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentReject {
+    NotFlip,
+    Blt,
+    ColorFill,
+    ColorKey,
+    Transform,
+    Stereo,
+    MultiPlaneOverlay,
+    Redirected,
+    DmaBufferPresent,
+    NoAllocationList,
+    NoSource,
+    HasDestination,
+    SubRects,
+    PartialRect,
+    NoPrePatchInfo,
+}
+
+impl PresentReject {
+    const fn code(self) -> u64 {
+        match self {
+            Self::NotFlip => 1,
+            Self::Blt => 2,
+            Self::ColorFill => 3,
+            Self::ColorKey => 4,
+            Self::Transform => 5,
+            Self::Stereo => 6,
+            Self::MultiPlaneOverlay => 7,
+            Self::Redirected => 8,
+            Self::DmaBufferPresent => 9,
+            Self::NoAllocationList => 10,
+            Self::NoSource => 11,
+            Self::HasDestination => 12,
+            Self::SubRects => 13,
+            Self::PartialRect => 14,
+            Self::NoPrePatchInfo => 15,
+        }
+    }
+}
+
+/// Parsed direct-flip plan: the source element's segment + scanout address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentFlipPlan {
+    segment: u32,
+    address: u64,
+}
+
+/// Parses `DXGKARG_PRESENT` for the direct-flip fast path (phase F). Pure
+/// function — the caller supplies the allocation-list elements and the head's
+/// current mode. Accepts only a **full-source flip**:
+/// - `Flags.Flip` set and no Blt/ColorFill/color-key/transform/stereo/MPO/
+///   redirected bits,
+/// - `pDmaBuffer == NULL` — the MMIO/independent-flip contract (advertised via
+///   `FlipCaps` `FlipOnVSyncMmIo`/`DdiPresentForIFlip`): the WDK
+///   `DxgkDdiPresent` remarks state that in this case the miniport programs the
+///   flip hardware directly. Classic DMA-buffer presents would require
+///   generating hardware commands plus a patch-location list into `pDmaBuffer`,
+///   which is not implemented — those are rejected honestly instead of silently
+///   succeeding without presenting,
+/// - source element present, destination element NULL (flip semantics per the
+///   WDK doc), no sub-rects, rects empty or covering the whole head mode,
+/// - pre-patch info present (`SegmentId != 0` and a nonzero address — WDK
+///   `DxgkDdiPresent` remarks).
+fn parse_present_flip(
+    arg: &DxgkArgPresent,
+    entries: &[DxgkAllocationList],
+    mode: DisplayMode,
+) -> Result<PresentFlipPlan, PresentReject> {
+    let flags = arg.flags.value;
+    if flags & DXGK_PRESENT_FLAG_FLIP == 0 {
+        return Err(PresentReject::NotFlip);
+    }
+    if flags & DXGK_PRESENT_FLAG_BLT != 0 {
+        return Err(PresentReject::Blt);
+    }
+    if flags & DXGK_PRESENT_FLAG_COLOR_FILL != 0 {
+        return Err(PresentReject::ColorFill);
+    }
+    if flags & (DXGK_PRESENT_FLAG_SRC_COLOR_KEY | DXGK_PRESENT_FLAG_DST_COLOR_KEY) != 0 {
+        return Err(PresentReject::ColorKey);
+    }
+    if flags & (DXGK_PRESENT_FLAG_LINEAR_TO_SRGB | DXGK_PRESENT_FLAG_ROTATE) != 0 {
+        return Err(PresentReject::Transform);
+    }
+    if flags
+        & (DXGK_PRESENT_FLAG_FLIP_STEREO
+            | DXGK_PRESENT_FLAG_FLIP_STEREO_TEMPORARY_MONO
+            | DXGK_PRESENT_FLAG_FLIP_STEREO_PREFER_RIGHT
+            | DXGK_PRESENT_FLAG_BLT_STEREO_USE_RIGHT)
+        != 0
+    {
+        return Err(PresentReject::Stereo);
+    }
+    if flags & DXGK_PRESENT_FLAG_FLIP_WITH_MULTIPLANE_OVERLAY != 0 {
+        return Err(PresentReject::MultiPlaneOverlay);
+    }
+    if flags & DXGK_PRESENT_FLAG_REDIRECTED_FLIP != 0 {
+        return Err(PresentReject::Redirected);
+    }
+    if arg.p_dma_buffer != 0 {
+        return Err(PresentReject::DmaBufferPresent);
+    }
+    if entries.len() <= DXGK_PRESENT_DESTINATION_INDEX {
+        return Err(PresentReject::NoAllocationList);
+    }
+    let src = entries[DXGK_PRESENT_SOURCE_INDEX];
+    if src.h_device_specific_allocation == 0 {
+        return Err(PresentReject::NoSource);
+    }
+    if entries[DXGK_PRESENT_DESTINATION_INDEX].h_device_specific_allocation != 0 {
+        return Err(PresentReject::HasDestination);
+    }
+    if arg.sub_rect_cnt != 0 {
+        return Err(PresentReject::SubRects);
+    }
+    // Full-source flip: rects are either all-zero or cover the whole head mode.
+    let rect_is_full = |r: &nv_win_abi::wddm::Rect| {
+        (r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0)
+            || (r.left == 0
+                && r.top == 0
+                && r.right == mode.width as i32
+                && r.bottom == mode.height as i32)
+    };
+    if !rect_is_full(&arg.src_rect) || !rect_is_full(&arg.dst_rect) {
+        return Err(PresentReject::PartialRect);
+    }
+    if src.segment_id() == 0 || src.address == 0 {
+        return Err(PresentReject::NoPrePatchInfo);
+    }
+    Ok(PresentFlipPlan {
+        segment: src.segment_id(),
+        address: src.address,
+    })
+}
+
+/// Shared `DxgkDdiPresent` / `DxgkDdiPresentToHwQueue` body (phase F).
+///
+/// Takes the direct-flip fast path through the existing DIRQL-safe window-flip
+/// primitive (`disp_flip`) and enqueues a flip-completion record that the
+/// vblank DPC retires. Every other present shape is rejected with
+/// `STATUS_NOT_SUPPORTED` plus a rate-limited `PrsRej` klog — never a silent
+/// success without presenting. `origin` is 0 for `Present`, 1 for
+/// `PresentToHwQueue` (klog tag selection only).
+///
+/// # Safety
+/// `adapter` must be a live `WddmAdapterContext` and `args` a valid
+/// `DXGKARG_PRESENT` for the duration of the call (dxgkrnl contract).
+unsafe fn present_common(
+    adapter: *mut WddmAdapterContext,
+    args: Pvoid,
+    origin: u32,
+) -> NtStatusRaw {
+    use nv_win_core::gpu::display::nvdisp_pushbuf::DRM_FORMAT_XRGB8888;
+    let tag: &[u8] = if origin == 0 { b"Pres" } else { b"PrsHwQ" };
+    let ctx = unsafe { &mut *adapter };
+    let arg = unsafe { &*args.cast::<DxgkArgPresent>() };
+    static PRES_LOG: AtomicU32 = AtomicU32::new(0);
+    if PRES_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+        klog::record(
+            tag,
+            arg.p_dma_buffer,
+            u64::from(arg.flags.value),
+            arg.p_allocation_list,
+            u64::from(arg.dma_size),
+        );
+    }
+    // `DXGKARG_PRESENT` carries no VidPnSourceId; route to the first modeled
+    // path's source (single-active-path assumption [D] — multi-source routing
+    // needs the dxgkrnl-owned VidPn interface, whose layout is unpinned).
+    let head = if ctx.vidpn.path_count > 0 {
+        ctx.vidpn.paths[0].source_id
+    } else {
+        0
+    };
+    let mode = ctx
+        .display
+        .heads
+        .get(head as usize)
+        .map(|h| h.mode)
+        .unwrap_or(DisplayMode::UHD_4K_60);
+    let entries: &[DxgkAllocationList] = if arg.p_allocation_list == 0 {
+        &[]
+    } else {
+        // SAFETY: dxgkrnl owns the list for the duration of the call; present
+        // allocation lists carry elements 0..=2 (NULL, source, destination)
+        // [A: WDK DXGKARG_PRESENT doc].
+        unsafe {
+            core::slice::from_raw_parts(
+                arg.p_allocation_list as *const DxgkAllocationList,
+                DXGK_PRESENT_ALLOCATION_LIST_ELEMENTS,
+            )
+        }
+    };
+    let plan = match parse_present_flip(arg, entries, mode) {
+        Ok(plan) => plan,
+        Err(reason) => {
+            static REJECT_LOG: AtomicU32 = AtomicU32::new(0);
+            if REJECT_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                let src_handle = entries
+                    .get(DXGK_PRESENT_SOURCE_INDEX)
+                    .map_or(0, |e| e.h_device_specific_allocation);
+                klog::record(
+                    b"PrsRej",
+                    reason.code(),
+                    u64::from(arg.flags.value),
+                    src_handle,
+                    u64::from(origin),
+                );
+            }
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
+    };
+    // Surface geometry comes from the head's current mode (XRGB8888 primary).
+    // [D] Reading per-allocation geometry needs a handle->surface resolver in
+    // `dxgk/allocation.rs` (production handles are `allocation::Backing*` /
+    // `allocation::Opening*`, not the legacy `WddmAllocationWrapper`); that
+    // resolver is a documented follow-up. The full-source acceptance check
+    // above keeps head-mode geometry consistent for the accepted case.
+    let (fourcc, pitch, w, h) = (
+        DRM_FORMAT_XRGB8888,
+        mode.width.saturating_mul(4),
+        mode.width,
+        mode.height,
+    );
+    // Enqueue + program the flip while holding `state_lock`, so the vblank DPC
+    // cannot retire the record before the flip is programmed. Lock order
+    // state_lock -> disp-channel lock (same order as SetVidPnSourceVisibility).
+    let ctx_ptr = core::ptr::from_mut(ctx);
+    unsafe {
+        let _guard = (*ctx_ptr).state_lock.lock_raise_to_dpc();
+        let Some(seq) = (*ctx_ptr)
+            .present_flips
+            .push(head, plan.address, plan.segment)
+        else {
+            static QFULL_LOG: AtomicU32 = AtomicU32::new(0);
+            if QFULL_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                klog::record(
+                    b"PrsQFul",
+                    u64::from(head),
+                    plan.address,
+                    u64::from(plan.segment),
+                    0,
+                );
+            }
+            return NtStatus::NOT_SUPPORTED.raw();
+        };
+        let st = disp_flip(
+            &mut *ctx_ptr,
+            head,
+            plan.segment,
+            plan.address,
+            fourcc,
+            pitch,
+            w,
+            h,
+            1,
+        );
+        if st != NtStatus::SUCCESS {
+            (*ctx_ptr).present_flips.rollback(seq);
+            return st.raw();
+        }
+        static FLIP_LOG: AtomicU32 = AtomicU32::new(0);
+        if FLIP_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+            klog::record(
+                b"PrsFlip",
+                seq,
+                plan.address,
+                u64::from(plan.segment),
+                u64::from(head),
+            );
+        }
+    }
+    NtStatus::SUCCESS.raw()
+}
+
 unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtStatusRaw {
     // Stock nvlddmkm.sys 0x14188357c: h_context may be NULL when SupportContextlessPresent == 1.
     if args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    static PRES_LOG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    if !h_context.is_null() && PRES_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
-        let p = args.cast::<u8>();
-        let dma = unsafe { core::ptr::read_unaligned(p.cast::<u64>()) };
-        let dma_sz = unsafe { core::ptr::read_unaligned(p.add(0x08).cast::<u32>()) };
-        let flags = unsafe { core::ptr::read_unaligned(p.add(0x6c).cast::<u32>()) };
-        klog::record(
-            b"Pres",
-            h_context as u64,
-            u64::from(flags),
-            dma,
-            u64::from(dma_sz),
-        );
+    if h_context.is_null() {
+        // Contextless present: the caps advertise SupportContextlessPresent,
+        // but no adapter route from a NULL context exists yet — fail honestly
+        // instead of silently succeeding without presenting [D].
+        static CTX0_LOG: AtomicU32 = AtomicU32::new(0);
+        if CTX0_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+            klog::record(b"PresCtx0", 0, 0, 0, 0);
+        }
+        return NtStatus::NOT_SUPPORTED.raw();
     }
-    NtStatus::SUCCESS.raw()
+    // h_context is the WddmContextWrapper published by DxgkDdiCreateContext.
+    let adapter = unsafe { (*h_context.cast::<WddmContextWrapper>()).adapter };
+    if adapter.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { present_common(adapter, args, 0) }
 }
 
 unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
@@ -4375,7 +4774,14 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    // PresentToHwQueue takes the same `DXGKARG_PRESENT` (abi alias) and aliases
+    // the same direct-flip logic for now [D]: the queue owner resolves to the
+    // same adapter; per-queue present routing is a later milestone.
+    let adapter = unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).adapter };
+    if adapter.is_null() {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    unsafe { present_common(adapter, args, 1) }
 }
 
 unsafe extern "system" fn dxgk_ddi_create_process(
@@ -7514,34 +7920,59 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
             }
         },
     );
-    // Vblank handoff from the ISR (zero-alloc atomic mask): notify dxgkrnl per
-    // fired head so the present queue can be scheduled. The CrtcVsync union arm
-    // of DXGKARGCB_NOTIFY_INTERRUPT_DATA puts VidPnSourceId at +0x08 (the
-    // `submission_fence_id` slot of the DmaCompleted arm) [A: union layout from
-    // the pinned 0x50 struct, km header not on host].
+    // Vblank handoff from the ISR (zero-alloc atomic mask): retire the oldest
+    // pending direct-flip present per fired head (phase F flip queue) and
+    // notify dxgkrnl per fired head so the present queue can be scheduled.
+    // The WDK documents DXGK_INTERRUPT_CRTC_VSYNC as the flip-completion signal
+    // ("the pending flip address was latched into the DAC and scanned out");
+    // there is no separate DxgkCbNotifyPresent in DXGKRNL_INTERFACE — this
+    // notify is the completion mechanism. The CrtcVsync union arm carries
+    // VidPnTargetId at +0x08 and the displaying buffer's address at +0x10
+    // (see `DxgkArgCbNotifyInterruptData::crtc_vsync`).
     // (Merge: kept from the display M1 side on top of game/main's dpc.service
     // delivery ordering; runs after the registered DPC delivery completes.)
     let pending = unsafe { (*adapter).display_vblank_pending.swap(0, Ordering::AcqRel) };
     if pending != 0 {
-        if let Some(notify) = iface.dxgk_cb_notify_interrupt {
-            let mut head = 0u32;
-            while head < nv_win_core::gpu::display::MAX_DISPLAY_HEADS as u32 {
-                if pending & (1u32 << head) != 0 {
-                    let mut data = DxgkArgCbNotifyInterruptData {
-                        interrupt_type: DXGK_INTERRUPT_CRTC_VSYNC,
-                        _pad0: 0,
-                        submission_fence_id: head, // union: VidPnSourceId at +0x08
-                        node_ordinal: 0,
-                        engine_ordinal: 0,
-                        _pad1: 0,
-                        payload_tail: [0; 6],
-                        flags: 0,
-                        _pad2: 0,
+        let mut head = 0u32;
+        while head < nv_win_core::gpu::display::MAX_DISPLAY_HEADS as u32 {
+            if pending & (1u32 << head) != 0 {
+                // Retire the oldest queued flip for this head under state_lock
+                // (the DPC runs at DISPATCH_LEVEL -> lock_at_dpc; the same lock
+                // this routine already takes above for record_dpc_completed).
+                let completed = unsafe {
+                    let _guard = (*adapter).state_lock.lock_at_dpc();
+                    (*adapter).present_flips.complete_oldest(head)
+                };
+                static DONE_LOG: AtomicU32 = AtomicU32::new(0);
+                if DONE_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let (seq, addr, seg) = completed.map_or((0u64, 0u64, 0u64), |r| {
+                        (r.seq, r.address, u64::from(r.segment))
+                    });
+                    klog::record(b"PrsDone", seq, addr, seg, u64::from(head));
+                }
+                if let Some(notify) = iface.dxgk_cb_notify_interrupt {
+                    // Target id for the head via the VidPn model (fallback: the
+                    // child-uid scheme CHILD_UID_BASE + head [D]).
+                    let target = unsafe { &(*adapter).vidpn }
+                        .path_for_source(head)
+                        .map_or(nv_win_core::gpu::display::CHILD_UID_BASE + head, |p| {
+                            p.target_id
+                        });
+                    // Displaying-buffer address: the retired flip's address, else
+                    // the head's stored primary [A: WDK arm expects a physical
+                    // address; the port tracks GPU VAs — first-live-run flag].
+                    let address = match completed {
+                        Some(r) => r.address,
+                        None => unsafe { &(*adapter).display }
+                            .heads
+                            .get(head as usize)
+                            .map_or(0, |h| h.primary_address),
                     };
+                    let mut data = DxgkArgCbNotifyInterruptData::crtc_vsync(target, address);
                     unsafe { notify(iface.device_handle, &mut data) };
                 }
-                head += 1;
             }
+            head += 1;
         }
     }
 }
@@ -9072,7 +9503,13 @@ mod phase_e_ddi_tests {
             NOTIFY_TYPE.load(Ordering::SeqCst),
             DXGK_INTERRUPT_CRTC_VSYNC
         );
-        assert_eq!(NOTIFY_SRC.load(Ordering::SeqCst), 2); // last notified head
+        // Phase F: the +0x08 union slot now carries the CrtcVsync arm's
+        // VidPnTargetId (WDK doc) instead of the raw head number. With an empty
+        // VidPn model the fallback target is CHILD_UID_BASE + head.
+        assert_eq!(
+            NOTIFY_SRC.load(Ordering::SeqCst),
+            nv_win_core::gpu::display::CHILD_UID_BASE + 2
+        ); // last notified head's target id
         assert_eq!(ctx.display_vblank_pending.load(Ordering::SeqCst), 0);
         // Nothing pending -> no notifications.
         crate::host::set_irql(2);
