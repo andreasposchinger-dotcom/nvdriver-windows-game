@@ -4,6 +4,18 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-18 08:57 UTC • Rejected primary channel mappings, offline rollback 583
+
+Based on d849361. [D/V] The existing REA notes 692–693 and 696 require mapping retirement before backing release but do not prove a complete stock-equivalent teardown. The new miniport assertion was red before the fix with `left: 96, right: 0`: rejected copy-channel construction left 96 valid leaf PTEs after their DMA backing was dropped. `map_gr_va_at` now validates the complete extent and PTE encodings and allocates required page tables before publishing leaves. On the common mapping, TSG, channel and copy-object failure paths, rollback clears only exactly matching PTEs, issues the existing bounded GB202 flush sequence, and retains all three DMA backings with `core::mem::forget` if a valid PTE does not match. The focused test passes all 18 rejection cases after the fix.
+
+This is deliberately not a complete graphics teardown. Rollback was not added to the three graphics-specific failure paths because MAIN/PATCH/GLOBAL and possible sibling mappings still need owner-aware retirement. The existing flush helper has bounded polls but returns no hardware-completion status, so TLB invalidation and backing safety on real silicon remain unverified. No Windows VM, physical GPU, game, FPS or performance test was run.
+
+[V] `cargo fmt --all -- --check`, `cargo test --workspace --locked`, both workspace and standalone release miniport Clippy runs with `-D warnings`, all 211 release miniport tests, 11 `compare_paging` tests, 10 DxgKrnl and 13 GPU-message Python tests, `tools/compare_gb202.py`, and `git diff --check` passed in the Linux sandbox. The Windows six-gate WDK/PE/stack validation was not run because PowerShell and the WDK are unavailable here. Reference cross-checks used `nvdriver/nvdriver` 45843ae37296cac6c5eef64c41af4987e4681268 (MIT) and NVIDIA `open-gpu-kernel-modules` f6913565e860631c94879f463d0f3e0a7e7da9e2 (620.85.02); no reference code was copied. Linux commit 4436b3684e4092c7dcc3c2682bf0c5d586562448 was reviewed separately and is not ported or evidence for this Windows change.
+
+Next add foreign-PTE/mismatch injection, prove flush completion and design complete graphics/sibling ownership teardown before any custom hardware load. The scheduler integration and 2472 watchdog remain separate open blockers.
+
+---
+
 ## 2026-12-18 08:16 UTC • Primary CE submission and receipt through the deferred worker
 
 Based on b4e2c9f, Windows p582a passed all six gates with 211 miniport tests, largest stack frame 952 bytes. Stock 621.01 software boot 20261217-224035 remains active. The 582a strict real NVIDIA comparison proved a first-slot difference in 57 of 57 eligible groups against the previous worker even though the independent core model matched. The new worker and receipt path have synthetic coverage through the WDDM callbacks. The registration and mock surface are supplied by the test. No custom hardware verification of this path.

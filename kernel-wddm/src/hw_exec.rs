@@ -524,6 +524,14 @@ impl HwExecManager {
         .ok()
     }
 
+    fn gr_mapping_extent(va_start: u64, size: usize) -> Option<(usize, usize)> {
+        let aligned = size.checked_add(0xfff)? & !0xfff;
+        if va_start < KMD_GR_VA_BASE || va_start.checked_add(aligned as u64)? > KMD_WINDOW_END {
+            return None;
+        }
+        Some((aligned, aligned / 0x1000))
+    }
+
     /// Maps `size` bytes (4 KiB multiple) of contiguous SysMem at `phys_base` to explicit `va_start`
     /// inside `vaspaces[va_idx]`'s 254 MiB KMD GR context window (`PD0[128..254]`).
     #[inline(never)]
@@ -534,11 +542,8 @@ impl HwExecManager {
         phys_base: u64,
         size: usize,
     ) -> Option<u64> {
-        let aligned = (size + 0xfff) & !0xfff;
-        if va_start < KMD_GR_VA_BASE || va_start.checked_add(aligned as u64)? > KMD_WINDOW_END {
-            return None;
-        }
-        let pages = aligned / 0x1000;
+        let (aligned, pages) = Self::gr_mapping_extent(va_start, size)?;
+        phys_base.checked_add(aligned as u64)?;
         let mut p = 0usize;
         while p < pages {
             let cur_va = va_start + (p as u64) * K4;
@@ -546,6 +551,16 @@ impl HwExecManager {
             if pd0_idx < KMD_GR_PD0_START || pd0_idx >= KMD_GR_PD0_START + KMD_GR_PT_SLOTS {
                 return None;
             }
+            gr_page_entry(
+                phys_base.checked_add((p as u64) * K4)?,
+                cur_va < KMD_SIB_VA_BASE,
+            )?;
+            p += 1;
+        }
+        p = 0;
+        while p < pages {
+            let cur_va = va_start + (p as u64) * K4;
+            let pd0_idx = ((cur_va >> 21) & 0xff) as usize;
             let slot = pd0_idx - KMD_GR_PD0_START;
             if self.vaspaces[va_idx].kmd_gr_pts[slot].is_none() {
                 let pt = unsafe { DmaAllocation::alloc_coherent(0x1000, DEFAULT_DMA_MAX_PHYS)? };
@@ -561,18 +576,101 @@ impl HwExecManager {
                 }
                 self.vaspaces[va_idx].kmd_gr_pts[slot] = Some(pt);
             }
+            p += 1;
+        }
+        p = 0;
+        while p < pages {
+            let cur_va = va_start + (p as u64) * K4;
+            let pd0_idx = ((cur_va >> 21) & 0xff) as usize;
+            let slot = pd0_idx - KMD_GR_PD0_START;
             let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
-            if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
-                let pte = gr_page_entry(
-                    phys_base.checked_add((p as u64) * K4)?,
-                    cur_va < KMD_SIB_VA_BASE,
-                )?;
-                unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
-            }
+            let pt = self.vaspaces[va_idx].kmd_gr_pts[slot].as_mut()?;
+            let pte = gr_page_entry(
+                phys_base.checked_add((p as u64) * K4)?,
+                cur_va < KMD_SIB_VA_BASE,
+            )?;
+            unsafe { ptr::write_volatile(pt.as_mut_ptr().cast::<u64>().add(pt_idx), pte) };
             p += 1;
         }
         fence(Ordering::SeqCst);
         Some(va_start)
+    }
+
+    #[inline(never)]
+    unsafe fn unmap_gr_va_at(
+        &mut self,
+        va_idx: usize,
+        va_start: u64,
+        phys_base: u64,
+        size: usize,
+    ) -> bool {
+        let Some((aligned, pages)) = Self::gr_mapping_extent(va_start, size) else {
+            return false;
+        };
+        if phys_base.checked_add(aligned as u64).is_none() {
+            return false;
+        }
+        let mut p = 0usize;
+        while p < pages {
+            let cur_va = va_start + (p as u64) * K4;
+            if gr_page_entry(phys_base + (p as u64) * K4, cur_va < KMD_SIB_VA_BASE).is_none() {
+                return false;
+            }
+            p += 1;
+        }
+        let mut ok = true;
+        p = 0;
+        while p < pages {
+            let cur_va = va_start + (p as u64) * K4;
+            let pd0_idx = ((cur_va >> 21) & 0xff) as usize;
+            if pd0_idx < KMD_GR_PD0_START || pd0_idx >= KMD_GR_PD0_START + KMD_GR_PT_SLOTS {
+                return false;
+            }
+            let slot = pd0_idx - KMD_GR_PD0_START;
+            let pt_idx = ((cur_va >> 12) & 0x1ff) as usize;
+            if let Some(ref mut pt) = self.vaspaces[va_idx].kmd_gr_pts[slot] {
+                let Some(expected) =
+                    gr_page_entry(phys_base + (p as u64) * K4, cur_va < KMD_SIB_VA_BASE)
+                else {
+                    return false;
+                };
+                let dst = unsafe { pt.as_mut_ptr().cast::<u64>().add(pt_idx) };
+                let current = unsafe { ptr::read_volatile(dst) };
+                if current == expected {
+                    unsafe { ptr::write_volatile(dst, 0) };
+                } else if current & 1 != 0 {
+                    ok = false;
+                }
+            }
+            p += 1;
+        }
+        fence(Ordering::SeqCst);
+        ok
+    }
+
+    #[inline(never)]
+    unsafe fn rollback_primary_mappings(
+        &mut self,
+        bar0: &mut MappedBar0,
+        va_idx: usize,
+        ch_idx: usize,
+        gpfifo: DmaAllocation,
+        fence_pb: DmaAllocation,
+        sem: DmaAllocation,
+    ) {
+        let ch_va_base = KMD_VA_BASE + (ch_idx as u64) * 0x2_0000;
+        let gpfifo_va = KMD_PRIM_GP_VA_BASE + (ch_idx as u64) * (GPFIFO_RING_BYTES as u64);
+        let gp_ok = unsafe {
+            self.unmap_gr_va_at(va_idx, gpfifo_va, gpfifo.phys_addr(), GPFIFO_RING_BYTES)
+        };
+        let pb_ok =
+            unsafe { self.unmap_gr_va_at(va_idx, ch_va_base, fence_pb.phys_addr(), 31 * 0x1000) };
+        let sem_ok =
+            unsafe { self.unmap_gr_va_at(va_idx, ch_va_base + 0x1_f000, sem.phys_addr(), 0x1000) };
+        flush_tlb_gb202(bar0);
+        if !(gp_ok && pb_ok && sem_ok) {
+            core::mem::forget((gpfifo, fence_pb, sem));
+        }
     }
 
     #[inline(never)]
@@ -1600,16 +1698,27 @@ impl HwExecManager {
         let fence_pb_va = ch_va_base;
         let sem_va = ch_va_base + 0x1_F000;
 
-        if unsafe {
+        let mapped = unsafe {
             self.map_gr_va_at(va_idx, gpfifo_va, gpfifo_dma.phys_addr(), GPFIFO_RING_BYTES)
         }
-        .is_none()
-        {
+        .is_some()
+            && unsafe {
+                self.map_gr_va_at(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 31 * 0x1000)
+            }
+            .is_some()
+            && unsafe { self.map_gr_va_at(va_idx, sem_va, sem_dma.phys_addr(), 0x1000) }.is_some();
+        if !mapped {
+            unsafe {
+                self.rollback_primary_mappings(
+                    bar0,
+                    va_idx,
+                    ch_idx,
+                    gpfifo_dma,
+                    fence_pb_dma,
+                    sem_dma,
+                )
+            };
             return None;
-        }
-        unsafe {
-            self.map_gr_va_at(va_idx, fence_pb_va, fence_pb_dma.phys_addr(), 31 * 0x1000)?;
-            self.map_gr_va_at(va_idx, sem_va, sem_dma.phys_addr(), 0x1000)?;
         }
         let client = gsp.static_info.internal_client;
         let device = gsp.static_info.internal_device;
@@ -1638,6 +1747,16 @@ impl HwExecManager {
             u64::from(st_tsg),
         );
         if !matches!(res_tsg, Ok(NvStatus::OK)) {
+            unsafe {
+                self.rollback_primary_mappings(
+                    bar0,
+                    va_idx,
+                    ch_idx,
+                    gpfifo_dma,
+                    fence_pb_dma,
+                    sem_dma,
+                )
+            };
             return None;
         }
 
@@ -1678,6 +1797,16 @@ impl HwExecManager {
         );
         if !matches!(res_ch, Ok(NvStatus::OK)) {
             let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+            unsafe {
+                self.rollback_primary_mappings(
+                    bar0,
+                    va_idx,
+                    ch_idx,
+                    gpfifo_dma,
+                    fence_pb_dma,
+                    sem_dma,
+                )
+            };
             return None;
         }
 
@@ -1773,6 +1902,16 @@ impl HwExecManager {
                 );
                 let _ = gsp.forward_rm_free_live(bar0, client, tsg_h, chan_h);
                 let _ = gsp.forward_rm_free_live(bar0, client, device, tsg_h);
+                unsafe {
+                    self.rollback_primary_mappings(
+                        bar0,
+                        va_idx,
+                        ch_idx,
+                        gpfifo_dma,
+                        fence_pb_dma,
+                        sem_dma,
+                    )
+                };
                 return None;
             }
             copy_h = h_ce;

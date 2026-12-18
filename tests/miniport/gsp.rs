@@ -743,6 +743,13 @@ fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]
     let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
     assert_eq!(result, None);
     assert!(hw.channels.iter().all(|ch| !ch.in_use));
+    let mut valid_ptes = 0usize;
+    for pt in hw.vaspaces[0].kmd_gr_pts.iter().flatten() {
+        for entry in unsafe { pt.as_bytes() }.chunks_exact(8) {
+            valid_ptes += usize::from(u64::from_le_bytes(entry.try_into().unwrap()) & 1 != 0);
+        }
+    }
+    assert_eq!(valid_ptes, 0);
     if engine.is_none() {
         assert!(hw.vaspaces[0].kmd_gr_pts.iter().all(Option::is_none));
         assert_eq!(hw.next_rm_handle, first);
