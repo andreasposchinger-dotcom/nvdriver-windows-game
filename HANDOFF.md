@@ -1,3 +1,20 @@
+## 2026-12-20 (cont.) — GB203 identity correctness (identity-statics agent, 9b99a27): F9 big fix — 5070 Ti was served as "RTX 5090 / 32 GB / DEV_2b85"
+
+**Agent `identity-statics` completed.** Commit `9b99a27` on main, gate 6/6 [V], workspace 574 passed / 0 failed, miniport callbacks 308 passed. Offline only, not pushed by agent (parent pushed). Notes: `target/agent-notes/identity-statics.md` (20-finding audit table with file:line + pinned/unpinned verdicts).
+
+**F9 (the big one):** `chip_specs` in `controls.rs` was keyed only on `arch_family` — every Blackwell2 chip incl. the user's GB203 was served the **RTX 5090** name, DEV_2b85, **32 GB** VRAM, 512-bit, 170 SMs via GPU-name/FB-info/BAR-info/GR-info controls. **Fixed** with a new `rmapi/identity_statics.rs` table keyed on `boot_id.chip_id` (Gb202/Gb203/Unpinned; `None` = offline default-5090 convention mirroring `paging_identity_class`): GB203 arm now serves RTX 5070 Ti name / DEV_2C05 / 16 GB / 256-bit / 70 SM [E-pub derived].
+
+Other fixes (pinned only, existing ProbedIdentity/chip_id mechanism reused):
+- `dxgk.rs` NodePerfData + AdapterPerfData Max/MaxOC + static fallbacks from the table (was hardcoded 2.407 GHz / 14 GHz for ALL chips). GB202 unchanged [O]; **GB203 gets 2.45 GHz boost [E-pub NVIDIA spec]**; unpinned -> 0 [A].
+- `segments.rs` `local_bytes_for(identity, bar1)`: unchanged 30 GiB BAR1-derived reservation cap (F8 nuance: cannot bind on a 16 GiB card — not an identity bug in the served value today) + per-chip pinned FB ceiling (GB203 **16 GiB [E-pub]**), identity threaded through all 3 call sites + segment descriptor export.
+
+Left open (unpinned, NOT guessed, closing evidence documented in notes): **F12** UMDRIVERPRIVATE still serves DEV_2b85 to GB203 (chip 0x1b3 is shared with RTX 5080; `ProbedIdentity` carries no PCI device id — correct fix needs device-id threading, not a chip-id guess) · GB203 TjMax (no pin anywhere; 90 °C GB202 value keeps serving) · GB203 MCLK independent pin (carries GB202's [O] 14 GHz forward, marked [A-provisional]) · CPU-side clock fallback tables · AdapterPerfDataCaps/Power/FanRPM/GpuVersion · node topology · reservation inventory · GB203 board variants.
+
+Tests: 13 new [V] offline (per-identity values, GB202 regression guards, GB203 pinned, unpinned conservative — incl. live `dxgk_ddi_query_adapter_info` per identity).
+
+Next offline candidate: F12 device-id threading — carry PCI device ID ( + subsystem) through ProbedIdentity from kernel-wddm so chip_specs/UMDRIVERPRIVATE can distinguish GB203 board variants (5070 Ti DEV_2C05 vs 5080) using pinned IDs (repo abi/hardware JSONs, INF, Linux ref PCI table).
+
+---
 ## 2026-12-20 (cont.) — R-4 closed (pmgr-fallback agent, f71dc14): CPU-side PMGR fallback answers pinned 0xa6xx IDs, mislabels fixed
 
 **Agent `pmgr-fallback` completed.** Commit `f71dc14` on main (base c46ca7d), gate 6/6 [V], workspace 562 passed / 0 failed (40 suites). Offline only, not pushed by agent (parent pushed). Notes: `target/agent-notes/pmgr-fallback.md`.
