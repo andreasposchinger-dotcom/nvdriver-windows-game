@@ -1,3 +1,16 @@
+## 2026-12-20 (cont.) — F12 closed (identity-deviceid agent, b429000): PCI device ID threaded — 5070 Ti vs 5080 now distinguished by board, not chip
+
+**Agent `identity-deviceid` completed.** Commit `b429000` on main, gate 6/6 [V], workspace 583 passed / 0 failed, miniport callbacks 308. Offline only, not pushed by agent (parent pushed). Notes: `target/agent-notes/identity-deviceid.md`.
+
+- **Device-id availability: YES** — `DxgkDdiStartDevice` captures the 256-byte PDO config-space header into `ctx.pci_snapshot.config` BEFORE `GpuAdapter::start_with_pci` (dxgk.rs:2472); the probe already extracted the device ID for admission but never threaded it into `ProbedIdentity`. Deliberately NOT put in `BootId` (pure PMC_BOOT_0/42 register decode).
+- **Pins:** (0x1b2, DEV_2B85)=RTX 5090 [O/D] · (0x1b3, DEV_2C05)=RTX 5070 Ti [D — repo INF, hardware.rs, Linux device_name_vectors.rs:961] · (0x1b3, DEV_2C02)=RTX 5080 [D — repo INF, hardware.rs, Linux device_name_vectors.rs:960 + display_outputs.rs; specs E-pub: 16 GB/256-bit/84 SM/2.62 GHz]. GB203 MCLK + TjMax: re-swept, **no pins exist** — stay open, carry-over behavior unchanged.
+- **Fixed (keyed on (chip_id, device_id), device-id precedence; GB202 byte-identical [O]; unknown conservative [A]; offline None default unchanged):** ① `ProbedIdentity` += `pci_device_id`/`pci_subsystem_id` (Option<u16>, admitted-NVIDIA-only, None offline) — all 49 construction sites updated; ② UMDRIVERPRIVATE serves the probed device id (+0x30/+0x34/+0x3C) instead of the `_ => 0x2b85` catch-all; ③ `chip_specs` Blackwell2 arm: 3 pinned board entries (5090/5070 Ti/5080 new) + conservative generic entry, flows into gpu_name/fb_info/bus_pci_info/BAR_info/GR_info/clk_info/PMGR; ④ `identity_statics.rs`: new `Gb203_5080` class (2.62 GHz/16 GiB), present-unpinned -> `Unpinned`, flows into QAI NodePerfData/AdapterPerfData + segments FB ceiling.
+- **Tests:** 9 new + 1 extended (probe threading, classification precedence, conservative-unknown, per-board serving incl. 5070 Ti name/16 GB/DEV_2C05 everywhere, UMDRIVERPRIVATE device id, segment ceiling, live QAI path).
+- **Pre-existing unrelated note:** `gsp_session::tests::gr_construction_orders_member_tokens` fails under direct `cargo test` in kernel-wddm/ (dev profile) on the base commit too — not part of the gate's miniport configuration, untouched; documented in notes. Hygiene follow-up candidate.
+
+Next offline candidate: register #10 remaining statics (CPU-side clock fallback tables, AdapterPerfDataCaps/Power unit/FanRPM/GpuVersion VBIOS source) — audit + identity-aware where pinned. Then re-attempt prep (runbook refresh to current HEAD).
+
+---
 ## 2026-12-20 (cont.) — GB203 identity correctness (identity-statics agent, 9b99a27): F9 big fix — 5070 Ti was served as "RTX 5090 / 32 GB / DEV_2b85"
 
 **Agent `identity-statics` completed.** Commit `9b99a27` on main, gate 6/6 [V], workspace 574 passed / 0 failed, miniport callbacks 308 passed. Offline only, not pushed by agent (parent pushed). Notes: `target/agent-notes/identity-statics.md` (20-finding audit table with file:line + pinned/unpinned verdicts).
