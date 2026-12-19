@@ -4131,7 +4131,18 @@ mod tests {
         for (c, len) in [
             (cmd::NV2080_CTRL_CMD_GPU_GET_GID_INFO, 268usize),
             (cmd::NV2080_CTRL_CMD_CLK_GET_INFO, 12),
-            (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS, 12),
+            // PMGR power telemetry: the pinned legacy-non-privileged 0xa6xx
+            // IDs [E Linux hwmon_telemetry.rs:32-46 + O captured 615] at their
+            // pinned reply sizes (0xa613 at the 580.x size; the R620 size is
+            // unverified [A] R-3 and the fallback accepts any buffer covering
+            // the pinned fields).
+            (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO, 11680),
+            (cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS, 16916),
+            (cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO, 8620),
+            (
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET,
+                8,
+            ),
             (cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS, 8),
             (cmd::NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS, 48),
             (cmd::NV2080_CTRL_CMD_BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS, 4),
@@ -4161,6 +4172,223 @@ mod tests {
             }
             let rsp = RmControlInlineHeader::decode(&pkt[0x30..0x44]).unwrap();
             assert_eq!(rsp.status, NvStatus::OK.0, "control {c:#x} failed");
+        }
+    }
+
+    /// Register item R-4 and the PMGR mislabel fix (pins in
+    /// `target/agent-notes/rea-backlog.md` Item 1; session notes in
+    /// `target/agent-notes/pmgr-fallback.md`). The CPU-side emulation
+    /// fallback answers the PINNED legacy-non-privileged PMGR power IDs
+    /// `0x2080_a612`, `0x2080_a613`, `0x2080_a618` and `0x2080_a61f`
+    /// with range-checked synthetic values in the pinned reply layouts
+    /// (evidence: E Linux `hwmon_telemetry.rs:32-46`, O captured 615).
+    /// It does NOT answer the unpinned current-encoding IDs `0x2080_2604`
+    /// and `0x2080_2612` (msg 0x04 function-unknown [A] R-1; 0x26xx
+    /// acceptance unpinned [A] R-2); those fall through to `NOT_SUPPORTED`
+    /// like every other unknown ID instead of receiving synthetic
+    /// GV100-pattern values, the anti-pattern Linux `gsp_route.rs:3172-3177`
+    /// warns about.
+    #[test]
+    fn pmgr_cpu_fallback_answers_pinned_a6xx_ids_only() {
+        use crate::gpu::gsp_telemetry as tele;
+        use controls::cmd;
+
+        // Drift guard: the rmapi cmd table, the pinned literals, and the live
+        // telemetry codecs must all agree on the four IDs.
+        for (table, live, pinned) in [
+            (
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO,
+                tele::CMD_PMGR_PWR_MONITOR_GET_INFO,
+                0x2080_a612,
+            ),
+            (
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                tele::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                0x2080_a613,
+            ),
+            (
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO,
+                tele::CMD_PMGR_PWR_POLICY_GET_INFO,
+                0x2080_a618,
+            ),
+            (
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET,
+                tele::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                0x2080_a61f,
+            ),
+        ] {
+            assert_eq!(table, live);
+            assert_eq!(table, pinned);
+        }
+
+        let gb202_boot42 = (0x1b2 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb202 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb202_boot42,
+            boot_id: BootId::decode(0, gb202_boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let hopper_boot42 = (0x180 << 20) | (0xa << 16) | (0x1 << 12);
+        let hopper = ProbedIdentity {
+            boot0: 0,
+            boot42: hopper_boot42,
+            boot_id: BootId::decode(0, hopper_boot42),
+            arch_family: ArchFamily::Hopper,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+
+        // --- 0x2080_a612 PWR_MONITOR_GET_INFO: 11680 B, channelMask @ +0x08 ---
+        let mut info = vec![0xa5u8; tele::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO,
+                &mut info
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(info[0x08..0x0c].try_into().unwrap()), 1);
+        // The range-checked live decoder accepts the synthetic reply.
+        assert_eq!(tele::parse_pwr_monitor_info(&info), Some(1));
+        // "Never invent fields": everything outside the pinned field is left
+        // exactly as the caller provided it.
+        assert!(info[..0x08].iter().all(|&b| b == 0xa5));
+        assert!(info[0x0c..].iter().all(|&b| b == 0xa5));
+        // Range check against the pinned reply size.
+        let mut small = vec![0u8; tele::LEN_PMGR_PWR_MONITOR_GET_INFO - 1];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO,
+                &mut small
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+
+        // --- 0x2080_a613 PWR_MONITOR_GET_STATUS: board mW @ +0x08 ---
+        // Minimal range check (R-3: the R620 reply size is unpinned): any
+        // buffer covering the pinned field is accepted, including the 580.x
+        // size.
+        for len in [0x0cusize, tele::LEN_PMGR_PWR_MONITOR_GET_STATUS] {
+            let mut status = vec![0xa5u8; len];
+            assert_eq!(
+                controls::dispatch_rm_control(
+                    Some(gb202),
+                    cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                    &mut status
+                ),
+                NvStatus::OK
+            );
+            let mw = u32::from_le_bytes(status[0x08..0x0c].try_into().unwrap());
+            assert_eq!(mw, 42_000); // GB202 synthetic draw [A]
+            assert_eq!(tele::decode_pwr_monitor_status(&status), Some(42_000_000));
+            assert!(status[..0x08].iter().all(|&b| b == 0xa5));
+            assert!(status[0x0c..].iter().all(|&b| b == 0xa5));
+        }
+        let mut tiny = [0u8; 8];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &mut tiny
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+        // A non-GB202 identity gets the generic synthetic figures [A].
+        let mut status_h = vec![0u8; tele::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(hopper),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &mut status_h
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(status_h[0x08..0x0c].try_into().unwrap()),
+            38_000
+        );
+
+        // --- 0x2080_a618 PWR_POLICY_GET_INFO: 8620 B, policy hint @ +0x28 ---
+        let mut policy = vec![0xa5u8; tele::LEN_PMGR_PWR_POLICY_GET_INFO];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO,
+                &mut policy
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(policy[0x28], 0x01);
+        assert_eq!(tele::parse_pwr_policy_info(&policy), Some(0x01));
+        assert!(policy[..0x28].iter().all(|&b| b == 0xa5));
+        assert!(policy[0x29..].iter().all(|&b| b == 0xa5));
+        let mut small = vec![0u8; tele::LEN_PMGR_PWR_POLICY_GET_INFO - 1];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO,
+                &mut small
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+
+        // --- 0x2080_a61f PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET: 8 B, cap @ +0x04 ---
+        let mut cap = [0xa5u8; 8];
+        cap[0] = 0x01; // request: policy index 1 (pinned request layout [E])
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET,
+                &mut cap
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(cap[0x04..0x08].try_into().unwrap()),
+            575_000
+        );
+        assert_eq!(tele::decode_pwr_policy_limit(&cap), Some(575_000_000));
+        // The +0x00 reply word is unpinned [A]: left as the caller provided it.
+        assert_eq!(cap[0], 0x01);
+        assert!(cap[1..4].iter().all(|&b| b == 0xa5));
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb202),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET,
+                &mut tiny
+            ),
+            NvStatus::INVALID_ARGUMENT
+        );
+        let mut cap_h = [0u8; 8];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(hopper),
+                cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET,
+                &mut cap_h
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(cap_h[0x04..0x08].try_into().unwrap()),
+            300_000
+        );
+
+        // --- The unpinned current-encoding IDs are NOT answered (R-1/R-2) ---
+        for unpinned in [
+            cmd::NV2080_CTRL_CMD_PMGR_MSG_04_CURRENT_ENCODING,
+            cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO_CURRENT_ENCODING,
+        ] {
+            let mut params = [0u8; 12];
+            assert_eq!(
+                controls::dispatch_rm_control(Some(gb202), unpinned, &mut params),
+                NvStatus::NOT_SUPPORTED,
+                "unpinned {unpinned:#x} must not be answered"
+            );
         }
     }
 

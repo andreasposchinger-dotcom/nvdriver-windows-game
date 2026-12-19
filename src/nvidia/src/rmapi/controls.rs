@@ -99,8 +99,61 @@ pub mod cmd {
     pub const NV2080_CTRL_CMD_PERF_GET_UTILIZATION: u32 = 0x2080_2083;
 
     // NV2080_CTRL_PMGR_* / FAN_*
-    pub const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_2604;
-    pub const NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET: u32 = 0x2080_2612;
+    //
+    // PMGR command encoding [E-pub NVIDIA public MIT headers `ctrlxxxx.h` /
+    // `ctrl2080base.h`]: cmd = class[31:16] | category[13:8] | index[7:0], and
+    // the low byte (message index) is identical across category encodings.
+    // `NV2080_CTRL_PMGR` = 0x26 (current), 0xa6 = 0x26 | 0x80
+    // (legacy-non-privileged), 0xe6 = 0x26 | 0xc0 (legacy-privileged). The
+    // 0xa6xx legacy-non-privileged family is the pinned, authoritative encoding
+    // for R620 GSP-RM on Blackwell [E Linux live-580 derivation + O stock 615
+    // userspace capture + O this repo's live-verified legacy-non-privileged
+    // telemetry controls 0x2080_9004 / 0x2080_852b / 0x2080_a097]; whether R620
+    // also accepts the 0x26xx current encoding of the same messages is
+    // unpinned [A] (open register R-2).
+    //
+    // Message-index pins [E Linux `hwmon_telemetry.rs:32-46` + O captured 615
+    // `abi_tests.rs:32`]: msg 0x12 = PWR_MONITOR_GET_INFO, msg 0x13 =
+    // PWR_MONITOR_GET_STATUS, msg 0x18 = PWR_POLICY_GET_INFO, msg 0x1f =
+    // PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET.
+    /// PMGR msg 0x04 in the current (0x26) category encoding. Function unknown
+    /// [A] (open register R-1): no pin exists in the Linux reference, the
+    /// parity notes, or the public headers. The previous label
+    /// `PWR_MONITOR_GET_STATUS` was a mis-transcription — the pinned
+    /// MONITOR_GET_STATUS is msg 0x13. Deliberately NOT answered by the
+    /// CPU-side fallback (falls through to `NOT_SUPPORTED`).
+    pub const NV2080_CTRL_CMD_PMGR_MSG_04_CURRENT_ENCODING: u32 = 0x2080_2604;
+    /// PMGR msg 0x12 = `PWR_MONITOR_GET_INFO` in the current (0x26) category
+    /// encoding. The pinned authoritative encoding of this message is
+    /// legacy-non-privileged `0x2080_a612`
+    /// (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO` below); R620 acceptance of
+    /// this 0x26xx form is unpinned [A] (R-2). The previous label
+    /// `PWR_POLICY_LIMIT_GET` contradicted the msg-0x12 pin (the policy-limit
+    /// read is msg 0x1f). Deliberately NOT answered by the CPU-side fallback.
+    pub const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO_CURRENT_ENCODING: u32 = 0x2080_2612;
+    /// `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO` (`0x2080_a612`, PMGR msg
+    /// 0x12 legacy-non-privileged; pinned reply 11680 B with `channelMask`
+    /// u32 @ +0x08) [E Linux `hwmon_telemetry.rs:32-33` + O captured 615].
+    /// Same ID as `gpu::gsp_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO`.
+    pub const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
+    /// `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS` (`0x2080_a613`, PMGR msg
+    /// 0x13 legacy-non-privileged; board power mW u32 @ +0x08). Reply size
+    /// 16916 B on 580.x, grew to 79936 B in 615 — the R620 size is unverified
+    /// [A] (open register R-3) [E Linux `hwmon_telemetry.rs:35-36` +
+    /// `ga10x_gsp.rs:6977` comment]. Same ID as
+    /// `gpu::gsp_telemetry::CMD_PMGR_PWR_MONITOR_GET_STATUS`.
+    pub const NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
+    /// `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO` (`0x2080_a618`, PMGR msg
+    /// 0x18 legacy-non-privileged; pinned reply 8620 B with the TGP
+    /// policy-index hint u8 @ +0x28) [E Linux `hwmon_telemetry.rs:41` +
+    /// O captured 615]. Same ID as
+    /// `gpu::gsp_telemetry::CMD_PMGR_PWR_POLICY_GET_INFO`.
+    pub const NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
+    /// `NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`
+    /// (`0x2080_a61f`, PMGR msg 0x1f legacy-non-privileged; 8 B with the
+    /// active power cap mW u32 @ +0x04) [E Linux `hwmon_telemetry.rs:45`].
+    /// Same ID as `gpu::gsp_telemetry::CMD_PMGR_PWR_POLICY_LIMIT_GET`.
+    pub const NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET: u32 = 0x2080_a61f;
     pub const NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_2702;
 
     // NV2080_CTRL_NVLINK_* / ECC_*
@@ -779,19 +832,96 @@ fn handle_clk_get_info_v2(identity: Option<ProbedIdentity>, params: &mut [u8]) -
     NvStatus::OK
 }
 
-#[inline(never)]
-fn handle_pmgr_power(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
-    if params.len() < 12 {
-        return NvStatus::INVALID_ARGUMENT;
-    }
-    let (draw_mw, limit_mw) = if specs.pci_device_id == 0x2b85 {
-        (42_000, 575_000)
+/// Synthetic per-chip power figures for the CPU-side PMGR fallback:
+/// `(board draw mW, active power cap mW)`.
+///
+/// Every value is a synthetic emulation placeholder [A] — the fallback runs
+/// only when no live GSP session exists — but each stays inside the
+/// plausibility windows of the live decoders in `gpu::gsp_telemetry` (board
+/// draw `1..=2_000_000` mW, cap `1_000..=2_000_000` mW) so a range-checked
+/// client decodes a plausible value instead of none. The figures mirror the
+/// repo's existing synthetic telemetry table (NVML telemetry in
+/// `rmapi/mod.rs`: 42_000/575_000 mW on GB202, else 38_000/300_000 mW); they
+/// are NOT hardware measurements.
+fn pmgr_synthetic_power_mw(specs: &ChipSpecs) -> (u32, u32) {
+    if specs.pci_device_id == 0x2b85 {
+        (42_000, 575_000) // GB202 / RTX 5090 class
     } else {
         (38_000, 300_000)
-    };
-    wr32(params, 0x00, draw_mw);
-    wr32(params, 0x04, limit_mw);
-    wr32(params, 0x08, limit_mw);
+    }
+}
+
+/// CPU-side emulation of `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO`
+/// (`0x2080_a612`, PMGR msg 0x12 legacy-non-privileged [E/O pinned]).
+///
+/// Pinned reply layout: 11680 B, `channelMask` u32 @ +0x08. The mask value is
+/// synthetic [A] — a single present channel (bit 0) — which satisfies the live
+/// decoder `parse_pwr_monitor_info` (nonzero mask at +0x08). Every other reply
+/// field is unpinned [A] and is left exactly as the caller provided it: the
+/// fallback never invents fields.
+#[inline(never)]
+fn handle_pmgr_pwr_monitor_get_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < crate::gpu::gsp_telemetry::LEN_PMGR_PWR_MONITOR_GET_INFO {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    wr32(params, 0x08, 0x0000_0001); // synthetic channelMask [A]: channel 0 present
+    NvStatus::OK
+}
+
+/// CPU-side emulation of `NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`
+/// (`0x2080_a613`, PMGR msg 0x13 legacy-non-privileged [E pinned]).
+///
+/// Pinned reply field: board power mW u32 @ +0x08 (live decoder
+/// `decode_pwr_monitor_status`, window `1..=2_000_000` mW). The total reply
+/// size is NOT pinned on R620 — 16916 B on 580.x vs 79936 B on 615 [A]
+/// (open register R-3) — so the fallback range-checks only the pinned field
+/// extent (12 B) and accepts any larger client buffer. All other reply fields
+/// are unpinned [A] and left untouched.
+#[inline(never)]
+fn handle_pmgr_pwr_monitor_get_status(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    // Minimal range check: the pinned board-mW field at +0x08..+0x0c [A] (R-3).
+    if params.len() < 0x0c {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let (draw_mw, _) = pmgr_synthetic_power_mw(specs);
+    wr32(params, 0x08, draw_mw);
+    NvStatus::OK
+}
+
+/// CPU-side emulation of `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`
+/// (`0x2080_a618`, PMGR msg 0x18 legacy-non-privileged [E/O pinned]).
+///
+/// Pinned reply layout: 8620 B, TGP policy-index hint u8 @ +0x28
+/// (`policyIdxs[0]` in the live decoder `parse_pwr_policy_info`; `0xff` =
+/// absent). The hint value is synthetic [A]: semantic policy index 1 present,
+/// which is the index libnvidia-ml prefers and the live `0x2080_a61f` probe
+/// loop tries first. Every other reply field is unpinned [A] and left
+/// untouched.
+#[inline(never)]
+fn handle_pmgr_pwr_policy_get_info(params: &mut [u8]) -> NvStatus {
+    if params.len() < crate::gpu::gsp_telemetry::LEN_PMGR_PWR_POLICY_GET_INFO {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    params[0x28] = 0x01; // synthetic policy-index hint [A]: index 1 present
+    NvStatus::OK
+}
+
+/// CPU-side emulation of
+/// `NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET` (`0x2080_a61f`,
+/// PMGR msg 0x1f legacy-non-privileged [E pinned]).
+///
+/// Pinned reply layout: 8 B, active power cap mW u32 @ +0x04 (live decoder
+/// `decode_pwr_policy_limit`, window `1_000..=2_000_000` mW). The request
+/// carries the policy index at `+0x00`; the reply word at `+0x00` is unpinned
+/// [A] and left as the caller provided it. The cap value is synthetic [A]
+/// (see `pmgr_synthetic_power_mw`).
+#[inline(never)]
+fn handle_pmgr_pwr_policy_limit_get(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+    if params.len() < crate::gpu::gsp_telemetry::LEN_PMGR_PWR_POLICY_LIMIT_GET {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    let (_, cap_mw) = pmgr_synthetic_power_mw(specs);
+    wr32(params, 0x04, cap_mw);
     NvStatus::OK
 }
 
@@ -1087,8 +1217,21 @@ pub(super) fn dispatch_registered(
             wr32(params, 0, 1); // 1% idle GPU util
             NvStatus::OK
         }
-        cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS
-        | cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_LIMIT_GET => handle_pmgr_power(&specs, params),
+        // PMGR power telemetry, pinned legacy-non-privileged 0xa6xx IDs [E/O].
+        // The unpinned current-encoding IDs 0x2080_2604 / 0x2080_2612
+        // (msg 0x04 function-unknown [A] R-1; msg 0x12 = MONITOR_GET_INFO but
+        // 0x26xx acceptance unpinned [A] R-2) deliberately fall through to
+        // NOT_SUPPORTED below: answering unpinned IDs with synthetic
+        // GV100-pattern values is the anti-pattern Linux gsp_route.rs:3172-3177
+        // warns about, and no in-repo client sends them.
+        cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_INFO => handle_pmgr_pwr_monitor_get_info(params),
+        cmd::NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS => {
+            handle_pmgr_pwr_monitor_get_status(&specs, params)
+        }
+        cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO => handle_pmgr_pwr_policy_get_info(params),
+        cmd::NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET => {
+            handle_pmgr_pwr_policy_limit_get(&specs, params)
+        }
         cmd::NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS => {
             if params.len() < 8 {
                 return NvStatus::INVALID_ARGUMENT;
