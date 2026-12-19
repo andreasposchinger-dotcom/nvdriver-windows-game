@@ -237,3 +237,471 @@ pub unsafe fn flush_to_file() {
     }
     unsafe { ZwClose(handle) };
 }
+
+/// P0.1 rate-limited kernel performance counters (roadmap
+/// `GAMING_PERF_ROADMAP_MISTRAL_VIBE.md` §3 P0.1, backlog `perf-backlog.md`
+/// §1c P0.1). Readable from user mode through `\\.\NvAdminDevice` via
+/// `IOCTL_NV_ADMIN_READ_PERFCOUNTERS`; runtime gate/clear via
+/// `IOCTL_NV_ADMIN_PERFCOUNTERS_CONTROL`.
+///
+/// All state is fixed statics — **no init call, no allocation, no locks**.
+/// Instrumentation uses only relaxed atomics plus
+/// `KeQueryUnbiasedInterruptTime` (100 ns units, legal at any IRQL), so every
+/// site is safe from PASSIVE_LEVEL to DIRQL and hot paths stay
+/// allocation-free.
+///
+/// Overhead model [A] (no live measurement possible offline):
+/// - gate OFF (`ENABLED = 0`): one relaxed atomic load per site;
+/// - gate ON, not sampled: one load + one relaxed fetch_add (sample
+///   sequence) per sampled site, one load + one fetch_add per plain count;
+/// - sampled (1 in `SAMPLE_EVERY` invocations): two timestamp reads plus the
+///   counter updates.
+/// Default: **ON, rate-limited** (every 1000th invocation), because the
+/// counters exist to make the next live window count; the runtime gate can
+/// turn them fully off. Host-test (`cfg(test)`) builds use a thread-local
+/// gate defaulting OFF so parallel tests cannot perturb the shared statics —
+/// tests opt in on their own thread under `TEST_LOCK`. Timestamps are
+/// 100 ns ticks; `_ns` counters accumulate ticks*100, `_us` counters
+/// accumulate ticks/10.
+pub mod perf {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Read IOCTL: returns the fixed `SNAPSHOT_BYTES` little-endian snapshot.
+    pub const IOCTL_NV_ADMIN_READ_PERFCOUNTERS: u32 = 0x08DE_00F8;
+    /// Control IOCTL: input u32 — bit0 = apply enable, bit1 = enable value,
+    /// bit2 = clear counters + restart the rate window.
+    pub const IOCTL_NV_ADMIN_PERFCOUNTERS_CONTROL: u32 = 0x08DE_00FC;
+
+    pub const SNAPSHOT_MAGIC: u32 = 0x4350_564E; // 'NVPC'
+    pub const SNAPSHOT_VERSION: u32 = 1;
+    pub const SNAPSHOT_BYTES: usize = 0xB8;
+
+    // Latency counter indices (total + sample count each).
+    pub const SUBMIT_CPU_NS: usize = 0;
+    pub const STATE_LOCK_WAIT_NS: usize = 1;
+    pub const FLUSH_TLB_NS: usize = 2;
+    pub const ENQUEUE_TO_DISPATCH_US: usize = 3;
+    pub const DOORBELL_TO_COMPLETE_US: usize = 4;
+    pub const NOTIFY_LATENCY_US: usize = 5;
+    pub const PRESENT_TO_FLIP_COMPLETE_US: usize = 6;
+    pub const LATENCY_COUNT: usize = 7;
+
+    // Plain invocation counters.
+    pub const SUBMITS_TOTAL: usize = 0;
+    pub const MM_MAP_CALLS_TOTAL: usize = 1;
+    pub const VBLANK_WAIT_COUNT: usize = 2;
+    pub const TLB_FLUSHES_TOTAL: usize = 3;
+    pub const COUNT_COUNT: usize = 4;
+
+    /// Runtime gate. Production default ON (1), rate-limited — see module
+    /// docs. Host-test builds use a **thread-local** gate defaulting OFF:
+    /// the miniport tests run in parallel threads and share the counter
+    /// statics, so a test that exercises the counters opts in on its own
+    /// thread (while holding `TEST_LOCK` for the clear/read cycles) and no
+    /// other thread can perturb the counters or pay any overhead.
+    #[cfg(not(test))]
+    static ENABLED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+
+    #[cfg(test)]
+    std::thread_local! {
+        static ENABLED_TEST: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+    }
+
+    #[inline(always)]
+    fn gate_on() -> bool {
+        #[cfg(test)]
+        {
+            ENABLED_TEST.with(|e| e.get() != 0)
+        }
+        #[cfg(not(test))]
+        {
+            ENABLED.load(Ordering::Relaxed) != 0
+        }
+    }
+    /// Sampling period in invocations, default 1000.
+    static SAMPLE_EVERY: AtomicU64 = AtomicU64::new(1000);
+    /// Global sampling sequence shared by all sampled sites.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    /// 100 ns timestamp of the rate-window start (0 until first clear/read).
+    static WINDOW_START: AtomicU64 = AtomicU64::new(0);
+
+    static LATENCY_TOTAL: [AtomicU64; LATENCY_COUNT] = [const { AtomicU64::new(0) }; LATENCY_COUNT];
+    static LATENCY_SAMPLES: [AtomicU64; LATENCY_COUNT] =
+        [const { AtomicU64::new(0) }; LATENCY_COUNT];
+    static COUNTS: [AtomicU64; COUNT_COUNT] = [const { AtomicU64::new(0) }; COUNT_COUNT];
+
+    #[cfg(test)]
+    pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[inline(always)]
+    pub fn enabled() -> bool {
+        gate_on()
+    }
+
+    pub fn set_enabled(on: bool) {
+        #[cfg(test)]
+        {
+            ENABLED_TEST.with(|e| e.set(u8::from(on)));
+        }
+        #[cfg(not(test))]
+        {
+            ENABLED.store(u8::from(on), Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_sample_every(n: u64) {
+        SAMPLE_EVERY.store(n.max(1), Ordering::Relaxed);
+    }
+
+    /// Applies the control-IOCTL word: bit0 apply-enable, bit1 enable value,
+    /// bit2 clear counters + restart the rate window.
+    pub fn apply_control(control: u32) {
+        if control & 1 != 0 {
+            set_enabled(control & 2 != 0);
+        }
+        if control & 4 != 0 {
+            clear();
+        }
+    }
+
+    /// Zeroes every counter and restarts the rate window at now.
+    pub fn clear() {
+        for c in LATENCY_TOTAL
+            .iter()
+            .chain(LATENCY_SAMPLES.iter())
+            .chain(COUNTS.iter())
+        {
+            c.store(0, Ordering::Relaxed);
+        }
+        SEQ.store(0, Ordering::Relaxed);
+        WINDOW_START.store(now_ticks(), Ordering::Relaxed);
+    }
+
+    /// Current 100 ns tick count (`KeQueryUnbiasedInterruptTime`, any IRQL).
+    #[inline(always)]
+    pub fn now_ticks() -> u64 {
+        unsafe { crate::nt::KeQueryUnbiasedInterruptTime() }
+    }
+
+    /// Sampling gate: true when this invocation should be measured. One
+    /// relaxed load when the gate is off; load + fetch_add when on.
+    #[inline(always)]
+    pub fn sample_gate() -> bool {
+        if !gate_on() {
+            return false;
+        }
+        let every = SAMPLE_EVERY.load(Ordering::Relaxed).max(1);
+        SEQ.fetch_add(1, Ordering::Relaxed) % every == 0
+    }
+
+    /// Increments a plain invocation counter (no-op when the gate is off).
+    #[inline(always)]
+    pub fn count(idx: usize) {
+        if !gate_on() {
+            return;
+        }
+        COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds one sampled latency value (already in the counter's unit) and
+    /// increments its sample count. Self-gates on the runtime gate so a gate
+    /// turned off between a stamp and its consume still records nothing; the
+    /// extra check only ever runs on the rare sampled path.
+    #[inline(always)]
+    pub fn add_latency(idx: usize, value: u64) {
+        if !gate_on() {
+            return;
+        }
+        LATENCY_TOTAL[idx].fetch_add(value, Ordering::Relaxed);
+        LATENCY_SAMPLES[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Drop guard measuring a whole region (submit DDI, TLB flush) when the
+    /// sample gate fires. Packed to **8 bytes** of stack (the submit DDIs
+    /// run close to the 1024-byte kernel stack limit). Layout:
+    /// `word = (ticks << 5) | (idx << 2) | (ns_unit << 1) | 1` when sampled
+    /// (bit 0 set), `word == 0` when not sampled — so the unsampled drop
+    /// path is a single compare. 100 ns ticks since boot stay below 2^59
+    /// for ~18'000 years.
+    pub struct LatencyGuard {
+        word: u64,
+    }
+
+    impl LatencyGuard {
+        #[inline(always)]
+        pub fn new(idx: usize, ns_unit: bool) -> Self {
+            let word = if sample_gate() {
+                (now_ticks() << 5) | ((idx as u64) << 2) | ((ns_unit as u64) << 1) | 1
+            } else {
+                0
+            };
+            Self { word }
+        }
+    }
+
+    impl Drop for LatencyGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            if self.word == 0 {
+                return;
+            }
+            let ticks = self.word >> 5;
+            let idx = ((self.word >> 2) & 0x7) as usize;
+            let ns_unit = (self.word >> 1) & 1 != 0;
+            let dt = now_ticks().saturating_sub(ticks);
+            add_latency(
+                idx,
+                if ns_unit {
+                    dt.saturating_mul(100)
+                } else {
+                    dt / 10
+                },
+            );
+        }
+    }
+
+    /// Fixed little-endian snapshot writer (no large stack struct).
+    struct Writer<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+
+    impl Writer<'_> {
+        #[inline(always)]
+        fn u32(&mut self, v: u32) {
+            self.buf[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
+            self.pos += 4;
+        }
+
+        #[inline(always)]
+        fn u64(&mut self, v: u64) {
+            self.buf[self.pos..self.pos + 8].copy_from_slice(&v.to_le_bytes());
+            self.pos += 8;
+        }
+    }
+
+    /// Writes the fixed snapshot into `out`; returns `None` when `out` is
+    /// smaller than `SNAPSHOT_BYTES` (caller maps that to BUFFER_TOO_SMALL).
+    ///
+    /// Layout (all little-endian, version 1):
+    /// ```text
+    /// 0x00 u32 magic 'NVPC'   0x04 u32 version   0x08 u32 enabled
+    /// 0x0C u32 sample_every   0x10 u64 window_start_100ns
+    /// 0x18 u64 read_time_100ns        0x20 u64 qpc_frequency
+    /// 0x28 u64 submits_total          0x30 u64 mm_map_calls_total
+    /// 0x38 u64 vblank_wait_count      0x40 u64 tlb_flushes_total
+    /// 0x48/0x50 submit_cpu_ns total/samples
+    /// 0x58/0x60 state_lock_wait_ns total/samples
+    /// 0x68/0x70 flush_tlb_ns total/samples
+    /// 0x78/0x80 enqueue_to_dispatch_us total/samples
+    /// 0x88/0x90 doorbell_to_complete_us total/samples
+    /// 0x98/0xA0 notify_latency_us total/samples
+    /// 0xA8/0xB0 present_to_flip_complete_us total/samples
+    /// ```
+    /// `tlb_flushes_per_sec` = tlb_flushes_total /
+    /// ((read_time_100ns - window_start_100ns) / 10_000_000), computed
+    /// reader-side; issue the control IOCTL with bit2 before a benchmark
+    /// run to zero the counters and restart the window.
+    pub fn read_into(out: &mut [u8]) -> Option<usize> {
+        if out.len() < SNAPSHOT_BYTES {
+            return None;
+        }
+        let read_time = now_ticks();
+        let mut window = WINDOW_START.load(Ordering::Relaxed);
+        if window == 0 {
+            // First read since load: start the window now so the rate is
+            // never computed against an unbounded interval.
+            WINDOW_START.store(read_time, Ordering::Relaxed);
+            window = read_time;
+        }
+        let mut freq: i64 = 0;
+        unsafe { crate::nt::KeQueryPerformanceCounter(&mut freq) };
+        let mut w = Writer { buf: out, pos: 0 };
+        w.u32(SNAPSHOT_MAGIC);
+        w.u32(SNAPSHOT_VERSION);
+        w.u32(u32::from(gate_on() as u8));
+        w.u32(SAMPLE_EVERY.load(Ordering::Relaxed) as u32);
+        w.u64(window);
+        w.u64(read_time);
+        w.u64(freq as u64);
+        for i in 0..COUNT_COUNT {
+            w.u64(COUNTS[i].load(Ordering::Relaxed));
+        }
+        for i in 0..LATENCY_COUNT {
+            w.u64(LATENCY_TOTAL[i].load(Ordering::Relaxed));
+            w.u64(LATENCY_SAMPLES[i].load(Ordering::Relaxed));
+        }
+        Some(w.pos)
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    //! P0.1 perf-counter unit tests [V] — host-mock sim only; no hardware,
+    //! no VM, no driver load (AGENTS.md §2). The counter statics are shared
+    //! with the dxgk site tests, so every test serializes on `TEST_LOCK` and
+    //! restores production defaults (enabled, every=1000) on drop.
+    use super::perf::*;
+    use std::sync::MutexGuard;
+
+    fn lock() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // Restore the host-test default (gate off) for other tests.
+            set_enabled(false);
+            set_sample_every(1000);
+            clear();
+        }
+    }
+
+    fn read_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    fn read_u64(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+
+    fn snapshot() -> [u8; SNAPSHOT_BYTES] {
+        let mut buf = [0u8; SNAPSHOT_BYTES];
+        assert_eq!(read_into(&mut buf), Some(SNAPSHOT_BYTES));
+        buf
+    }
+
+    #[test]
+    fn gate_off_means_zero_counter_activity() {
+        let _g = lock();
+        let _r = Reset;
+        clear();
+        set_enabled(false);
+        assert!(!sample_gate(), "gate off -> never sampled");
+        count(SUBMITS_TOTAL);
+        add_latency(SUBMIT_CPU_NS, 5);
+        {
+            let _guard = LatencyGuard::new(FLUSH_TLB_NS, true);
+        }
+        let buf = snapshot();
+        assert_eq!(read_u32(&buf, 0x08), 0, "enabled field reads 0");
+        assert_eq!(read_u64(&buf, 0x28), 0, "submits_total stays 0");
+        assert_eq!(read_u64(&buf, 0x48), 0, "submit_cpu total stays 0");
+        assert_eq!(read_u64(&buf, 0x50), 0, "submit_cpu samples stay 0");
+        assert_eq!(read_u64(&buf, 0x68), 0, "flush_tlb total stays 0");
+        assert_eq!(read_u64(&buf, 0x70), 0, "flush_tlb samples stay 0");
+    }
+
+    #[test]
+    fn rate_limiting_samples_every_nth_invocation() {
+        let _g = lock();
+        let _r = Reset;
+        clear();
+        set_enabled(true);
+        set_sample_every(4);
+        let hits = (0..8).filter(|_| sample_gate()).count();
+        assert_eq!(hits, 2, "invocations 0 and 4 of 8 at every=4");
+        set_sample_every(1);
+        assert!(sample_gate(), "every=1 samples everything");
+    }
+
+    #[test]
+    fn latency_guard_and_counts_accumulate() {
+        let _g = lock();
+        let _r = Reset;
+        clear();
+        set_enabled(true);
+        set_sample_every(1);
+        count(SUBMITS_TOTAL);
+        count(SUBMITS_TOTAL);
+        count(MM_MAP_CALLS_TOTAL);
+        {
+            let _guard = LatencyGuard::new(SUBMIT_CPU_NS, true);
+            // Host mock clock advances 10 ticks (1 us) per read.
+        }
+        add_latency(ENQUEUE_TO_DISPATCH_US, 7);
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x28), 2, "submits_total");
+        assert_eq!(read_u64(&buf, 0x30), 1, "mm_map_calls_total");
+        assert_eq!(read_u64(&buf, 0x50), 1, "one submit_cpu sample");
+        assert!(
+            read_u64(&buf, 0x48) >= 1000,
+            "guard measured >= 1 us in ns (mock clock may advance more under parallel tests)"
+        );
+        assert_eq!(read_u64(&buf, 0x78), 7, "enqueue_to_dispatch total");
+        assert_eq!(read_u64(&buf, 0x80), 1, "enqueue_to_dispatch samples");
+    }
+
+    #[test]
+    fn read_format_stable_offsets() {
+        let _g = lock();
+        let _r = Reset;
+        clear();
+        set_enabled(true);
+        set_sample_every(1);
+        count(SUBMITS_TOTAL);
+        count(MM_MAP_CALLS_TOTAL);
+        count(MM_MAP_CALLS_TOTAL);
+        count(VBLANK_WAIT_COUNT);
+        for _ in 0..5 {
+            count(TLB_FLUSHES_TOTAL);
+        }
+        add_latency(SUBMIT_CPU_NS, 111);
+        add_latency(STATE_LOCK_WAIT_NS, 222);
+        add_latency(FLUSH_TLB_NS, 333);
+        add_latency(ENQUEUE_TO_DISPATCH_US, 444);
+        add_latency(DOORBELL_TO_COMPLETE_US, 555);
+        add_latency(NOTIFY_LATENCY_US, 666);
+        add_latency(PRESENT_TO_FLIP_COMPLETE_US, 777);
+        let buf = snapshot();
+        assert_eq!(read_u32(&buf, 0x00), SNAPSHOT_MAGIC);
+        assert_eq!(read_u32(&buf, 0x04), SNAPSHOT_VERSION);
+        assert_eq!(read_u32(&buf, 0x08), 1, "enabled");
+        assert_eq!(read_u32(&buf, 0x0C), 1, "sample_every");
+        assert_eq!(read_u64(&buf, 0x20), 10_000_000, "host mock QPC frequency");
+        assert_eq!(read_u64(&buf, 0x28), 1, "submits_total");
+        assert_eq!(read_u64(&buf, 0x30), 2, "mm_map_calls_total");
+        assert_eq!(read_u64(&buf, 0x38), 1, "vblank_wait_count");
+        assert_eq!(read_u64(&buf, 0x40), 5, "tlb_flushes_total");
+        assert_eq!(read_u64(&buf, 0x48), 111, "submit_cpu_ns total");
+        assert_eq!(read_u64(&buf, 0x50), 1, "submit_cpu samples");
+        assert_eq!(read_u64(&buf, 0x58), 222, "state_lock_wait_ns total");
+        assert_eq!(read_u64(&buf, 0x60), 1, "state_lock_wait samples");
+        assert_eq!(read_u64(&buf, 0x68), 333, "flush_tlb_ns total");
+        assert_eq!(read_u64(&buf, 0x70), 1, "flush_tlb samples");
+        assert_eq!(read_u64(&buf, 0x78), 444, "enqueue_to_dispatch_us total");
+        assert_eq!(read_u64(&buf, 0x88), 555, "doorbell_to_complete_us total");
+        assert_eq!(read_u64(&buf, 0x98), 666, "notify_latency_us total");
+        assert_eq!(
+            read_u64(&buf, 0xA8),
+            777,
+            "present_to_flip_complete_us total"
+        );
+        let window = read_u64(&buf, 0x10);
+        let read_time = read_u64(&buf, 0x18);
+        assert!(read_time >= window, "read time never precedes window start");
+        // A too-small output buffer is rejected (caller maps to
+        // BUFFER_TOO_SMALL) so partial snapshots are never parsed.
+        let mut small = [0u8; SNAPSHOT_BYTES - 1];
+        assert_eq!(read_into(&mut small), None);
+    }
+
+    #[test]
+    fn control_word_semantics() {
+        let _g = lock();
+        let _r = Reset;
+        clear();
+        set_enabled(true);
+        apply_control(1); // apply enable, value 0 -> off
+        assert!(!enabled());
+        apply_control(1 | 2); // apply enable, value 1 -> on
+        assert!(enabled());
+        count(SUBMITS_TOTAL);
+        apply_control(4); // clear counters + restart window
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x28), 0, "clear zeroed submits_total");
+        assert!(enabled(), "clear does not change the gate");
+    }
+}

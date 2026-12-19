@@ -41,6 +41,28 @@ impl SpinLock {
         }
     }
 
+    /// P0.1: like `lock_raise_to_dpc`, but records the acquisition wait time
+    /// into the `state_lock_wait_ns` perf counter when the sample gate fires
+    /// (roadmap P0.1; used only at the named submit-path sites so the extra
+    /// gate check never reaches unrelated lock users). Timestamp reads use
+    /// `KeQueryUnbiasedInterruptTime` (any IRQL); no locks or allocation.
+    /// `#[inline(never)]` keeps the measurement locals out of the caller's
+    /// stack frame — the submit DDIs run close to the 1024-byte limit.
+    #[inline(never)]
+    pub unsafe fn lock_raise_to_dpc_perf(&self) -> SpinLockGuard<'_> {
+        if !crate::klog::perf::sample_gate() {
+            return unsafe { self.lock_raise_to_dpc() };
+        }
+        let t0 = crate::klog::perf::now_ticks();
+        let guard = unsafe { self.lock_raise_to_dpc() };
+        let dt = crate::klog::perf::now_ticks().saturating_sub(t0);
+        crate::klog::perf::add_latency(
+            crate::klog::perf::STATE_LOCK_WAIT_NS,
+            dt.saturating_mul(100),
+        );
+        guard
+    }
+
     /// Acquires the spinlock when already executing at `DISPATCH_LEVEL` (e.g., inside `DxgkDdiDpcRoutine`).
     #[inline]
     pub unsafe fn lock_at_dpc(&self) -> SpinLockDpcGuard<'_> {

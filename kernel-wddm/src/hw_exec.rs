@@ -105,6 +105,10 @@ const BAR0_L2_SYSMEM_INVALIDATE_COMPLETED: u32 = 0x00b8_0f14;
 /// cache invalidation so newly updated PTEs/PDEs and user-mode pushbuffers are immediately coherent.
 #[inline(never)]
 pub fn flush_tlb_gb202(bar0: &mut MappedBar0) {
+    // P0.1: rate-limited flush latency + flush count (fixed statics, no
+    // locks, any IRQL — see klog::perf docs).
+    let _perf = crate::klog::perf::LatencyGuard::new(crate::klog::perf::FLUSH_TLB_NS, true);
+    crate::klog::perf::count(crate::klog::perf::TLB_FLUSHES_TOTAL);
     fence(Ordering::SeqCst);
     // Drain posted BAR1 PCIe writes into FB/L2 (NV_UFLUSH_FB_FLUSH = 0x0007_0000).
     bar0.write32(BAR0_UFLUSH_FB_FLUSH, 1);
@@ -275,6 +279,14 @@ pub struct HwChannel {
     pub sem_cpu_va: AtomicU64,
     pub pending_since_us: AtomicU64,
     pub hung_logged: AtomicU32,
+    /// P0.1 doorbell→complete handoff: `submit_async` call sites stamp the
+    /// doorbell-ring time here when the perf sample gate fires (0 = none
+    /// pending); the poller's completion-observation site consumes it.
+    pub last_doorbell_at: AtomicU64,
+    /// P0.1 observation→notify handoff: the poller stamps the completion
+    /// observation time here (sampled completions only); `retire_submissions`
+    /// consumes it to measure `notify_latency_us`.
+    pub last_observed_at: AtomicU64,
     pub instance_dma: Option<DmaAllocation>,
     pub userd_dma: Option<DmaAllocation>,
     pub mthdbuf_dma: Option<DmaAllocation>,
@@ -2204,6 +2216,12 @@ impl HwExecManager {
             }
             fence(Ordering::SeqCst);
             bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+            // P0.1: primary doorbell rung — stamp for the doorbell→complete
+            // handoff when the perf sample gate fires.
+            if crate::klog::perf::sample_gate() {
+                ch.last_doorbell_at
+                    .store(crate::klog::perf::now_ticks(), Ordering::Relaxed);
+            }
         }
 
         // 2. Enqueue sibling subcontext entries (slot 1..=num_sibs) onto their dedicated TSG sibling channels.
@@ -2525,6 +2543,8 @@ impl HwExecManager {
         if pa == 0 || (pa & 0xfff) != 0 {
             return 0;
         }
+        // P0.1: count the per-walk map (mm_map_calls_per_submit numerator).
+        crate::klog::perf::count(crate::klog::perf::MM_MAP_CALLS_TOTAL);
         let p = unsafe { crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE) };
         if p.is_null() {
             return 0;
@@ -2642,6 +2662,8 @@ impl HwExecManager {
             }
             let ptr = ring.as_mut_ptr().cast::<u64>();
             let pos = start + u32::from(wait) + page.dst;
+            // P0.1: count the per-submit staging map (mm_map_calls numerator).
+            crate::klog::perf::count(crate::klog::perf::MM_MAP_CALLS_TOTAL);
             let map = unsafe { crate::nt::MmMapIoSpaceEx(hpa, 4096, crate::nt::PAGE_READWRITE) };
             if map.is_null() {
                 return Err(9);
@@ -2838,6 +2860,13 @@ impl HwExecManager {
         };
         fence(Ordering::SeqCst);
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, token);
+        // P0.1: doorbell rung — stamp for the doorbell→complete handoff when
+        // the perf sample gate fires.
+        if crate::klog::perf::sample_gate() {
+            self.channels[ch_idx]
+                .last_doorbell_at
+                .store(crate::klog::perf::now_ticks(), Ordering::Relaxed);
+        }
     }
 
     /// Reads D3D12 GPFIFO entries from GPU memory and submits them in-order to the channel.

@@ -17,7 +17,7 @@ use crate::admin::{
     clear_active_adapter_ctx, destroy_admin_device, ensure_admin_device_created,
     hook_major_functions, set_active_adapter_ctx,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[path = "boot_registry.rs"]
 pub mod boot_registry;
@@ -307,7 +307,8 @@ impl DxgkInterface {
 /// Adapter dispatch FIFO. A preemption uses only its tag, ticket and
 /// four argument words. Submissions own decoded spans until dispatch.
 #[repr(C)]
-#[derive(Copy, Clone)]
+// Copy/Clone intentionally not derived: the P0.1 `enqueued_at` handoff field
+// is an AtomicU64 (consumed through a shared slot reference at dispatch).
 pub struct PendingD3dSub {
     preempt_ticket: u64,
     preempt_flags: u32,
@@ -328,6 +329,10 @@ pub struct PendingD3dSub {
     pub sub_counts: [u32; GP_CHANNELS],
     pub sub_offsets: [u32; GP_CHANNELS],
     pub pre_gp: [u64; paging::DESCRIPTORS],
+    /// P0.1 enqueue→dispatch handoff: enqueue time in 100 ns ticks when the
+    /// perf sample gate fired at submit enqueue (0 = not sampled). Stamped
+    /// before the tail publish; consumed by the poller at dispatch.
+    enqueued_at: AtomicU64,
 }
 
 /// Depth of the pre-allocated present flip queue. Direct-flip presents are
@@ -345,6 +350,9 @@ struct PresentFlipRecord {
     address: u64,
     segment: u32,
     pending: bool,
+    /// P0.1 present→flip-complete handoff: enqueue time in 100 ns ticks
+    /// when the perf sample gate fired at push (0 = not sampled).
+    enqueued_at: u64,
 }
 
 /// Pre-allocated flip-completion queue mapping direct-flip presents to the
@@ -368,6 +376,7 @@ impl PresentFlipQueue {
                 address: 0,
                 segment: 0,
                 pending: false,
+                enqueued_at: 0,
             }; PRESENT_FLIP_QUEUE_DEPTH],
             next_seq: 0,
             completed: 0,
@@ -380,12 +389,19 @@ impl PresentFlipQueue {
         let slot = self.records.iter_mut().find(|r| !r.pending)?;
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
+        // P0.1: stamp the enqueue time when the perf sample gate fires.
+        let enqueued_at = if klog::perf::sample_gate() {
+            klog::perf::now_ticks()
+        } else {
+            0
+        };
         *slot = PresentFlipRecord {
             seq,
             head,
             address,
             segment,
             pending: true,
+            enqueued_at,
         };
         Some(seq)
     }
@@ -5287,6 +5303,61 @@ fn signal_poller_wakeup(ctx: &WddmAdapterContext) {
     unsafe { KeSetEvent(core::ptr::addr_of!(ctx.poller_event).cast_mut(), 0, 0) };
 }
 
+/// P0.1: stamp the enqueue time into a FIFO slot when the perf sample gate
+/// fires (0 = not sampled). Called before the tail publish so the consumer
+/// never observes an unstamped slot; consumed at dispatch by
+/// `record_dispatch_perf`.
+#[inline(always)]
+fn stamp_enqueue_perf(slot: &PendingD3dSub) {
+    let ts = if klog::perf::sample_gate() {
+        klog::perf::now_ticks()
+    } else {
+        0
+    };
+    slot.enqueued_at.store(ts, Ordering::Relaxed);
+}
+
+/// P0.1: consume a stamped enqueue timestamp at dispatch (poller pickup of
+/// the slot) and record `enqueue_to_dispatch_us`. No-op for unstamped slots.
+#[inline(always)]
+fn record_dispatch_perf(item: &PendingD3dSub) {
+    let t0 = item.enqueued_at.swap(0, Ordering::Relaxed);
+    if t0 != 0 {
+        let dt = klog::perf::now_ticks().saturating_sub(t0);
+        klog::perf::add_latency(klog::perf::ENQUEUE_TO_DISPATCH_US, dt / 10);
+    }
+}
+
+/// P0.1 (poller completion-observation site): consume a pending doorbell
+/// stamp into `doorbell_to_complete_us` and publish the observation time for
+/// the `notify_latency_us` handoff. Costs one relaxed load when no doorbell
+/// stamp is pending (the common case at the default 1/1000 sampling).
+#[inline(always)]
+fn observe_completion_perf(ch: &crate::hw_exec::HwChannel) {
+    let t_db = ch.last_doorbell_at.load(Ordering::Relaxed);
+    if t_db == 0 {
+        return;
+    }
+    let t_obs = klog::perf::now_ticks();
+    ch.last_doorbell_at.store(0, Ordering::Relaxed);
+    klog::perf::add_latency(
+        klog::perf::DOORBELL_TO_COMPLETE_US,
+        t_obs.saturating_sub(t_db) / 10,
+    );
+    ch.last_observed_at.store(t_obs, Ordering::Relaxed);
+}
+
+/// P0.1 (`retire_submissions`): consume a channel's pending observation
+/// timestamp into `newest` for the notify-latency handoff to the DIRQL
+/// completion window.
+#[inline(always)]
+fn consume_observation_perf(ch: &crate::hw_exec::HwChannel, newest: &mut u64) {
+    let t = ch.last_observed_at.swap(0, Ordering::Relaxed);
+    if t > *newest {
+        *newest = t;
+    }
+}
+
 /// P1a: idle wait for the poller. Sleeps on `poller_event` with the same
 /// bounded 1 ms relative timeout the previous `KeDelayExecutionThread`
 /// idle sleep used, so the poller still polls periodically even if a
@@ -5374,6 +5445,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                             .compare_exchange(not, done, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                         {
+                            // P0.1: completion observed — consume a pending
+                            // doorbell stamp and publish the observation time.
+                            observe_completion_perf(ch);
                             ch.pending_since_us.store(now_us, Ordering::Release);
                             ch.hung_logged.store(0, Ordering::Release);
                             if done == sub {
@@ -6589,6 +6663,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         // 621.01 140DE272E-27BA, no submission and no notification.
         return NtStatus::SUCCESS.raw();
     }
+    // P0.1: whole-DDI CPU time (sampled) + submit invocation count.
+    let _perf_submit = klog::perf::LatencyGuard::new(klog::perf::SUBMIT_CPU_NS, true);
+    klog::perf::count(klog::perf::SUBMITS_TOTAL);
     let ctx = unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
     let arg = unsafe { &*args };
     let fence_id = arg.submission_fence_id;
@@ -6661,7 +6738,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         };
     let ticket;
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // P0.1: timed acquisition (state_lock_wait_ns) at the submit path.
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc_perf() };
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let defer = head != tail || owner.is_none() || wait_for_ring;
@@ -6696,6 +6774,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             slot.pre_n = u16::from(entry.is_some());
             slot.pre_gp[0] = entry.unwrap_or(0);
             ctx.lanes[i].queued.fetch_add(1, Ordering::AcqRel);
+            // P0.1: stamp before the tail publish (enqueue→dispatch handoff).
+            stamp_enqueue_perf(slot);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             // P1a: wake the poller for the newly enqueued slot. Legal at
@@ -6730,7 +6810,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     // completions without waiting for the idle timeout.
     signal_poller_wakeup(ctx);
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // P0.1: timed acquisition (state_lock_wait_ns) at the submit path.
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc_perf() };
         let records = &mut ctx.tracking[i];
         if let Some(finished) = done {
             records.end_issue(ticket, finished);
@@ -6770,6 +6851,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         // This wrapper has a different contract from legacy submit.
         return NtStatus::NOT_SUPPORTED.raw();
     }
+    // P0.1: whole-DDI CPU time (sampled) + submit invocation count.
+    let _perf_submit = klog::perf::LatencyGuard::new(klog::perf::SUBMIT_CPU_NS, true);
+    klog::perf::count(klog::perf::SUBMITS_TOTAL);
     let arg = unsafe { &*args };
     // 621.01 1418A39CF -> 140E3BD96-BE2C. Check presence before
     // interpreting the reusable private block or reserving a GP sequence.
@@ -6875,7 +6959,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     None
                 };
                 let effective = {
-                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+                    // P0.1: timed acquisition (state_lock_wait_ns).
+                    let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc_perf() };
                     let resolved = ctx.wddm_state.effective_gp(ch, redirect);
                     if let Some((id, _)) = resolved
                         && id != ch
@@ -7030,7 +7115,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     {
-        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
+        // P0.1: timed acquisition (state_lock_wait_ns) at the submit path.
+        let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc_perf() };
         let head = ctx.d3d_q_head.load(Ordering::Acquire);
         let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
         let records = &mut ctx.tracking[queue_index];
@@ -7121,6 +7207,8 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             slot.sub_offsets = d3d_sub_offsets;
             let _ = ctx.wddm_state.submit_command(ch, fence_id, true);
             ctx.lanes[queue_index].queued.fetch_add(1, Ordering::AcqRel);
+            // P0.1: stamp before the tail publish (enqueue→dispatch handoff).
+            stamp_enqueue_perf(slot);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
             // P1a: wake the poller for the newly enqueued slot (legal at
@@ -7265,6 +7353,9 @@ struct CompletionWindow<'a> {
     target: CompletionTarget<'a>,
     records: &'a mut scheduler::Tracking,
     progress: &'a mut paging::completion::Progress,
+    /// P0.1 notify-latency handoff: newest poller observation timestamp
+    /// (100 ns ticks, 0 = none sampled), consumed once at the first report.
+    obs_hint: u64,
 }
 
 /// DIRQL, synchronous and nonpageable. The initiating thread already
@@ -7291,6 +7382,14 @@ unsafe extern "system" fn sync_completion_window(data: Pvoid) -> u8 {
             // even when the same sample completes several records.
             if event != scheduler::Retirement::Report {
                 return;
+            }
+            // P0.1: observation→notify latency, consumed once per window.
+            // Atomics + interrupt-time read only — no locks, no channel
+            // access, no allocation (DIRQL-safe per this callback's contract).
+            if window.obs_hint != 0 {
+                let dt = klog::perf::now_ticks().saturating_sub(window.obs_hint);
+                window.obs_hint = 0;
+                klog::perf::add_latency(klog::perf::NOTIFY_LATENCY_US, dt / 10);
             }
             window.progress.publish_ticket(engine, record);
             lane.completed.store(record.fence, Ordering::Release);
@@ -7378,6 +7477,7 @@ fn retire_submissions(
                 && rec.private_kind == 0
         });
     }
+    let mut newest_obs = 0u64;
     records.observe(|r| {
         let Some(hw) = hw else {
             return false;
@@ -7386,7 +7486,7 @@ fn retire_submissions(
             return false;
         };
         let ch = &hw.channels[index];
-        !ch.primary_bound()
+        let ready = !ch.primary_bound()
             && ch.node_ordinal == node
             && ch.chan_handle == r.channel
             && ch.engine_ordinal.load(Ordering::Acquire) == engine
@@ -7395,7 +7495,13 @@ fn retire_submissions(
                 .notified_fence
                 .load(Ordering::Acquire)
                 .wrapping_sub(r.fence) as i32)
-                >= 0
+                >= 0;
+        if ready {
+            // P0.1: consume the poller's observation timestamp for the
+            // notify-latency handoff (sampled completions only).
+            consume_observation_perf(ch, &mut newest_obs);
+        }
+        ready
     });
     let iface = target.interface;
     let lane = target.lane;
@@ -7406,6 +7512,7 @@ fn retire_submissions(
             target,
             records,
             progress,
+            obs_hint: newest_obs,
         };
         let mut returned = 0;
         // No entry leaves every record intact. If Windows ran the callback
@@ -7468,6 +7575,8 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
             }
             any_pending = true;
             let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
+            // P0.1: consume any stamped enqueue timestamp (submit slots).
+            record_dispatch_perf(item);
             let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
                 // Bug 2472 / 140e39310: even a corrupt slot is consumed;
                 // a pinned head would block the whole adapter FIFO.
@@ -8288,6 +8397,15 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
                     // the total completed count for first-live-run triage).
                     (rec, (*adapter).present_flips.completed)
                 };
+                // P0.1: vblank-driven flip completion count + present→flip
+                // latency for sampled enqueues (atomics only, DISPATCH_LEVEL).
+                if let Some(r) = completed {
+                    klog::perf::count(klog::perf::VBLANK_WAIT_COUNT);
+                    if r.enqueued_at != 0 {
+                        let dt = klog::perf::now_ticks().saturating_sub(r.enqueued_at);
+                        klog::perf::add_latency(klog::perf::PRESENT_TO_FLIP_COMPLETE_US, dt / 10);
+                    }
+                }
                 static DONE_LOG: AtomicU32 = AtomicU32::new(0);
                 if DONE_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
                     let (seq, addr) = completed.map_or((0u64, 0u64), |r| (r.seq, r.address));
@@ -10938,6 +11056,254 @@ mod p1a_poller_wakeup_tests {
         assert!(
             trace.iter().any(|e| (e.0, e.1) == (7, ev)),
             "virtual enqueue must KeSetEvent the poller event; trace: {trace:?}"
+        );
+        free_ctx(ctx);
+    }
+}
+
+#[cfg(test)]
+mod p01_perf_counter_tests {
+    //! P0.1 perf-counter site-wiring tests [V] — host-mock sim only; no
+    //! hardware, no VM, no driver load (AGENTS.md §2). Counter statics are
+    //! shared with `klog::perf_tests`, so every test serializes on
+    //! `klog::perf::TEST_LOCK` and restores production defaults on drop.
+    use super::*;
+    use crate::host::set_irql;
+    use crate::klog::perf;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        perf::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // Restore the host-test default (gate off) for other tests.
+            perf::set_enabled(false);
+            perf::set_sample_every(1000);
+            perf::clear();
+        }
+    }
+
+    fn read_u64(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+
+    fn snapshot() -> [u8; perf::SNAPSHOT_BYTES] {
+        let mut buf = [0u8; perf::SNAPSHOT_BYTES];
+        assert_eq!(perf::read_into(&mut buf), Some(perf::SNAPSHOT_BYTES));
+        buf
+    }
+
+    /// Same fixture shape as the P1a tests: zeroed adapter storage with the
+    /// typed fields the submit paths touch, plus a live zeroed `hw_exec`.
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let mut storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = storage.as_mut_ptr();
+        let mut ctx = unsafe {
+            (&raw mut (*p).dxgk_interface).write(DxgkInterface::empty());
+            (&raw mut (*p).state_lock).write(SpinLock::uninit());
+            (&raw mut (*p).bar0_map).write(MappedBar0::unmapped());
+            (&raw mut (*p).adapter).write(GpuAdapter::new_added());
+            (&raw mut (*p).rm_server).write(RmServer::new());
+            (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
+            (&raw mut (*p).wddm_state).write(WddmState::new());
+            (&raw mut (*p).display).write(DisplayEngine::new());
+            storage.assume_init()
+        };
+        unsafe {
+            ctx.state_lock.init();
+            ctx.dispatch_mutex.init();
+            ctx.paging_mutex.init();
+            ctx.paging_events.init();
+            ctx.hw_exec = HwExecManager::alloc_uninit();
+        }
+        assert!(!ctx.hw_exec.is_null());
+        ctx
+    }
+
+    fn free_ctx(mut ctx: std::boxed::Box<WddmAdapterContext>) {
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
+
+    /// Drives `dxgk_ddi_submit_command` down the deferred FIFO enqueue path
+    /// (gsp_lock held -> owner None -> defer = true), like the P1a tests.
+    fn drive_deferred_legacy_submit(ctx: &mut WddmAdapterContext, fence: u32) -> NtStatusRaw {
+        let held = GspLockGuard::acquire(unsafe { &*core::ptr::addr_of!(ctx.gsp_lock) });
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.submission_fence_id = fence;
+        arg.node_ordinal = 0;
+        arg.engine_ordinal = 0;
+        let st = unsafe { dxgk_ddi_submit_command(core::ptr::from_mut(ctx).cast(), &arg) };
+        drop(held);
+        st
+    }
+
+    #[test]
+    fn submit_path_counts_samples_and_enqueue_handoff() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        perf::set_enabled(true);
+        perf::set_sample_every(1);
+        let mut ctx = test_ctx();
+        assert_eq!(
+            drive_deferred_legacy_submit(&mut ctx, 1),
+            NtStatus::SUCCESS.raw()
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1, "slot enqueued");
+        // Enqueue stamp landed on slot 0 before the tail publish.
+        assert!(
+            ctx.d3d_q[0].enqueued_at.load(Ordering::Relaxed) != 0,
+            "sampled enqueue must stamp the slot"
+        );
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x28), 1, "submits_total counted");
+        assert_eq!(read_u64(&buf, 0x50), 1, "submit_cpu_ns sampled once");
+        assert!(
+            read_u64(&buf, 0x60) >= 1,
+            "state_lock_wait_ns sampled at the timed submit-path lock"
+        );
+        // Dispatch-side consume of the stamped slot.
+        record_dispatch_perf(&ctx.d3d_q[0]);
+        assert_eq!(
+            ctx.d3d_q[0].enqueued_at.load(Ordering::Relaxed),
+            0,
+            "dispatch consumed the stamp"
+        );
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x80), 1, "enqueue_to_dispatch_us sampled");
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn gate_off_zero_counter_activity_at_sites() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        perf::set_enabled(false);
+        let mut ctx = test_ctx();
+        assert_eq!(
+            drive_deferred_legacy_submit(&mut ctx, 1),
+            NtStatus::SUCCESS.raw(),
+            "submit still works with the gate off"
+        );
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ctx.d3d_q[0].enqueued_at.load(Ordering::Relaxed),
+            0,
+            "no stamp while disabled"
+        );
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x28), 0, "no submit counted while disabled");
+        assert_eq!(read_u64(&buf, 0x50), 0, "no submit_cpu samples");
+        assert_eq!(read_u64(&buf, 0x60), 0, "no lock-wait samples");
+        assert_eq!(read_u32(&buf, 0x08), 0, "enabled field reads 0");
+        free_ctx(ctx);
+    }
+
+    fn read_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn flush_tlb_counts_and_samples() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        perf::set_enabled(true);
+        perf::set_sample_every(1);
+        let mut ctx = test_ctx();
+        // Host-mock BAR0: MmMapIoSpace backs the mapping with real memory, so
+        // the flush's MMIO reads/writes are ordinary volatile accesses (the
+        // mock memory stays zero except where the flush itself writes).
+        ctx.bar0_map = unsafe {
+            MappedBar0::map(nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x800000,
+            })
+        }
+        .expect("host mock BAR0 map");
+        crate::hw_exec::flush_tlb_gb202(&mut ctx.bar0_map);
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x40), 1, "tlb_flushes_total counted");
+        assert_eq!(read_u64(&buf, 0x70), 1, "flush_tlb_ns sampled once");
+        assert!(read_u64(&buf, 0x68) > 0, "flush latency measured");
+        unsafe { ctx.bar0_map.unmap() };
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn vblank_dpc_counts_present_flip_completion() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        perf::set_enabled(true);
+        perf::set_sample_every(1);
+        let mut ctx = test_ctx();
+        ctx.present_flips = PresentFlipQueue::new();
+        // Sampled push stamps the flip record's enqueue time.
+        ctx.present_flips
+            .push(0, 0x1_0000_0000, 1)
+            .expect("flip queued");
+        ctx.display_vblank_pending.store(1, Ordering::SeqCst);
+        // The DPC runs at DISPATCH_LEVEL in production; the host harness
+        // asserts TEST_IRQL == 2 on the AtDpcLevel entry points.
+        set_irql(2);
+        unsafe { dxgk_ddi_dpc_routine(core::ptr::from_mut(&mut *ctx).cast()) };
+        set_irql(0);
+        assert_eq!(ctx.present_flips.completed, 1, "flip retired by the DPC");
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x38), 1, "vblank_wait_count incremented");
+        assert_eq!(
+            read_u64(&buf, 0xB0),
+            1,
+            "present_to_flip_complete_us sampled once"
+        );
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn doorbell_observation_handoff() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        perf::set_enabled(true);
+        perf::set_sample_every(1);
+        let ctx = test_ctx();
+        let hw = unsafe { &*ctx.hw_exec };
+        let ch = &hw.channels[0];
+        // Stamp a doorbell time (as submit_async_ex/publish_group_sync do
+        // when the gate fires), then consume it at the observation site.
+        let t0 = perf::now_ticks();
+        ch.last_doorbell_at.store(t0, Ordering::Relaxed);
+        observe_completion_perf(ch);
+        assert_eq!(
+            ch.last_doorbell_at.load(Ordering::Relaxed),
+            0,
+            "doorbell stamp consumed"
+        );
+        assert!(
+            ch.last_observed_at.load(Ordering::Relaxed) != 0,
+            "observation time published for the notify handoff"
+        );
+        let buf = snapshot();
+        assert_eq!(read_u64(&buf, 0x90), 1, "doorbell_to_complete_us sampled");
+        // Retire-side consume of the observation timestamp.
+        let mut newest = 0u64;
+        consume_observation_perf(ch, &mut newest);
+        assert!(newest != 0, "retire consumed the observation time");
+        assert_eq!(ch.last_observed_at.load(Ordering::Relaxed), 0);
+        // No pending stamp -> the observation site is a no-op (one load).
+        observe_completion_perf(ch);
+        let buf = snapshot();
+        assert_eq!(
+            read_u64(&buf, 0x90),
+            1,
+            "no double sample without a pending stamp"
         );
         free_ctx(ctx);
     }

@@ -495,7 +495,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     let supported_ioctl = ioctl == IOCTL_NV_ADMIN_ESCAPE
         || ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS
         || ioctl == IOCTL_NV_ADMIN_READ_KLOG
-        || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG;
+        || ioctl == IOCTL_NV_ADMIN_CLEAR_KLOG
+        || ioctl == klog::perf::IOCTL_NV_ADMIN_READ_PERFCOUNTERS
+        || ioctl == klog::perf::IOCTL_NV_ADMIN_PERFCOUNTERS_CONTROL;
     if (ioctl & 0x3) != 0 || !supported_ioctl {
         klog::record(b"AdmUn", u64::from(ioctl), in_len as u64, out_len as u64, 0);
         return unsafe { complete_irp(irp, NtStatus::INVALID_DEVICE_REQUEST, 0) };
@@ -513,6 +515,26 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
+    }
+    // P0.1 perf counters (klog::perf): fixed-format snapshot read and the
+    // runtime gate/clear control, mirroring the READ_KLOG/CLEAR_KLOG pattern.
+    if ioctl == klog::perf::IOCTL_NV_ADMIN_PERFCOUNTERS_CONTROL {
+        if sys_buf.is_null() || in_len < 4 {
+            return unsafe { complete_irp(irp, NtStatus::INVALID_PARAMETER, 0) };
+        }
+        let control = unsafe { sys_buf.cast::<u32>().read_unaligned() };
+        klog::perf::apply_control(control);
+        return unsafe { complete_irp(irp, NtStatus::SUCCESS, 0) };
+    }
+    if ioctl == klog::perf::IOCTL_NV_ADMIN_READ_PERFCOUNTERS {
+        if sys_buf.is_null() || out_len < klog::perf::SNAPSHOT_BYTES {
+            return unsafe { complete_irp(irp, NtStatus::BUFFER_TOO_SMALL, 0) };
+        }
+        let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
+        return match klog::perf::read_into(out) {
+            Some(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
+            None => unsafe { complete_irp(irp, NtStatus::BUFFER_TOO_SMALL, 0) },
+        };
     }
     // METHOD_BUFFERED, 14198aef0. Screen lengths before constructing a
     // slice. The output may be larger than the initialized input.
