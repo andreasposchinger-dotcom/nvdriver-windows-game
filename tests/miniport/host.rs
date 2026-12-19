@@ -210,7 +210,18 @@ unsafe extern "system" fn KeWaitForSingleObject(
     timeout: *const i64,
 ) -> i32 {
     debug_assert_eq!((reason, mode, alert), (0, 0, 0));
-    debug_assert!(timeout.is_null());
+    if !timeout.is_null() {
+        // P1a poller-wakeup model: an auto-reset (synchronization) event
+        // wait with a bounded timeout. A pending signal is consumed
+        // (swap back to 0) and reported as STATUS_SUCCESS; with no pending
+        // signal the bounded timeout is modeled as expiring immediately
+        // (STATUS_TIMEOUT = 0x102), which keeps the sim deterministic.
+        // The real poller re-scans all state after either return value.
+        trace_event(9, m as usize);
+        let word = unsafe { AtomicUsize::from_ptr(m.cast()) };
+        let old = word.swap(0, Ordering::AcqRel);
+        return if old != 0 { 0 } else { 0x102 };
+    }
     trace_event(1, m as usize);
     let word = unsafe { AtomicUsize::from_ptr(m.cast()) };
     while word.swap(1, Ordering::Acquire) != 0 {

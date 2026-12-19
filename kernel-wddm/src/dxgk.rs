@@ -71,7 +71,7 @@ use crate::klog;
 use crate::nt::{
     CmResourceList, DbgPrintEx, DeviceObject, DriverObject, ExAllocatePool2, ExFreePoolWithTag,
     FileObject, Handle, IoBuildDeviceIoControlRequest, IoGetDeviceObjectPointer, IoStatusBlock,
-    IofCallDriver, KEvent, KeDelayExecutionThread, KeInitializeEvent, KeQueryUnbiasedInterruptTime,
+    IofCallDriver, KEvent, KeInitializeEvent, KeQueryUnbiasedInterruptTime, KeSetEvent,
     KeWaitForSingleObject, MmGetPhysicalAddress, NtStatusRaw, ObReferenceObjectByHandle,
     ObfDereferenceObject, PsCreateSystemThread, PsTerminateSystemThread, Pvoid,
     RtlInitUnicodeString, UnicodeString, ZwClose, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
@@ -472,6 +472,19 @@ pub struct WddmAdapterContext {
     present_flips: PresentFlipQueue,
     pub poller_thread: Pvoid,
     pub poller_stop: AtomicU32,
+    /// P1a poller-wakeup event (roadmap `GAMING_PERF_ROADMAP_MISTRAL_VIBE.md` §P1):
+    /// auto-reset (`SynchronizationEvent`) KEVENT initialized in `AddDevice` and
+    /// signaled with `KeSetEvent(..., Wait = FALSE)` at every submit/preempt
+    /// enqueue so `hw_completion_poller` wakes via `KeWaitForSingleObject`
+    /// instead of purely delay-sleeping (Windows timer-tick jitter up to
+    /// 15.6 ms [A]). Auto-reset is sufficient for the single poller waiter:
+    /// the poller fully re-scans every channel and the shared FIFO on each
+    /// wake, so signals that arrive while it is awake collapse into one
+    /// pending wakeup and no enqueue can be missed; `KeResetEvent` is
+    /// therefore intentionally not imported. `KeSetEvent` with `Wait = FALSE`
+    /// is legal at or below `DISPATCH_LEVEL` (WDK), which covers the submit
+    /// DDIs even while they hold `state_lock` (raised to `DISPATCH_LEVEL`).
+    pub poller_event: KEvent,
     pub gsp_lock: AtomicU32,
     // Owned by this adapter. gp_lane uses 8 * NodeOrdinal + EngineOrdinal.
     lanes: [SchedulerLane; GP_LANES],
@@ -2086,6 +2099,9 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
+        // P1a: auto-reset (SynchronizationEvent = 1), initially non-signaled.
+        // Initialized here at PASSIVE_LEVEL before the adapter is published.
+        KeInitializeEvent(&mut c.poller_event, 1, 0);
         c.display_vblank_pending = AtomicU32::new(0);
         c.present_flips = PresentFlipQueue::new();
         c.marked_objects = AtomicU32::new(0);
@@ -5257,6 +5273,43 @@ unsafe fn synchronize_preemption(
     status >= 0 && ret != 0
 }
 
+/// P1a: wake the completion poller after new work became visible to it
+/// (submit/preempt enqueue into the shared FIFO, or a direct hardware
+/// issue). `KeSetEvent` with `Wait = FALSE` is legal at or below
+/// `DISPATCH_LEVEL` (WDK `KeSetEvent` IRQL contract), so this is safe at
+/// every call site, including inside `state_lock` (raised to
+/// `DISPATCH_LEVEL`) and on the direct-issue path. Auto-reset semantics
+/// mean repeated signals while the poller is awake collapse into a single
+/// pending wakeup — the poller re-scans everything on each wake, so no
+/// enqueue is ever missed.
+#[inline(always)]
+fn signal_poller_wakeup(ctx: &WddmAdapterContext) {
+    unsafe { KeSetEvent(core::ptr::addr_of!(ctx.poller_event).cast_mut(), 0, 0) };
+}
+
+/// P1a: idle wait for the poller. Sleeps on `poller_event` with the same
+/// bounded 1 ms relative timeout the previous `KeDelayExecutionThread`
+/// idle sleep used, so the poller still polls periodically even if a
+/// wakeup signal were ever missed (timeout fallback). A non-zero timeout
+/// requires IRQL <= APC_LEVEL (WDK `KeWaitForSingleObject`); the poller is
+/// a dedicated PASSIVE_LEVEL system thread, so this holds. Returns the raw
+/// wait status (`STATUS_SUCCESS` when a signal woke it, `STATUS_TIMEOUT`
+/// when the bounded fallback expired).
+#[inline(never)]
+unsafe fn poller_idle_wait(ctx: &WddmAdapterContext) -> NtStatusRaw {
+    // Relative negative value in 100 ns units: -10_000 = 1 ms.
+    let interval: i64 = -10_000;
+    unsafe {
+        KeWaitForSingleObject(
+            core::ptr::addr_of!(ctx.poller_event).cast_mut().cast(),
+            0, // WaitReason: Executive
+            0, // WaitMode: KernelMode
+            0, // Alertable: FALSE
+            &interval,
+        )
+    }
+}
+
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
 /// and notifies `dxgkrnl` via `DxgkCbNotifyInterrupt(DXGK_INTERRUPT_DMA_COMPLETED)` as soon
 /// as hardware completes each submission. Keeps `DxgkDdiSubmitCommandVirtual` non-blocking
@@ -5433,8 +5486,9 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
         }
         any_pending |= unsafe { service_deferred_submissions(ctx) };
         // Low-latency bounded spin (up to 50 us) when work is in flight or recently active
-        // (20 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
-        // yield cleanly via KeDelayExecutionThread when genuinely idle.
+        // (250 ms burst window) so D3D12 multi-pass frames never hit 15.6 ms timer-tick stalls;
+        // when genuinely idle, wait on the P1a enqueue event (bounded 1 ms timeout fallback)
+        // instead of a pure delay-sleep.
         static LAST_ACTIVE_US: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
         let cur_us = unsafe { KeQueryUnbiasedInterruptTime() / 10 };
@@ -5452,8 +5506,12 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 core::hint::spin_loop();
             }
         } else {
-            let interval: i64 = -10_000;
-            unsafe { KeDelayExecutionThread(0, 0, &interval) };
+            // P1a: idle wait on the enqueue event instead of a pure
+            // delay-sleep, so an enqueue wakes the poller immediately
+            // instead of hitting up to 15.6 ms of Windows timer-tick
+            // jitter [A]. The bounded 1 ms timeout preserves the exact
+            // previous idle poll cadence as a fallback.
+            unsafe { poller_idle_wait(ctx) };
         }
     }
     unsafe { PsTerminateSystemThread(0) };
@@ -5500,6 +5558,9 @@ unsafe fn stop_hw_completion_poller(ctx: &mut WddmAdapterContext) {
         return;
     }
     ctx.poller_stop.store(1, Ordering::Release);
+    // P1a: wake the poller immediately if it is blocked in the idle
+    // event wait, so stop latency does not depend on the 1 ms fallback.
+    signal_poller_wakeup(ctx);
     let _ = unsafe { KeWaitForSingleObject(ctx.poller_thread, 0, 0, 0, core::ptr::null()) };
     unsafe { ObfDereferenceObject(ctx.poller_thread) };
     ctx.poller_thread = core::ptr::null_mut();
@@ -6637,6 +6698,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
             ctx.lanes[i].queued.fetch_add(1, Ordering::AcqRel);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
+            // P1a: wake the poller for the newly enqueued slot. Legal at
+            // DISPATCH_LEVEL (state_lock held here) because Wait = FALSE.
+            signal_poller_wakeup(ctx);
             return NtStatus::SUCCESS.raw();
         }
     }
@@ -6661,6 +6725,10 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
     } else {
         issue_record(&ctx.state_lock, &mut ctx.tracking[i], ticket, 0).then_some(true)
     };
+    // P1a: the direct-issue path put work on the hardware (or retired a
+    // no-buffer record); wake the poller so it starts observing
+    // completions without waiting for the idle timeout.
+    signal_poller_wakeup(ctx);
     {
         let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
         let records = &mut ctx.tracking[i];
@@ -7055,6 +7123,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
             ctx.lanes[queue_index].queued.fetch_add(1, Ordering::AcqRel);
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
+            // P1a: wake the poller for the newly enqueued slot (legal at
+            // DISPATCH_LEVEL: state_lock held here, Wait = FALSE).
+            signal_poller_wakeup(ctx);
             return NtStatus::SUCCESS.raw();
         }
         let seq = reserve_gp_sequence(&mut ctx.gp_sequences, lane).unwrap();
@@ -7718,6 +7789,9 @@ unsafe extern "system" fn dxgk_ddi_preempt_command(
             slot.preempt_flags = arg.flags;
             ctx.d3d_q_tail
                 .store(tail.wrapping_add(1), Ordering::Release);
+            // P1a: the poller drains PREEMPT slots from the same FIFO;
+            // wake it for the newly enqueued preemption request.
+            signal_poller_wakeup(ctx);
             return NtStatus::SUCCESS.raw();
         }
         ctx.lanes[index].preemption.request(fence);
@@ -10690,5 +10764,181 @@ mod stage1_10e_tests {
         );
         assert!(NtStatus::from_nv_status(NV_ERR_GENERIC).raw() < 0);
         assert!(NtStatus::NOT_SUPPORTED.raw() < 0);
+    }
+}
+
+#[cfg(test)]
+mod p1a_poller_wakeup_tests {
+    //! P1a KEVENT poller-wakeup offline sim tests [V] (roadmap
+    //! `GAMING_PERF_ROADMAP_MISTRAL_VIBE.md` §P1 quick win). Host-mock
+    //! simulation only — no hardware, no VM, no driver load (AGENTS.md §2
+    //! respected). The live wakeup-latency win (< 5 µs vs up to 15.6 ms
+    //! timer-tick jitter) remains [A] until a live measurement window.
+    use super::*;
+    use crate::host::{set_irql, trace_begin, trace_end};
+
+    /// Zeroed adapter storage with the typed fields the submit paths touch
+    /// initialized (mirrors contracts.rs `with_adapter`, plus a live
+    /// `hw_exec` so the submit DDIs pass their null checks).
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let mut storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = storage.as_mut_ptr();
+        let mut ctx = unsafe {
+            (&raw mut (*p).dxgk_interface).write(DxgkInterface::empty());
+            (&raw mut (*p).state_lock).write(SpinLock::uninit());
+            (&raw mut (*p).bar0_map).write(MappedBar0::unmapped());
+            (&raw mut (*p).adapter).write(GpuAdapter::new_added());
+            (&raw mut (*p).rm_server).write(RmServer::new());
+            (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
+            (&raw mut (*p).wddm_state).write(WddmState::new());
+            (&raw mut (*p).display).write(DisplayEngine::new());
+            storage.assume_init()
+        };
+        unsafe {
+            ctx.state_lock.init();
+            ctx.dispatch_mutex.init();
+            ctx.paging_mutex.init();
+            ctx.paging_events.init();
+            ctx.hw_exec = HwExecManager::alloc_uninit();
+        }
+        assert!(!ctx.hw_exec.is_null());
+        ctx
+    }
+
+    fn free_ctx(mut ctx: std::boxed::Box<WddmAdapterContext>) {
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
+
+    fn event_addr(ctx: &WddmAdapterContext) -> usize {
+        core::ptr::addr_of!(ctx.poller_event) as usize
+    }
+
+    #[test]
+    fn idle_wait_timeout_fallback_and_signal_wakeup() {
+        // Sim semantics pinned against the host mock: with no pending
+        // signal the bounded wait reports STATUS_TIMEOUT (0x102) — the
+        // poller then re-scans, so the periodic fallback poll still
+        // happens; after one KeSetEvent the next wait returns
+        // STATUS_SUCCESS immediately (wakeup on enqueue), and the
+        // auto-reset event consumes the signal so a further wait times
+        // out again (no double-signal storm, no lost wakeup).
+        let ctx = test_ctx();
+        let ev = event_addr(&ctx);
+        trace_begin();
+        let st1 = unsafe { poller_idle_wait(&ctx) };
+        signal_poller_wakeup(&ctx);
+        let st2 = unsafe { poller_idle_wait(&ctx) };
+        let st3 = unsafe { poller_idle_wait(&ctx) };
+        let trace = trace_end();
+        assert_eq!(st1, 0x102, "unsignaled bounded wait must time out");
+        assert_eq!(st2, 0, "signaled wait must wake immediately");
+        assert_eq!(st3, 0x102, "auto-reset must consume the one signal");
+        assert_eq!(
+            trace
+                .iter()
+                .map(|e| (e.0, e.1))
+                .collect::<std::vec::Vec<_>>(),
+            [(9, ev), (7, ev), (9, ev), (9, ev)],
+            "wait/set/wait/wait must all target the poller event address"
+        );
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn double_signal_collapses_to_one_wakeup() {
+        // Two enqueues while the poller is awake must not queue two
+        // wakeups: the auto-reset event collapses them into one pending
+        // signal, and the poller's full re-scan sees both enqueues.
+        let ctx = test_ctx();
+        signal_poller_wakeup(&ctx);
+        signal_poller_wakeup(&ctx);
+        let st1 = unsafe { poller_idle_wait(&ctx) };
+        let st2 = unsafe { poller_idle_wait(&ctx) };
+        assert_eq!((st1, st2), (0, 0x102));
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn signal_is_legal_at_dispatch_level() {
+        // The enqueue sites run inside `state_lock` (raised to
+        // DISPATCH_LEVEL); the host KeSetEvent mock asserts IRQL <= 2 and
+        // Wait = FALSE, pinning the WDK `KeSetEvent` contract in sim.
+        let ctx = test_ctx();
+        set_irql(2);
+        signal_poller_wakeup(&ctx);
+        set_irql(0);
+        assert_eq!(unsafe { poller_idle_wait(&ctx) }, 0);
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn legacy_submit_deferred_enqueue_signals_poller() {
+        // Hold gsp_lock so `try_acquire` fails -> owner None -> defer=true,
+        // driving `dxgk_ddi_submit_command` down the shared-FIFO enqueue
+        // path (start == end -> sub_len 0 -> no GP entry, still enqueued).
+        let mut ctx = test_ctx();
+        let ev = event_addr(&ctx);
+        // Raw-pointer reborrow so the guard does not tie up the `ctx`
+        // borrow across the DDI calls below.
+        let held = GspLockGuard::acquire(unsafe { &*core::ptr::addr_of!(ctx.gsp_lock) });
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.submission_fence_id = 1;
+        arg.node_ordinal = 0;
+        arg.engine_ordinal = 0;
+        trace_begin();
+        let st = unsafe { dxgk_ddi_submit_command(core::ptr::from_mut(&mut *ctx).cast(), &arg) };
+        let trace = trace_end();
+        drop(held);
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(ctx.d3d_q_tail.load(Ordering::Acquire), 1, "slot enqueued");
+        assert!(
+            trace.iter().any(|e| (e.0, e.1) == (7, ev)),
+            "legacy enqueue must KeSetEvent the poller event; trace: {trace:?}"
+        );
+        // The poller's next idle wait consumes that signal immediately.
+        assert_eq!(unsafe { poller_idle_wait(&ctx) }, 0);
+        free_ctx(ctx);
+    }
+
+    #[test]
+    fn virtual_submit_deferred_enqueue_signals_poller() {
+        // First enqueue via the legacy path (tail 0 -> 1); the virtual
+        // submit then observes head != tail and takes its own deferred
+        // enqueue path, which must also signal the poller event.
+        let mut ctx = test_ctx();
+        let ev = event_addr(&ctx);
+        let held = GspLockGuard::acquire(unsafe { &*core::ptr::addr_of!(ctx.gsp_lock) });
+        let mut larg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        larg.submission_fence_id = 1;
+        assert_eq!(
+            unsafe { dxgk_ddi_submit_command(core::ptr::from_mut(&mut *ctx).cast(), &larg) },
+            NtStatus::SUCCESS.raw()
+        );
+        let mut private = [0u8; 0x10];
+        let mut varg: DxgkArgSubmitCommandVirtual = unsafe { core::mem::zeroed() };
+        varg.dma_buffer_private_data = core::ptr::from_mut(&mut private).cast();
+        varg.dma_buffer_private_data_size = 0x10;
+        varg.submission_fence_id = 2;
+        varg.flags = 0x40; // contextless: h_context may be NULL
+        varg.node_ordinal = 0;
+        varg.engine_ordinal = 0;
+        trace_begin();
+        let st = unsafe {
+            dxgk_ddi_submit_command_virtual(core::ptr::from_mut(&mut *ctx).cast(), &varg)
+        };
+        let trace = trace_end();
+        drop(held);
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(
+            ctx.d3d_q_tail.load(Ordering::Acquire),
+            2,
+            "second slot enqueued"
+        );
+        assert!(
+            trace.iter().any(|e| (e.0, e.1) == (7, ev)),
+            "virtual enqueue must KeSetEvent the poller event; trace: {trace:?}"
+        );
+        free_ctx(ctx);
     }
 }

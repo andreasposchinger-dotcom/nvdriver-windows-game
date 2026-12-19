@@ -150,3 +150,13 @@ On 621.01, build 26808143 reached a new local world in the signed-in Steam sessi
 | Sidewalk C | 167.794, 172.749, 160.808 | 167.794 | 116.970 | 7.117% | 2565 / 7001 | 17% | 108.34 |
 
 Each telemetry column reports the median of nine samples after the last timed window. No sampling during scoring. Exclude B by the 10% rule. The longest interval in A was 30.78 ms, with 0.13 ms in the Present API and 30.55 ms reported CPU busy. In C the longest interval was 13.73 ms. VSync and the original display settings were restored. No candidate ratio or optimization claim. A third Cyberpunk stock repeat was interrupted by a desktop session change and discarded.
+
+## 2026-12-19 · P1a KEVENT poller wakeup — LANDED offline [V], live impact unmeasured [A]
+
+- **Status:** LANDED (offline implementation + sim tests); performance effect NOT live-measured.
+- **Factor (one per commit):** `hw_completion_poller` idle sleep mechanism only — `KeDelayExecutionThread(-10_000)` replaced by `KeWaitForSingleObject` on a new auto-reset `poller_event` KEVENT (`WddmAdapterContext.poller_event`, dxgk.rs:487), signaled via `KeSetEvent(Wait=FALSE)` at every submit/preempt enqueue (dxgk.rs:6703, 6731, 7128, 7794) and at poller stop (:5563). Bounded 1 ms timeout fallback preserves the exact previous idle poll cadence.
+- **Hypothesis:** removes up to 15.6 ms Windows timer-tick jitter from enqueue→poller-wakeup latency (roadmap P1a quick win; expected dispatch latency < 5 µs) [A].
+- **Evidence:** [V] 5 new host-mock sim tests (`dxgk::p1a_poller_wakeup_tests`): wakeup-on-signal, timeout fallback still polls, auto-reset double-signal collapse, DISPATCH_LEVEL signal legality, legacy + virtual deferred enqueue both signal. Full suite 268/268 + gate 6/6 (`target/agent-notes/validate_all_p1a.log`); PE largest_stack 952 ≤ 1024 B; ntoskrnl.def unchanged (KeInitializeEvent/KeSetEvent/KeWaitForSingleObject already exported; KeResetEvent not needed with auto-reset).
+- **Overhead [A]:** one interlocked `KeSetEvent` per enqueue (tens of cycles vs µs-scale submit); idle wait identical cadence when no work arrives. No locks, no allocation, IRQL-safe (KeSetEvent Wait=FALSE ≤ DISPATCH_LEVEL; wait with timeout at PASSIVE_LEVEL poller thread).
+- **Live verification:** BLOCKED — requires pre-live checklist + independent review GO (AGENTS.md §2). Do not claim FPS/1%-low gains until measured in a live window (3 repeats, median, spread < 10% per roadmap §5).
+- **Notes:** design detail in `target/agent-notes/perf-hotpath.md` (Task 1).
