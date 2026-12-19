@@ -120,6 +120,39 @@ pub struct TelemetryReading {
     pub refresh_failures: u64,
 }
 
+impl TelemetryReading {
+    /// Valid-bit mask of the published fields (VALID_* constants), for the
+    /// admin perf-counter snapshot extension.
+    #[inline(never)]
+    pub fn valid_mask(&self) -> u32 {
+        (if self.gpc_mhz.is_some() {
+            VALID_GPC_MHZ
+        } else {
+            0
+        }) | (if self.mem_mhz.is_some() {
+            VALID_MEM_MHZ
+        } else {
+            0
+        }) | (if self.pstate.is_some() {
+            VALID_PSTATE
+        } else {
+            0
+        }) | (if self.temp_deci_c.is_some() {
+            VALID_TEMP_DECI_C
+        } else {
+            0
+        }) | (if self.power_mw.is_some() {
+            VALID_POWER_MW
+        } else {
+            0
+        }) | (if self.power_cap_mw.is_some() {
+            VALID_POWER_CAP_MW
+        } else {
+            0
+        })
+    }
+}
+
 /// Returns true when a poll is due: the first attempt is never gated, and later
 /// attempts are rate-limited to one per [`TTL_TICKS`]. The wrapping subtraction
 /// is wrap-safe across the full 100 ns counter width, so an ancient stamp can
@@ -574,6 +607,44 @@ pub(crate) fn reset_for_tests() {
     ATTEMPTED.store(0, Ordering::Relaxed);
     REFRESH_BUSY.store(0, Ordering::Relaxed);
     reset_locked();
+}
+
+/// Test-only publisher: publishes every `Some` field of `reading` for `owner`
+/// (wiping prior state on an owner switch, like poll_locked does) and stamps
+/// the refresh at `now`. Lets other modules' host tests drive the cache
+/// without a GSP fixture.
+#[cfg(test)]
+pub(crate) fn test_publish(owner: u64, reading: &TelemetryReading, now: u64) {
+    if OWNER.load(Ordering::Acquire) != owner {
+        reset_locked();
+        OWNER.store(owner, Ordering::Release);
+    }
+    let mut published = false;
+    if let Some(v) = reading.gpc_mhz {
+        publish_field(VALID_GPC_MHZ, &GPC_MHZ, v);
+        published = true;
+    }
+    if let Some(v) = reading.mem_mhz {
+        publish_field(VALID_MEM_MHZ, &MEM_MHZ, v);
+        published = true;
+    }
+    if let Some(v) = reading.pstate {
+        publish_field(VALID_PSTATE, &PSTATE, v);
+        published = true;
+    }
+    if let Some(v) = reading.temp_deci_c {
+        publish_field(VALID_TEMP_DECI_C, &TEMP_DECI_C, v);
+        published = true;
+    }
+    if let Some(v) = reading.power_mw {
+        publish_field(VALID_POWER_MW, &POWER_MW, v);
+        published = true;
+    }
+    if let Some(v) = reading.power_cap_mw {
+        publish_field(VALID_POWER_CAP_MW, &POWER_CAP_MW, v);
+        published = true;
+    }
+    finish_refresh(now, published);
 }
 
 #[cfg(test)]

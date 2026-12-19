@@ -527,8 +527,15 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, 0) };
     }
     if ioctl == klog::perf::IOCTL_NV_ADMIN_READ_PERFCOUNTERS {
-        if sys_buf.is_null() || out_len < klog::perf::SNAPSHOT_BYTES {
+        if sys_buf.is_null() || out_len < klog::perf::SNAPSHOT_BYTES_V1 {
             return unsafe { complete_irp(irp, NtStatus::BUFFER_TOO_SMALL, 0) };
+        }
+        // Best-effort live telemetry refresh (PASSIVE_LEVEL, TTL-gated, so the
+        // version-2 snapshot extension carries fresh values when a GSP session
+        // is online; v1-sized readers are unaffected).
+        let ctx = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
+        if !ctx.is_null() {
+            unsafe { crate::live_telemetry::refresh_if_due(ctx) };
         }
         let out = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), out_len) };
         return match klog::perf::read_into(out) {

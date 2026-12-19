@@ -266,15 +266,24 @@ pub unsafe fn flush_to_file() {
 pub mod perf {
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    /// Read IOCTL: returns the fixed `SNAPSHOT_BYTES` little-endian snapshot.
+    /// Read IOCTL: returns the fixed little-endian snapshot (version 2 with
+    /// the telemetry extension when the buffer is `SNAPSHOT_BYTES`, else the
+    /// version-1 block for `SNAPSHOT_BYTES_V1` buffers).
     pub const IOCTL_NV_ADMIN_READ_PERFCOUNTERS: u32 = 0x08DE_00F8;
     /// Control IOCTL: input u32 — bit0 = apply enable, bit1 = enable value,
     /// bit2 = clear counters + restart the rate window.
     pub const IOCTL_NV_ADMIN_PERFCOUNTERS_CONTROL: u32 = 0x08DE_00FC;
 
     pub const SNAPSHOT_MAGIC: u32 = 0x4350_564E; // 'NVPC'
-    pub const SNAPSHOT_VERSION: u32 = 1;
-    pub const SNAPSHOT_BYTES: usize = 0xB8;
+    /// Version stamped when the reader's buffer only fits the v1 block.
+    pub const SNAPSHOT_VERSION_V1: u32 = 1;
+    /// Current version: v1 block + the live-telemetry extension (additive;
+    /// every v1 offset is unchanged).
+    pub const SNAPSHOT_VERSION: u32 = 2;
+    /// v1 block size (184 B) — readers with exactly this buffer keep working.
+    pub const SNAPSHOT_BYTES_V1: usize = 0xB8;
+    /// Full v2 size (240 B): v1 block + telemetry extension.
+    pub const SNAPSHOT_BYTES: usize = 0xF0;
 
     // Latency counter indices (total + sample count each).
     pub const SUBMIT_CPU_NS: usize = 0;
@@ -482,9 +491,12 @@ pub mod perf {
     }
 
     /// Writes the fixed snapshot into `out`; returns `None` when `out` is
-    /// smaller than `SNAPSHOT_BYTES` (caller maps that to BUFFER_TOO_SMALL).
+    /// smaller than `SNAPSHOT_BYTES_V1` (caller maps that to BUFFER_TOO_SMALL).
     ///
-    /// Layout (all little-endian, version 1):
+    /// Layout (all little-endian). The version word describes the bytes
+    /// actually written: a buffer of at least `SNAPSHOT_BYTES` gets version 2
+    /// with the telemetry extension appended; a smaller (but >= v1) buffer
+    /// gets version 1 with exactly the v1 block, so old readers keep working.
     /// ```text
     /// 0x00 u32 magic 'NVPC'   0x04 u32 version   0x08 u32 enabled
     /// 0x0C u32 sample_every   0x10 u64 window_start_100ns
@@ -498,15 +510,28 @@ pub mod perf {
     /// 0x88/0x90 doorbell_to_complete_us total/samples
     /// 0x98/0xA0 notify_latency_us total/samples
     /// 0xA8/0xB0 present_to_flip_complete_us total/samples
+    /// --- version 2 extension (live_telemetry TTL cache; valid bits below) ---
+    /// 0xB8 u32 telemetry_valid_mask (bit0 GPCCLK, bit1 MCLK, bit2 PState,
+    ///                                 bit3 Temp, bit4 PowerMW, bit5 PowerCapMW)
+    /// 0xBC u32 gpc_mhz                0xC0 u32 mem_mhz
+    /// 0xC4 u32 pstate                 0xC8 u32 temp_deci_c (0.1 C)
+    /// 0xCC u32 reserved (0)           0xD0 u64 power_mw
+    /// 0xD8 u64 power_cap_mw           0xE0 u64 last_refresh_100ns
+    /// 0xE8 u64 refresh_failures
     /// ```
+    /// Telemetry fields are zero with their valid bit clear when no live value
+    /// was ever published (gate off, query failed, or no GSP session); readers
+    /// must check the valid mask before using a field. Power fields stay
+    /// invalid until the opt-in `EnableLivePowerTelemetry` setting is on.
     /// `tlb_flushes_per_sec` = tlb_flushes_total /
     /// ((read_time_100ns - window_start_100ns) / 10_000_000), computed
     /// reader-side; issue the control IOCTL with bit2 before a benchmark
     /// run to zero the counters and restart the window.
     pub fn read_into(out: &mut [u8]) -> Option<usize> {
-        if out.len() < SNAPSHOT_BYTES {
+        if out.len() < SNAPSHOT_BYTES_V1 {
             return None;
         }
+        let full = out.len() >= SNAPSHOT_BYTES;
         let read_time = now_ticks();
         let mut window = WINDOW_START.load(Ordering::Relaxed);
         if window == 0 {
@@ -519,7 +544,11 @@ pub mod perf {
         unsafe { crate::nt::KeQueryPerformanceCounter(&mut freq) };
         let mut w = Writer { buf: out, pos: 0 };
         w.u32(SNAPSHOT_MAGIC);
-        w.u32(SNAPSHOT_VERSION);
+        w.u32(if full {
+            SNAPSHOT_VERSION
+        } else {
+            SNAPSHOT_VERSION_V1
+        });
         w.u32(u32::from(gate_on() as u8));
         w.u32(SAMPLE_EVERY.load(Ordering::Relaxed) as u32);
         w.u64(window);
@@ -531,6 +560,22 @@ pub mod perf {
         for i in 0..LATENCY_COUNT {
             w.u64(LATENCY_TOTAL[i].load(Ordering::Relaxed));
             w.u64(LATENCY_SAMPLES[i].load(Ordering::Relaxed));
+        }
+        if full {
+            // Live-telemetry extension (version 2, additive): pure atomic
+            // loads from the TTL cache, any IRQL, allocation-free.
+            let t = crate::live_telemetry::read_published().unwrap_or_default();
+            w.u32(t.valid_mask());
+            w.u32(t.gpc_mhz.unwrap_or(0));
+            w.u32(t.mem_mhz.unwrap_or(0));
+            w.u32(t.pstate.unwrap_or(0));
+            w.u32(t.temp_deci_c.unwrap_or(0));
+            w.u32(0); // reserved
+            w.u64(u64::from(t.power_mw.unwrap_or(0)));
+            w.u64(u64::from(t.power_cap_mw.unwrap_or(0)));
+            w.u64(t.last_refresh_ticks);
+            w.u64(t.refresh_failures);
+            debug_assert_eq!(w.pos, SNAPSHOT_BYTES);
         }
         Some(w.pos)
     }
@@ -683,9 +728,13 @@ mod perf_tests {
         let read_time = read_u64(&buf, 0x18);
         assert!(read_time >= window, "read time never precedes window start");
         // A too-small output buffer is rejected (caller maps to
-        // BUFFER_TOO_SMALL) so partial snapshots are never parsed.
-        let mut small = [0u8; SNAPSHOT_BYTES - 1];
+        // BUFFER_TOO_SMALL) so partial snapshots are never parsed. The bound
+        // is the v1 block: a v1-sized buffer still gets a complete v1 snapshot.
+        let mut small = [0u8; SNAPSHOT_BYTES_V1 - 1];
         assert_eq!(read_into(&mut small), None);
+        let mut v1_sized = [0u8; SNAPSHOT_BYTES_V1];
+        assert_eq!(read_into(&mut v1_sized), Some(SNAPSHOT_BYTES_V1));
+        assert_eq!(read_u32(&v1_sized, 0x04), SNAPSHOT_VERSION_V1);
     }
 
     #[test]
@@ -703,5 +752,124 @@ mod perf_tests {
         let buf = snapshot();
         assert_eq!(read_u64(&buf, 0x28), 0, "clear zeroed submits_total");
         assert!(enabled(), "clear does not change the gate");
+    }
+
+    /// Lock ordering for tests that touch both counter and telemetry statics:
+    /// always perf TEST_LOCK first, then live_telemetry TEST_LOCK.
+    fn lock_telemetry() -> std::sync::MutexGuard<'static, ()> {
+        crate::live_telemetry::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn snapshot_v2_extension_carries_telemetry_at_appended_offsets() {
+        let _g = lock();
+        let _t = lock_telemetry();
+        let _r = Reset;
+        crate::live_telemetry::reset_for_tests();
+        clear();
+        set_enabled(true);
+        // Nothing published yet: valid mask zero, fields zero.
+        let buf = snapshot();
+        assert_eq!(read_u32(&buf, 0x04), SNAPSHOT_VERSION, "full buffer -> v2");
+        assert_eq!(read_u32(&buf, 0xB8), 0, "valid mask empty");
+        assert_eq!(read_u32(&buf, 0xBC), 0, "gpc zero");
+        assert_eq!(read_u64(&buf, 0xD0), 0, "power zero");
+        assert_eq!(read_u64(&buf, 0xE0), 0, "stamp zero");
+
+        // Publish a full reading and re-read.
+        let reading = crate::live_telemetry::TelemetryReading {
+            gpc_mhz: Some(2450),
+            mem_mhz: Some(14001),
+            pstate: Some(0),
+            temp_deci_c: Some(623),
+            power_mw: Some(345_000),
+            power_cap_mw: Some(575_000),
+            last_refresh_ticks: 0,
+            refresh_failures: 0,
+        };
+        crate::live_telemetry::test_publish(0xAAAA_0009, &reading, 12_345_678);
+        let buf = snapshot();
+        assert_eq!(
+            read_u32(&buf, 0xB8),
+            crate::live_telemetry::VALID_GPC_MHZ
+                | crate::live_telemetry::VALID_MEM_MHZ
+                | crate::live_telemetry::VALID_PSTATE
+                | crate::live_telemetry::VALID_TEMP_DECI_C
+                | crate::live_telemetry::VALID_POWER_MW
+                | crate::live_telemetry::VALID_POWER_CAP_MW,
+            "all six valid bits"
+        );
+        assert_eq!(read_u32(&buf, 0xBC), 2450, "gpc_mhz @0xBC");
+        assert_eq!(read_u32(&buf, 0xC0), 14001, "mem_mhz @0xC0");
+        assert_eq!(read_u32(&buf, 0xC4), 0, "pstate @0xC4");
+        assert_eq!(read_u32(&buf, 0xC8), 623, "temp_deci_c @0xC8");
+        assert_eq!(read_u32(&buf, 0xCC), 0, "reserved @0xCC");
+        assert_eq!(read_u64(&buf, 0xD0), 345_000, "power_mw @0xD0");
+        assert_eq!(read_u64(&buf, 0xD8), 575_000, "power_cap_mw @0xD8");
+        assert_eq!(read_u64(&buf, 0xE0), 12_345_678, "last_refresh @0xE0");
+        assert_eq!(read_u64(&buf, 0xE8), 0, "refresh_failures @0xE8");
+        // v1 counter fields are untouched by the extension.
+        assert_eq!(read_u32(&buf, 0x00), SNAPSHOT_MAGIC);
+        assert_eq!(read_u32(&buf, 0x08), 1, "enabled still at 0x08");
+        crate::live_telemetry::reset_for_tests();
+    }
+
+    #[test]
+    fn snapshot_version_bump_keeps_v1_offsets_byte_stable() {
+        let _g = lock();
+        let _t = lock_telemetry();
+        let _r = Reset;
+        crate::live_telemetry::reset_for_tests();
+        clear();
+        set_enabled(true);
+        set_sample_every(1);
+        count(SUBMITS_TOTAL);
+        add_latency(SUBMIT_CPU_NS, 111);
+        let reading = crate::live_telemetry::TelemetryReading {
+            gpc_mhz: Some(2450),
+            mem_mhz: Some(14001),
+            pstate: Some(0),
+            temp_deci_c: Some(623),
+            power_mw: None,
+            power_cap_mw: None,
+            last_refresh_ticks: 0,
+            refresh_failures: 0,
+        };
+        crate::live_telemetry::test_publish(0xAAAA_000A, &reading, 999);
+
+        // Full v2 read and a v1-sized read of the same state.
+        let mut v2 = [0u8; SNAPSHOT_BYTES];
+        assert_eq!(read_into(&mut v2), Some(SNAPSHOT_BYTES));
+        let mut v1 = [0u8; SNAPSHOT_BYTES_V1];
+        assert_eq!(read_into(&mut v1), Some(SNAPSHOT_BYTES_V1));
+        assert_eq!(read_u32(&v1, 0x04), SNAPSHOT_VERSION_V1, "v1 buffer -> v1");
+        assert_eq!(read_u32(&v2, 0x04), SNAPSHOT_VERSION, "full buffer -> v2");
+        // Every v1 offset outside the clock-read words is byte-identical
+        // (0x10..0x20 holds window/read_time, which advance per read).
+        assert_eq!(&v1[0x00..0x04], &v2[0x00..0x04], "magic stable");
+        assert_eq!(
+            &v1[0x08..0x10],
+            &v2[0x08..0x10],
+            "enabled/sample_every stable"
+        );
+        assert_eq!(
+            &v1[0x20..SNAPSHOT_BYTES_V1],
+            &v2[0x20..SNAPSHOT_BYTES_V1],
+            "all counter offsets stable across the version bump"
+        );
+        // The v2 extension is appended strictly after the v1 block.
+        assert_eq!(read_u32(&v2, 0xBC), 2450);
+        assert_eq!(
+            read_u32(&v2, 0xB8),
+            crate::live_telemetry::VALID_GPC_MHZ
+                | crate::live_telemetry::VALID_MEM_MHZ
+                | crate::live_telemetry::VALID_PSTATE
+                | crate::live_telemetry::VALID_TEMP_DECI_C,
+            "power bits clear while power fields are None"
+        );
+        assert_eq!(read_u64(&v2, 0xD0), 0, "power_mw zero when invalid");
+        crate::live_telemetry::reset_for_tests();
     }
 }
