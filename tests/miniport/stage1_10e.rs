@@ -139,6 +139,8 @@ fn identity(boot0: u32, boot42: u32) -> ProbedIdentity {
         arch_family: ArchFamily::Blackwell2,
         gsp_abi: GspAbiVersion::R620,
         gsp_firmware: None,
+        pci_device_id: None,
+        pci_subsystem_id: None,
     }
 }
 
@@ -232,6 +234,8 @@ fn identity_of(boot42: u32, family: ArchFamily, abi: GspAbiVersion) -> ProbedIde
         arch_family: family,
         gsp_abi: abi,
         gsp_firmware: None,
+        pci_device_id: None,
+        pci_subsystem_id: None,
     }
 }
 

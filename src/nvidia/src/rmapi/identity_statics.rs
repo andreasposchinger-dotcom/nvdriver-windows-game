@@ -1,18 +1,27 @@
 //! Per-identity static values served to the UMD/WDDM (clock maxima and the
-//! local-memory ceiling). Audit trail: `target/agent-notes/identity-statics.md`;
-//! register items #9/#10/#15 in `target/agent-notes/rea-backlog.md` §6.
+//! local-memory ceiling). Audit trail: `target/agent-notes/identity-statics.md`
+//! and `target/agent-notes/identity-deviceid.md` (F12); register items
+//! #9/#10/#15 in `target/agent-notes/rea-backlog.md` §6.
 //!
 //! Keyed by the SAME probed-identity mechanism as [`super::capabilities`]
-//! (`ProbedIdentity.boot_id.chip_id`, probed once in `GpuAdapter::start_with_pci`
-//! and stored in `ctx.adapter.identity`); `None` keeps the offline RM server's
+//! (`ProbedIdentity`, probed once in `GpuAdapter::start_with_pci` and stored
+//! in `ctx.adapter.identity`); `None` keeps the offline RM server's
 //! default-5090 convention (classifies as GB202), exactly like
 //! [`super::capabilities::paging_identity_class`]. No new detection scheme is
 //! introduced — this table is another consumer of the existing probe.
 //!
+//! The key is `(boot_id.chip_id, pci_device_id)`: the PCI device ID probed
+//! from the PDO config-space header takes precedence when present, because
+//! board variants share silicon (GB203 `0x1b3` = RTX 5070 Ti `DEV_2C05` and
+//! RTX 5080 `DEV_2C02`). A present but unpinned `(chip, device)` pair stays
+//! conservative [`A`] (the `Unpinned` class) — no pinned board's values are
+//! served to an unknown board. A missing device ID (`None`, offline/tests)
+//! falls back to the chip-id keying, unchanged from the previous table.
+//!
 //! This classification is deliberately SEPARATE from `PagingIdentityClass`:
 //! paging caps are GSP-ABI-keyed (a *serving capability* of this driver),
-//! while these statics are chip-property-keyed (a *silicon/board fact* —
-//! GB202 silicon keeps its boost clock regardless of the GSP ABI).
+//! while these statics are chip/board-property-keyed (a *silicon/board
+//! fact* — GB202 silicon keeps its boost clock regardless of the GSP ABI).
 //!
 //! Evidence tags: `[O]` observed stock behavior (live-verified RTX 5090 /
 //! GB202 621.01), `[E-pub]` NVIDIA public specification (external reference,
@@ -23,18 +32,27 @@ use crate::gpu::ProbedIdentity;
 /// Identity classes for the static-value table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticIdentityClass {
-    /// GB202 (chip `0x1b2`, e.g. RTX 5090): clock values live-verified on
-    /// stock 621.01 `[O]`; FB ceiling from the NVIDIA public spec `[E-pub]`.
+    /// GB202 (chip `0x1b2`, e.g. RTX 5090 `DEV_2B85`): clock values
+    /// live-verified on stock 621.01 `[O]`; FB ceiling from the NVIDIA
+    /// public spec `[E-pub]`.
     Gb202,
-    /// GB203 (chip `0x1b3`, RTX 5070 Ti `DEV_2C05`): values pinned from
+    /// GB203 / RTX 5070 Ti (chip `0x1b3`, `DEV_2C05`): values pinned from
     /// NVIDIA public specifications `[E-pub]`; no stock capture exists in
     /// this repo (`captures/golden/` holds GB202 only).
     Gb203,
+    /// GB203 / RTX 5080 (chip `0x1b3`, `DEV_2C02`): the other pinned GB203
+    /// board variant. Device-id pin `[D]`: repo INF
+    /// (`packaging/inf/nvdriver_wddm.inf`), repo product table
+    /// (`src/nvidia/src/hardware.rs`), Linux reference
+    /// `device_name_vectors.rs:960` and `display_outputs.rs` (MSI RTX 5080
+    /// = GB203, `10de:2c02`). Spec values `[E-pub]` NVIDIA public spec.
+    Gb203_5080,
     /// Any other probed identity (GB205/GB206/GB207/GB20B, GB100, Rubin,
-    /// pre-Blackwell): no pins exist anywhere. Conservative serve-less
-    /// defaults `[A]`: clock maxima `0` (claim nothing unverified — the
-    /// same serve-less pattern `paging_caps_info` uses for unserved
-    /// classes) and no FB ceiling beyond the physical BAR1 bound.
+    /// pre-Blackwell, or a present-but-unpinned `(chip, device)` pair): no
+    /// pins exist anywhere. Conservative serve-less defaults `[A]`: clock
+    /// maxima `0` (claim nothing unverified — the same serve-less pattern
+    /// `paging_caps_info` uses for unserved classes) and no FB ceiling
+    /// beyond the physical BAR1 bound.
     Unpinned,
 }
 
@@ -43,16 +61,33 @@ pub enum StaticIdentityClass {
 /// `None` is the offline RM server's default-5090 convention (mirrors
 /// `paging_identity_class`); the live driver always passes
 /// `Some(identity)` after the `GpuAdapter` probe (`ProbeOK` klog).
-/// Keyed on `boot_id.chip_id` only: these are chip properties, so the
-/// GSP ABI (unlike paging caps) does not participate.
+///
+/// Keyed on `(boot_id.chip_id, pci_device_id)`: the probed PCI device ID
+/// takes precedence when present — pinned `(chip, device)` pairs classify
+/// as their board variant; a present but UNPINNED pair classifies
+/// `Unpinned` `[A]` (conservative: no pinned board's clocks or FB ceiling
+/// are served to an unknown board). When no device ID was probed
+/// (`None` — offline/tests), the chip-id keying applies unchanged.
 pub const fn static_identity_class(identity: Option<ProbedIdentity>) -> StaticIdentityClass {
     match identity {
         None => StaticIdentityClass::Gb202,
-        Some(id) => match id.boot_id.chip_id {
-            0x1b2 => StaticIdentityClass::Gb202,
-            0x1b3 => StaticIdentityClass::Gb203,
-            _ => StaticIdentityClass::Unpinned,
-        },
+        Some(id) => {
+            if let Some(dev) = id.pci_device_id {
+                match (id.boot_id.chip_id, dev) {
+                    (0x1b2, 0x2b85) => return StaticIdentityClass::Gb202,
+                    (0x1b3, 0x2c05) => return StaticIdentityClass::Gb203,
+                    (0x1b3, 0x2c02) => return StaticIdentityClass::Gb203_5080,
+                    // Present but unpinned (chip, device) pair [A]:
+                    // conservative — serve no pinned board's values.
+                    _ => return StaticIdentityClass::Unpinned,
+                }
+            }
+            match id.boot_id.chip_id {
+                0x1b2 => StaticIdentityClass::Gb202,
+                0x1b3 => StaticIdentityClass::Gb203,
+                _ => StaticIdentityClass::Unpinned,
+            }
+        }
     }
 }
 
@@ -108,6 +143,21 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // NVIDIA public spec: RTX 5070 Ti = 16 GB GDDR7 [E-pub].
             fb_ceiling_bytes: 16u64 << 30,
         },
+        StaticIdentityClass::Gb203_5080 => IdentityStatics {
+            // NVIDIA public spec: RTX 5080 reference boost clock 2.62 GHz
+            // [E-pub] (nvidia.com RTX 5080 specifications; some AIB partner
+            // cards advertise 2617 MHz — board-partner variance, not the
+            // NVIDIA reference pin used here). No stock capture on the 5080
+            // exists in this repo.
+            max_gpc_hz: 2_620_000_000,
+            // No independent GB203 MCLK pin exists in any allowed source
+            // (same open item as the 5070 Ti entry above; the 5080 also
+            // uses 28 Gbps GDDR7 [E-pub]). Carries the GB202 [O] value
+            // forward unchanged [A-provisional].
+            max_mem_hz: 14_000_000_000,
+            // NVIDIA public spec: RTX 5080 = 16 GB GDDR7 [E-pub].
+            fb_ceiling_bytes: 16u64 << 30,
+        },
         StaticIdentityClass::Unpinned => IdentityStatics {
             // [A] Conservative: claim no unverified clock maximum (0 =
             // unspecified) rather than serving another chip's clock.
@@ -133,6 +183,15 @@ mod tests {
     use crate::gpu::gsp_rpc::GspAbiVersion;
 
     fn identity(chip_id: u32, family: ArchFamily, abi: GspAbiVersion) -> ProbedIdentity {
+        board(chip_id, None, family, abi)
+    }
+
+    fn board(
+        chip_id: u32,
+        device_id: Option<u16>,
+        family: ArchFamily,
+        abi: GspAbiVersion,
+    ) -> ProbedIdentity {
         ProbedIdentity {
             boot0: 0,
             boot42: (chip_id << 20) | (0xa << 16) | (0x1 << 12),
@@ -140,6 +199,8 @@ mod tests {
             arch_family: family,
             gsp_abi: abi,
             gsp_firmware: None,
+            pci_device_id: device_id,
+            pci_subsystem_id: device_id.map(|_| 0x10b0),
         }
     }
 
@@ -149,6 +210,36 @@ mod tests {
 
     fn gb203() -> ProbedIdentity {
         identity(0x1b3, ArchFamily::Blackwell2, GspAbiVersion::R620)
+    }
+
+    /// RTX 5070 Ti: GB203 chip + DEV_2C05 (the host card).
+    fn gb203_5070ti() -> ProbedIdentity {
+        board(
+            0x1b3,
+            Some(0x2c05),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        )
+    }
+
+    /// RTX 5080: GB203 chip + DEV_2C02 (the other pinned GB203 variant).
+    fn gb203_5080() -> ProbedIdentity {
+        board(
+            0x1b3,
+            Some(0x2c02),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        )
+    }
+
+    /// RTX 5090: GB202 chip + DEV_2B85.
+    fn gb202_5090() -> ProbedIdentity {
+        board(
+            0x1b2,
+            Some(0x2b85),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        )
     }
 
     #[test]
@@ -191,6 +282,76 @@ mod tests {
     }
 
     #[test]
+    fn device_id_takes_precedence_over_chip_id_when_present() {
+        // Pinned (chip, device) pairs classify as their board variant.
+        assert_eq!(
+            static_identity_class(Some(gb202_5090())),
+            StaticIdentityClass::Gb202
+        );
+        assert_eq!(
+            static_identity_class(Some(gb203_5070ti())),
+            StaticIdentityClass::Gb203
+        );
+        // The RTX 5080 shares chip 0x1b3 with the 5070 Ti — only the
+        // device id distinguishes them (F12).
+        assert_eq!(
+            static_identity_class(Some(gb203_5080())),
+            StaticIdentityClass::Gb203_5080
+        );
+        assert_ne!(
+            static_identity_class(Some(gb203_5080())),
+            static_identity_class(Some(gb203_5070ti()))
+        );
+    }
+
+    #[test]
+    fn present_but_unpinned_device_id_stays_conservative() {
+        // Unknown device id on a pinned chip: no pinned board's values are
+        // served [A].
+        assert_eq!(
+            static_identity_class(Some(board(
+                0x1b3,
+                Some(0x9999),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            ))),
+            StaticIdentityClass::Unpinned
+        );
+        // Known PRODUCTS-table device whose (chip, device) pair is not
+        // pinned for serving (e.g. RTX 5090 D DEV_2B87 on chip 0x1b2):
+        // conservative, not the 5090's entry [A].
+        assert_eq!(
+            static_identity_class(Some(board(
+                0x1b2,
+                Some(0x2b87),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            ))),
+            StaticIdentityClass::Unpinned
+        );
+        // Device id present on an unpinned chip stays Unpinned.
+        assert_eq!(
+            static_identity_class(Some(board(
+                0x1b7,
+                Some(0x2d04),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            ))),
+            StaticIdentityClass::Unpinned
+        );
+        // ...while the same chips with NO device id keep the chip-keyed
+        // classification (offline/tests convention, unchanged).
+        assert_eq!(
+            static_identity_class(Some(identity(
+                0x1b2,
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            ))),
+            StaticIdentityClass::Gb202
+        );
+    }
+
+    #[test]
     fn gb202_values_are_unchanged_regression_guard() {
         // Byte-identical to the previous hardcoded constants [O]:
         // dxgk.rs NodePerfData 2_407_000_000, AdapterPerfData 14_000_000_000.
@@ -202,6 +363,8 @@ mod tests {
         assert_eq!(s.fb_ceiling_bytes, 32u64 << 30);
         // None (offline default-5090 convention) serves the same entry.
         assert_eq!(identity_statics_for(None), s);
+        // The pinned (0x1b2, DEV_2B85) board serves the identical entry.
+        assert_eq!(identity_statics_for(Some(gb202_5090())), s);
     }
 
     #[test]
@@ -214,6 +377,21 @@ mod tests {
         assert_eq!(s.max_mem_hz, 14_000_000_000);
         // [E-pub] NVIDIA public spec: RTX 5070 Ti = 16 GB GDDR7.
         assert_eq!(s.fb_ceiling_bytes, 16u64 << 30);
+        // The pinned (0x1b3, DEV_2C05) board serves the identical entry.
+        assert_eq!(identity_statics_for(Some(gb203_5070ti())), s);
+    }
+
+    #[test]
+    fn gb203_5080_values_are_the_pinned_public_specs() {
+        let s = identity_statics_for(Some(gb203_5080()));
+        // [E-pub] NVIDIA public spec: RTX 5080 reference boost 2.62 GHz.
+        assert_eq!(s.max_gpc_hz, 2_620_000_000);
+        // [A-provisional] same open MCLK item as the 5070 Ti (see table).
+        assert_eq!(s.max_mem_hz, 14_000_000_000);
+        // [E-pub] NVIDIA public spec: RTX 5080 = 16 GB GDDR7.
+        assert_eq!(s.fb_ceiling_bytes, 16u64 << 30);
+        // Distinct from the 5070 Ti entry (F12: shared chip, different board).
+        assert_ne!(s, identity_statics_for(Some(gb203_5070ti())));
     }
 
     #[test]
@@ -227,5 +405,15 @@ mod tests {
         assert_eq!(s.max_gpc_hz, 0);
         assert_eq!(s.max_mem_hz, 0);
         assert_eq!(s.fb_ceiling_bytes, u64::MAX);
+        // A present-but-unpinned device id serves the same conservative entry.
+        assert_eq!(
+            identity_statics_for(Some(board(
+                0x1b3,
+                Some(0x9999),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            ))),
+            s
+        );
     }
 }

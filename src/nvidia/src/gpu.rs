@@ -59,6 +59,20 @@ pub struct ProbedIdentity {
     pub arch_family: ArchFamily,
     pub gsp_abi: GspAbiVersion,
     pub gsp_firmware: Option<&'static str>,
+    /// PCI device ID (config-space offset 0x02) from the PDO header that
+    /// `DxgkDdiStartDevice` captures into `ctx.pci_snapshot.config` BEFORE
+    /// calling [`GpuAdapter::start_with_pci`] (kernel-wddm `dxgk.rs`). Board
+    /// variants that share one chip — GB203 silicon `0x1b3` is shared by the
+    /// RTX 5070 Ti (`DEV_2C05`) and the RTX 5080 (`DEV_2C02`) — are
+    /// distinguished by this ID, not by `boot_id.chip_id`. `None` when no
+    /// PCI header was available (offline `start_with_bars_mmio` and tests),
+    /// the same unknown convention as a `None` identity itself. Only set
+    /// for admitted NVIDIA devices (see `start_with_pci`) — never guessed.
+    pub pci_device_id: Option<u16>,
+    /// PCI Subsystem ID register (config-space offset 0x2E) from the same
+    /// header (`PciIdentity::from_header`). `None` exactly when
+    /// [`Self::pci_device_id`] is `None`.
+    pub pci_subsystem_id: Option<u16>,
 }
 
 /// Core per-GPU adapter state owned by `kernel-wddm`'s WDDM miniport context.
@@ -139,12 +153,14 @@ impl GpuAdapter {
         }
 
         let mut pci_dev_id = 0;
+        let mut pci_identity: Option<PciIdentity> = None;
         if let Some(header) = header {
             let vendor = u16::from_le_bytes([header[0], header[1]]);
-            let device = PciIdentity::from_header(header).device;
-            if vendor == hardware::NVIDIA_PCI_VENDOR_ID && device != 0 {
-                hardware::admit_pci_device(vendor, device).ok_or(NvStatus::NOT_SUPPORTED)?;
-                pci_dev_id = device;
+            let pci = PciIdentity::from_header(header);
+            if vendor == hardware::NVIDIA_PCI_VENDOR_ID && pci.device != 0 {
+                hardware::admit_pci_device(vendor, pci.device).ok_or(NvStatus::NOT_SUPPORTED)?;
+                pci_dev_id = pci.device;
+                pci_identity = Some(pci);
             }
         }
 
@@ -157,6 +173,8 @@ impl GpuAdapter {
             arch_family,
             gsp_abi: DEFAULT_GSP_ABI,
             gsp_firmware: driver_store_gsp_filename(arch_family),
+            pci_device_id: pci_identity.map(|p| p.device),
+            pci_subsystem_id: pci_identity.map(|p| p.subsystem),
         };
 
         self.bar0 = bar0;
@@ -252,5 +270,87 @@ mod tests {
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Stopped);
         adapter.remove();
         assert_eq!(adapter.lifecycle, AdapterLifecycle::Removed);
+    }
+
+    /// F12 (`target/agent-notes/identity-deviceid.md`): the PCI device ID and
+    /// subsystem ID from the PDO config-space header are threaded into
+    /// `ProbedIdentity` at probe time; without a header they stay `None`.
+    #[test]
+    fn probe_threads_pci_device_and_subsystem_id_into_identity() {
+        let bar0 = PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0xf600_0000,
+            size: 0x0100_0000,
+        };
+        let bar1 = PciResourceBar {
+            bar_index: 1,
+            flags: 0,
+            physical_address: 0x10_0000_0000,
+            size: 0x08_0000_0000,
+        };
+        let gb203 = MockMmio {
+            boot0: 0,
+            boot42: (0x1b3 << 20) | (0xa << 16) | (0x1 << 12),
+        };
+
+        // RTX 5070 Ti header: VEN_10DE DEV_2C05, subsystem ID register 0x10B0.
+        let mut header = [0u8; 256];
+        header[0..2].copy_from_slice(&0x10deu16.to_le_bytes());
+        header[2..4].copy_from_slice(&0x2c05u16.to_le_bytes());
+        header[0x2e..0x30].copy_from_slice(&0x10b0u16.to_le_bytes());
+
+        let mut adapter = GpuAdapter::new_added();
+        let id = adapter
+            .start_with_pci(bar0, bar1, PciResourceBar::default(), &gb203, Some(&header))
+            .unwrap();
+        assert_eq!(id.boot_id.chip_id, 0x1b3);
+        assert_eq!(id.pci_device_id, Some(0x2c05));
+        assert_eq!(id.pci_subsystem_id, Some(0x10b0));
+        assert_eq!(adapter.pci_device_id, 0x2c05);
+
+        // RTX 5080 header (same chip 0x1b3, DEV_2C02): distinguished by the
+        // device id alone.
+        let mut header5080 = [0u8; 256];
+        header5080[0..2].copy_from_slice(&0x10deu16.to_le_bytes());
+        header5080[2..4].copy_from_slice(&0x2c02u16.to_le_bytes());
+        let mut adapter = GpuAdapter::new_added();
+        let id = adapter
+            .start_with_pci(
+                bar0,
+                bar1,
+                PciResourceBar::default(),
+                &gb203,
+                Some(&header5080),
+            )
+            .unwrap();
+        assert_eq!(id.boot_id.chip_id, 0x1b3);
+        assert_eq!(id.pci_device_id, Some(0x2c02));
+
+        // No header (offline `start_with_bars_mmio` path): both stay None.
+        let mut adapter = GpuAdapter::new_added();
+        let id = adapter
+            .start_with_bars_mmio(bar0, bar1, PciResourceBar::default(), &gb203)
+            .unwrap();
+        assert_eq!(id.pci_device_id, None);
+        assert_eq!(id.pci_subsystem_id, None);
+        assert_eq!(adapter.pci_device_id, 0);
+
+        // A non-NVIDIA vendor header is not threaded (pinned IDs only).
+        let mut header_amd = [0u8; 256];
+        header_amd[0..2].copy_from_slice(&0x1002u16.to_le_bytes());
+        header_amd[2..4].copy_from_slice(&0x13c0u16.to_le_bytes());
+        let mut adapter = GpuAdapter::new_added();
+        let id = adapter
+            .start_with_pci(
+                bar0,
+                bar1,
+                PciResourceBar::default(),
+                &gb203,
+                Some(&header_amd),
+            )
+            .unwrap();
+        assert_eq!(id.pci_device_id, None);
+        assert_eq!(id.pci_subsystem_id, None);
     }
 }

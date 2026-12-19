@@ -10716,6 +10716,8 @@ mod phase_f_present_tests {
                 arch_family: nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2,
                 gsp_abi: nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                 gsp_firmware: None,
+                pci_device_id: None,
+                pci_subsystem_id: None,
             }),
         ] {
             let mut caps_raw = [0u8; 0x250];
@@ -10928,6 +10930,8 @@ mod stage1_10e_tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let gb203 = identity(0x1b3000a1, 0x1b3a1000);
         assert_eq!(gb203.boot_id.chip_id, 0x1b3);
@@ -11577,16 +11581,19 @@ mod p6_log_gating_tests {
 #[cfg(test)]
 mod identity_statics_qai_tests {
     //! GB203 identity-statics audit [V] (target/agent-notes/identity-statics.md,
-    //! register items #9/#10/#15): the NodePerfData / AdapterPerfData static
-    //! maxima must come from the per-identity table
-    //! (`nv_win_core::rmapi::identity_statics_for`, keyed by the probed chip
-    //! id), never from the GB202 hardcoded constants. Host-mock sim only — no
-    //! hardware, no VM, no driver load (AGENTS.md §2). Pins: GB202 unchanged
-    //! [O] (regression guard), GB203 2.45 GHz [E-pub NVIDIA public spec],
-    //! unpinned identity conservative 0 [A]; `None` keeps the offline
-    //! default-5090 convention. Serializes on `klog::perf::TEST_LOCK` then
-    //! `live_telemetry::TEST_LOCK` (documented order, klog.rs) and resets the
-    //! telemetry cache so the static fallbacks are deterministic.
+    //! register items #9/#10/#15) + F12 device-id threading
+    //! (target/agent-notes/identity-deviceid.md): the NodePerfData /
+    //! AdapterPerfData static maxima must come from the per-identity table
+    //! (`nv_win_core::rmapi::identity_statics_for`, keyed by the probed
+    //! (chip id, PCI device id) — the device id takes precedence when
+    //! present), never from the GB202 hardcoded constants. Host-mock sim
+    //! only — no hardware, no VM, no driver load (AGENTS.md §2). Pins: GB202
+    //! unchanged [O] (regression guard), GB203 5070 Ti 2.45 GHz / 5080
+    //! 2.62 GHz [E-pub NVIDIA public spec], unpinned identity and
+    //! present-but-unpinned device id conservative 0 [A]; `None` keeps the
+    //! offline default-5090 convention. Serializes on `klog::perf::TEST_LOCK`
+    //! then `live_telemetry::TEST_LOCK` (documented order, klog.rs) and
+    //! resets the telemetry cache so the static fallbacks are deterministic.
     use super::*;
     use crate::klog::perf;
     use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
@@ -11605,6 +11612,19 @@ mod identity_statics_qai_tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
+        }
+    }
+
+    /// Identity with a probed PCI device id (F12,
+    /// target/agent-notes/identity-deviceid.md): board variants sharing one
+    /// chip are distinguished by the device id.
+    fn board(boot0: u32, boot42: u32, device_id: u16) -> ProbedIdentity {
+        ProbedIdentity {
+            pci_device_id: Some(device_id),
+            pci_subsystem_id: Some(0x10b0),
+            ..identity(boot0, boot42)
         }
     }
 
@@ -11658,9 +11678,16 @@ mod identity_statics_qai_tests {
         assert_eq!(gb203.boot_id.chip_id, 0x1b3);
         assert_eq!(gb207.boot_id.chip_id, 0x1b7);
 
+        // F12 device-keyed boards: GB203 chip 0x1b3 shared by the RTX 5070
+        // Ti (DEV_2C05) and RTX 5080 (DEV_2C02); GB202 + DEV_2B85 = 5090.
+        let gb202_5090 = board(0x1b2000a1, 0x1b2a1000, 0x2b85);
+        let gb203_5070ti = board(0x1b3000a1, 0x1b3a1000, 0x2c05);
+        let gb203_5080 = board(0x1b3000a1, 0x1b3a1000, 0x2c02);
+        let gb203_unknown_dev = board(0x1b3000a1, 0x1b3a1000, 0x9999);
+
         let mut ctx = test_ctx();
         // (identity, expected GPC max Hz, expected memory max Hz)
-        let cases: [(Option<ProbedIdentity>, u64, u64); 4] = [
+        let cases: [(Option<ProbedIdentity>, u64, u64); 8] = [
             // None = offline default-5090 convention: unchanged [O].
             (None, 2_407_000_000, 14_000_000_000),
             // GB202 regression guard: byte-identical to the old constants [O].
@@ -11670,6 +11697,15 @@ mod identity_statics_qai_tests {
             (Some(gb203), 2_450_000_000, 14_000_000_000),
             // Unpinned identity: conservative serve-less defaults [A].
             (Some(gb207), 0, 0),
+            // F12: device id takes precedence — pinned boards serve their
+            // own variant's statics.
+            (Some(gb202_5090), 2_407_000_000, 14_000_000_000),
+            (Some(gb203_5070ti), 2_450_000_000, 14_000_000_000),
+            // RTX 5080: reference boost 2.62 GHz [E-pub NVIDIA public spec].
+            (Some(gb203_5080), 2_620_000_000, 14_000_000_000),
+            // Present but unpinned device id: conservative [A] — no pinned
+            // board's clocks are served to an unknown board.
+            (Some(gb203_unknown_dev), 0, 0),
         ];
         for (id, expected_gpc_hz, expected_mem_hz) in cases {
             ctx.adapter.identity = id;

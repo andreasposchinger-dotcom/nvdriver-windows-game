@@ -199,57 +199,124 @@ struct ChipSpecs {
     uses_gsp: bool,
 }
 
+/// RTX 5090 / GB202 (chip `0x1b2`, `DEV_2B85`): the live-verified `[O]`
+/// entry. The `None` identity and device-id-less GB202 identities keep this
+/// entry (offline default-5090 convention) — byte-identical regression
+/// guard. Every other device-id-less Blackwell2 chip (GB205/GB206/GB207/
+/// GB20B) is unpinned `[A]` and keeps this representative entry — open item
+/// in identity-statics.md; do not invent per-chip values without a pin.
+fn gb202_5090_specs() -> ChipSpecs {
+    ChipSpecs {
+        name: b"NVIDIA GeForce RTX 5090\0",
+        short_name: b"GB202-A\0",
+        pci_device_id: 0x2b85,
+        vram_mb: 32 * 1024,
+        bus_width_bits: 512,
+        sm_count: 170,
+        max_threads_per_sm: 1536,
+        cc_major: 12,
+        pcie_gen: 5,
+        pcie_lanes: 16,
+        uses_gsp: true,
+    }
+}
+
+/// RTX 5070 Ti / GB203 (chip `0x1b3`, `DEV_2C05`): `[D]` repo product table
+/// (`hardware.rs`) / Linux reference device tables / repo INF, `[E-pub]`
+/// NVIDIA public specifications. Audit: `target/agent-notes/identity-statics.md`
+/// finding F9 and `target/agent-notes/identity-deviceid.md` (F12).
+fn gb203_5070ti_specs() -> ChipSpecs {
+    ChipSpecs {
+        name: b"NVIDIA GeForce RTX 5070 Ti\0", // [D]/[E-pub]
+        short_name: b"GB203\0",                // [D] chip name
+        pci_device_id: 0x2c05,                 // [D] DEV_2C05
+        vram_mb: 16 * 1024,                    // [E-pub] 16 GB GDDR7
+        bus_width_bits: 256,                   // [E-pub] 256-bit
+        // [E-pub derived] 8960 CUDA cores / 128 FP32 lanes per
+        // Blackwell SM = 70 SMs. No stock GB203 GR-info capture
+        // exists; entries derived from this count remain [A].
+        sm_count: 70,
+        // [A] Blackwell-family value (GB202 [O]); no GB203-specific
+        // pin exists. Conservative same-family carry-over.
+        max_threads_per_sm: 1536,
+        cc_major: 12,   // [E-pub] compute capability 12.0
+        pcie_gen: 5,    // [E-pub]
+        pcie_lanes: 16, // [E-pub]
+        uses_gsp: true, // [D]/[H] GSP-RM boot observed on GB203
+    }
+}
+
+/// RTX 5080 / GB203 (chip `0x1b3`, `DEV_2C02`): the other pinned GB203 board
+/// variant (F12) — shares chip `0x1b3` with the 5070 Ti, distinguished only
+/// by the PCI device ID. Device-id pin `[D]`: repo INF
+/// (`packaging/inf/nvdriver_wddm.inf`), repo product table
+/// (`src/nvidia/src/hardware.rs`), Linux reference `device_name_vectors.rs:960`
+/// and `display_outputs.rs` (MSI GeForce RTX 5080 = GB203, `10de:2c02`).
+/// Spec values `[E-pub]` NVIDIA public specification (nvidia.com RTX 5080).
+fn gb203_5080_specs() -> ChipSpecs {
+    ChipSpecs {
+        name: b"NVIDIA GeForce RTX 5080\0", // [D]/[E-pub]
+        short_name: b"GB203\0",             // [D] chip name (shared silicon)
+        pci_device_id: 0x2c02,              // [D] DEV_2C02
+        vram_mb: 16 * 1024,                 // [E-pub] 16 GB GDDR7
+        bus_width_bits: 256,                // [E-pub] 256-bit
+        // [E-pub derived] 10752 CUDA cores / 128 FP32 lanes per Blackwell
+        // SM = 84 SMs. No stock GB203 GR-info capture exists; entries
+        // derived from this count remain [A].
+        sm_count: 84,
+        // [A] Blackwell-family value (GB202 [O]); no GB203-specific pin.
+        max_threads_per_sm: 1536,
+        cc_major: 12,   // [E-pub] compute capability 12.0
+        pcie_gen: 5,    // [E-pub]
+        pcie_lanes: 16, // [E-pub]
+        uses_gsp: true, // [D] Blackwell2 requires GSP-RM
+    }
+}
+
 fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
-        ArchFamily::Blackwell2 => match identity.map(|id| id.boot_id.chip_id) {
-            // GB203 (chip `0x1b3`): per-chip arm keyed by the probed chip id —
-            // the same identity mechanism as `rmapi::identity_statics` and
-            // `paging_identity_class`. Values are the RTX 5070 Ti (`DEV_2C05`)
-            // pins: `[D]` repo product table (`hardware.rs`) / Linux reference
-            // device tables, `[E-pub]` NVIDIA public specifications. Audit:
-            // `target/agent-notes/identity-statics.md` finding F9.
-            // NOTE [A]: chip `0x1b3` is shared by board variants (RTX 5080
-            // `DEV_2C02` shares GB203); `ProbedIdentity` carries no PCI device
-            // id, so this arm serves the 5070 Ti pins to any GB203 board.
-            // Tracked as an open item in identity-statics.md.
-            Some(0x1b3) => ChipSpecs {
-                name: b"NVIDIA GeForce RTX 5070 Ti\0", // [D]/[E-pub]
-                short_name: b"GB203\0",                // [D]
-                pci_device_id: 0x2c05,                 // [D] DEV_2C05
-                vram_mb: 16 * 1024,                    // [E-pub] 16 GB GDDR7
-                bus_width_bits: 256,                   // [E-pub] 256-bit
-                // [E-pub derived] 8960 CUDA cores / 128 FP32 lanes per
-                // Blackwell SM = 70 SMs. No stock GB203 GR-info capture
-                // exists; entries derived from this count remain [A].
-                sm_count: 70,
-                // [A] Blackwell-family value (GB202 [O]); no GB203-specific
-                // pin exists. Conservative same-family carry-over.
-                max_threads_per_sm: 1536,
-                cc_major: 12,   // [E-pub] compute capability 12.0
-                pcie_gen: 5,    // [E-pub]
-                pcie_lanes: 16, // [E-pub]
-                uses_gsp: true, // [D]/[H] GSP-RM boot observed on GB203
-            },
-            // GB202 (RTX 5090) keeps the verified entry [O]; `None` keeps the
-            // offline default-5090 convention. Every other Blackwell2 chip
-            // (GB205/GB206/GB207/GB20B) is unpinned [A] and keeps the current
-            // representative entry — open item in identity-statics.md; do not
-            // invent per-chip values without a pin.
-            _ => ChipSpecs {
-                name: b"NVIDIA GeForce RTX 5090\0",
-                short_name: b"GB202-A\0",
-                pci_device_id: 0x2b85,
-                vram_mb: 32 * 1024,
-                bus_width_bits: 512,
-                sm_count: 170,
-                max_threads_per_sm: 1536,
-                cc_major: 12,
-                pcie_gen: 5,
-                pcie_lanes: 16,
-                uses_gsp: true,
-            },
-        },
+        ArchFamily::Blackwell2 => {
+            // F12: key on (chip_id, pci_device_id) — the PCI device ID probed
+            // from the PDO config-space header (threaded through
+            // `ProbedIdentity.pci_device_id`) takes precedence when present,
+            // because board variants share silicon (GB203 `0x1b3` = RTX 5070
+            // Ti `DEV_2C05` and RTX 5080 `DEV_2C02`). Audit trail:
+            // `target/agent-notes/identity-deviceid.md`.
+            match identity.and_then(|id| id.pci_device_id.map(|dev| (id.boot_id.chip_id, dev))) {
+                Some((0x1b2, 0x2b85)) => gb202_5090_specs(),
+                Some((0x1b3, 0x2c05)) => gb203_5070ti_specs(),
+                Some((0x1b3, 0x2c02)) => gb203_5080_specs(),
+                // Present but unpinned (chip, device) pair [A]: conservative
+                // generic entry — serve the PROBED device id (a fact from the
+                // PDO header, never a guess) with a generic name that claims
+                // no specific board model, and serve-less capacity fields
+                // (0 = claim nothing unverified). Every `== 0x2b85`-keyed
+                // consumer (BAR0 size, clk_info, PMGR power) automatically
+                // takes its conservative else-branch on the probed id.
+                Some((_chip, dev)) => ChipSpecs {
+                    name: b"NVIDIA GPU\0",    // [A] generic — no board claim
+                    short_name: b"UNKNOWN\0", // [A] generic
+                    pci_device_id: dev,       // probed fact
+                    vram_mb: 0,               // [A] serve-less
+                    bus_width_bits: 0,        // [A] serve-less
+                    sm_count: 0,              // [A] serve-less
+                    // [A] Blackwell-family carry-over (the value every
+                    // Blackwell2 entry uses) so GR-info derivations stay sane.
+                    max_threads_per_sm: 1536,
+                    cc_major: 12,   // [E-pub] Blackwell family CC 12.0
+                    pcie_gen: 5,    // [E-pub] Blackwell family PCIe 5.0
+                    pcie_lanes: 16, // [E-pub]
+                    uses_gsp: true, // [D] Blackwell2 requires GSP-RM
+                },
+                // No device ID probed (offline/tests): chip-id keying,
+                // unchanged from the previous table.
+                None => match identity.map(|id| id.boot_id.chip_id) {
+                    Some(0x1b3) => gb203_5070ti_specs(),
+                    _ => gb202_5090_specs(),
+                },
+            }
+        }
         ArchFamily::Volta => ChipSpecs {
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
             short_name: b"GV100\0",
@@ -1530,7 +1597,154 @@ mod identity_statics_tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         }
+    }
+
+    /// Identity with a probed PCI device id (F12): board variants sharing
+    /// one chip are distinguished by the device id, not the chip id.
+    fn board(chip_id: u32, device_id: u16) -> ProbedIdentity {
+        ProbedIdentity {
+            pci_device_id: Some(device_id),
+            pci_subsystem_id: Some(0x10b0),
+            ..identity(chip_id)
+        }
+    }
+
+    #[test]
+    fn device_id_takes_precedence_over_chip_id() {
+        // F12: GB203 board variants are distinguished by the probed PCI
+        // device id, not the shared chip id 0x1b3.
+        let ti = chip_specs(Some(board(0x1b3, 0x2c05)));
+        assert_eq!(ti.name, b"NVIDIA GeForce RTX 5070 Ti\0");
+        assert_eq!(ti.pci_device_id, 0x2c05);
+        assert_eq!(ti.sm_count, 70);
+
+        // RTX 5080 (DEV_2C02) — the other pinned GB203 variant [D]/[E-pub].
+        let rx5080 = chip_specs(Some(board(0x1b3, 0x2c02)));
+        assert_eq!(rx5080.name, b"NVIDIA GeForce RTX 5080\0");
+        assert_eq!(rx5080.short_name, b"GB203\0");
+        assert_eq!(rx5080.pci_device_id, 0x2c02); // [D] DEV_2C02
+        assert_eq!(rx5080.vram_mb, 16 * 1024); // [E-pub] 16 GB GDDR7
+        assert_eq!(rx5080.bus_width_bits, 256); // [E-pub]
+        assert_eq!(rx5080.sm_count, 84); // [E-pub derived] 10752 / 128
+        assert_eq!(rx5080.cc_major, 12); // [E-pub]
+        assert_eq!(rx5080.pcie_gen, 5); // [E-pub]
+        assert_eq!(rx5080.pcie_lanes, 16); // [E-pub]
+        assert!(rx5080.uses_gsp);
+
+        // GB202 + DEV_2B85 keeps the verified 5090 entry [O].
+        let g5090 = chip_specs(Some(board(0x1b2, 0x2b85)));
+        assert_eq!(g5090.name, b"NVIDIA GeForce RTX 5090\0");
+        assert_eq!(g5090.pci_device_id, 0x2b85);
+        assert_eq!(g5090.vram_mb, 32 * 1024);
+        assert_eq!(g5090.sm_count, 170);
+    }
+
+    #[test]
+    fn present_but_unpinned_device_id_gets_the_conservative_generic_entry() {
+        // Unknown device id on GB203: no pinned board's name or specs are
+        // served [A].
+        let specs = chip_specs(Some(board(0x1b3, 0x9999)));
+        assert_eq!(specs.name, b"NVIDIA GPU\0");
+        assert_eq!(specs.short_name, b"UNKNOWN\0");
+        // The probed device id itself is a fact and is served.
+        assert_eq!(specs.pci_device_id, 0x9999);
+        // Serve-less capacity fields: claim nothing unverified [A].
+        assert_eq!(specs.vram_mb, 0);
+        assert_eq!(specs.bus_width_bits, 0);
+        assert_eq!(specs.sm_count, 0);
+        // A known PRODUCTS-table device whose (chip, device) pair is not
+        // pinned for serving (RTX 5090 D DEV_2B87 on chip 0x1b2) is also
+        // conservative [A] — it is NOT served the 5090's entry.
+        let specs = chip_specs(Some(board(0x1b2, 0x2b87)));
+        assert_eq!(specs.name, b"NVIDIA GPU\0");
+        assert_eq!(specs.pci_device_id, 0x2b87);
+        assert_eq!(specs.vram_mb, 0);
+        // Device-id-less identities keep the chip-keyed behavior (offline
+        // convention, unchanged): chip 0x1b3 without a device id still gets
+        // the 5070 Ti entry, chip 0x1b2 the 5090 entry.
+        assert_eq!(chip_specs(Some(identity(0x1b3))).pci_device_id, 0x2c05);
+        assert_eq!(chip_specs(Some(identity(0x1b2))).pci_device_id, 0x2b85);
+    }
+
+    #[test]
+    fn device_keyed_serving_paths_follow_the_board() {
+        // handle_gpu_name per (chip, device): the 5080 gets its own name.
+        let mut long = [0xAAu8; 68];
+        assert_eq!(
+            handle_gpu_name(&chip_specs(Some(board(0x1b3, 0x2c02))), false, &mut long),
+            NvStatus::OK
+        );
+        assert_eq!(&long[4..4 + 24], b"NVIDIA GeForce RTX 5080\0");
+
+        // Mission requirement: the 5070 Ti (DEV_2C05) gets the RTX 5070 Ti
+        // name / 16 GB / DEV_2C05 everywhere.
+        let mut long = [0xAAu8; 68];
+        assert_eq!(
+            handle_gpu_name(&chip_specs(Some(board(0x1b3, 0x2c05))), false, &mut long),
+            NvStatus::OK
+        );
+        assert_eq!(&long[4..4 + 27], b"NVIDIA GeForce RTX 5070 Ti\0");
+
+        // handle_fb_info_v2 RAM_SIZE / BUS_WIDTH per board.
+        let mut params = [0u8; 4 + 2 * 8];
+        params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x07u32.to_le_bytes()); // RAM_SIZE
+        params[12..16].copy_from_slice(&0x05u32.to_le_bytes()); // BUS_WIDTH
+        for (dev, vram_kib, bus) in [
+            (0x2c05u16, 16 * 1024 * 1024u32, 256u32),
+            (0x2c02u16, 16 * 1024 * 1024u32, 256u32),
+            (0x2b85u16, 32 * 1024 * 1024u32, 512u32),
+        ] {
+            let chip = if dev == 0x2b85 { 0x1b2 } else { 0x1b3 };
+            let mut fx = params;
+            assert_eq!(
+                handle_fb_info_v2(&chip_specs(Some(board(chip, dev))), &mut fx),
+                NvStatus::OK
+            );
+            assert_eq!(u32::from_le_bytes(fx[8..12].try_into().unwrap()), vram_kib);
+            assert_eq!(u32::from_le_bytes(fx[16..20].try_into().unwrap()), bus);
+        }
+
+        // handle_bus_pci_info serves the probed ven_dev / pciExtDeviceId.
+        for (chip, dev) in [(0x1b3u32, 0x2c05u16), (0x1b3, 0x2c02), (0x1b2, 0x2b85)] {
+            let mut pci = [0u8; 16];
+            assert_eq!(
+                handle_bus_pci_info(&chip_specs(Some(board(chip, dev))), &mut pci),
+                NvStatus::OK
+            );
+            assert_eq!(
+                u32::from_le_bytes(pci[0..4].try_into().unwrap()),
+                (u32::from(dev) << 16) | 0x10de
+            );
+            assert_eq!(
+                u32::from_le_bytes(pci[0x0c..0x10].try_into().unwrap()),
+                u32::from(dev)
+            );
+        }
+
+        // Unknown device id: the == 0x2b85-keyed consumers take their
+        // conservative else-branches [A].
+        let mut clk = [0u8; 12];
+        assert_eq!(
+            handle_clk_info(&chip_specs(Some(board(0x1b3, 0x9999))), &mut clk),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 1_530_000);
+        assert_eq!(u32::from_le_bytes(clk[8..12].try_into().unwrap()), 877_000);
+        // ...while the pinned 5090 keeps its verified clocks [O].
+        let mut clk = [0u8; 12];
+        assert_eq!(
+            handle_clk_info(&chip_specs(Some(board(0x1b2, 0x2b85))), &mut clk),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 2_407_000);
+        assert_eq!(
+            u32::from_le_bytes(clk[8..12].try_into().unwrap()),
+            14_000_000
+        );
     }
 
     #[test]

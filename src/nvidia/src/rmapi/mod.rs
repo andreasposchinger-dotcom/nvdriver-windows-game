@@ -1626,11 +1626,22 @@ pub fn fill_umdriver_private_with_inventory(
 
     let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
         Some(id) => {
-            let dev = match id.arch_family {
-                crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
-                crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
-                crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
-                _ => 0x2b85u32,
+            // F12 fix (`target/agent-notes/identity-deviceid.md`): serve the
+            // PROBED PCI device id when the PDO config-space header supplied
+            // one — a probed fact, never a guess. Board variants sharing one
+            // chip (GB203 `0x1b3`: RTX 5070 Ti `DEV_2C05` vs RTX 5080
+            // `DEV_2C02`) are distinguished by the board, not the silicon, so
+            // the previous arch-family catch-all (`_ => 0x2b85`) served the
+            // RTX 5090's device id to every GB203 board. Without a probed id
+            // (offline/tests) the arch-family representative table is kept.
+            let dev = match id.pci_device_id {
+                Some(dev) => u32::from(dev),
+                None => match id.arch_family {
+                    crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
+                    crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
+                    crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
+                    _ => 0x2b85u32,
+                },
             };
             (
                 id.boot_id.architecture,
@@ -2889,6 +2900,8 @@ mod tests {
             arch_family: family,
             gsp_abi: abi,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let gb202 = identity(
             (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
@@ -3172,6 +3185,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let mut out = vec![0x5a; UMDRIVERPRIVATE_SIZE_621];
         for pid in [0xfedc_0014, 0x1234_0014, 4] {
@@ -3208,6 +3223,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
         out[0..4].copy_from_slice(&NVL_ESC_SIGNATURE.to_le_bytes());
@@ -3249,6 +3266,81 @@ mod tests {
         assert_eq!(&legacy[0x20..0x28], &[0; 8]);
         assert_eq!(&legacy[0xfc..0x104], &[0; 8]);
         assert_eq!(&legacy[0x124..0x143], &[0; 31]);
+    }
+
+    /// F12 (`target/agent-notes/identity-deviceid.md`): UMDRIVERPRIVATE must
+    /// serve the PROBED PCI device id, so GB203 board variants (RTX 5070 Ti
+    /// DEV_2C05 vs RTX 5080 DEV_2C02, shared chip 0x1b3) are no longer served
+    /// the RTX 5090's DEV_2B85.
+    #[test]
+    fn umdriverprivate_serves_the_probed_pci_device_id() {
+        let board = |chip_id: u32, dev: Option<u16>| ProbedIdentity {
+            boot0: 0,
+            boot42: (chip_id << 20) | (0xa << 16) | (0x1 << 12),
+            boot_id: BootId::decode(0, (chip_id << 20) | (0xa << 16) | (0x1 << 12)),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: dev,
+            pci_subsystem_id: dev.map(|_| 0x10b0),
+        };
+        let dev_id_at = |out: &[u8]| {
+            u32::from_le_bytes(
+                out[UMDRIVERPRIVATE_OFF_PCI_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_DEV_ID + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let ven_dev_at = |out: &[u8]| {
+            u32::from_le_bytes(
+                out[UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID..UMDRIVERPRIVATE_OFF_PCI_VEN_DEV_ID + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+
+        // Pinned (chip, device) boards serve their own device id.
+        for (chip, dev) in [
+            (0x1b3u32, 0x2c05u16), // RTX 5070 Ti (host card)
+            (0x1b3u32, 0x2c02u16), // RTX 5080
+            (0x1b2u32, 0x2b85u16), // RTX 5090 [O] regression guard
+        ] {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(Some(board(chip, Some(dev))), 1, 0x0100, &mut out).unwrap();
+            assert_eq!(
+                dev_id_at(&out),
+                u32::from(dev),
+                "chip {chip:#x} dev {dev:#x}"
+            );
+            assert_eq!(ven_dev_at(&out), (u32::from(dev) << 16) | 0x10de);
+        }
+
+        // Compact reply serves the same probed id at +0x34.
+        let mut compact = [0u8; UMDRIVERPRIVATE_COMPACT_SIZE];
+        fill_umdriver_private(Some(board(0x1b3, Some(0x2c05))), 1, 0x0100, &mut compact).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(compact[0x34..0x38].try_into().unwrap()),
+            0x2c05
+        );
+
+        // An unknown (unpinned) probed device id is still served as the
+        // probed fact — never replaced by another board's id [A].
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(Some(board(0x1b3, Some(0x9999))), 1, 0x0100, &mut out).unwrap();
+        assert_eq!(dev_id_at(&out), 0x9999);
+        assert_eq!(ven_dev_at(&out), 0x9999_10de);
+
+        // Device-id-less identity (offline/tests): the arch-family
+        // representative table is unchanged (GB202 catch-all 0x2b85).
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(Some(board(0x1b3, None)), 1, 0x0100, &mut out).unwrap();
+        assert_eq!(dev_id_at(&out), 0x2b85);
+
+        // None identity: offline default-5090 convention unchanged.
+        let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(None, 1, 0x0100, &mut out).unwrap();
+        assert_eq!(dev_id_at(&out), 0x2b85);
+        assert_eq!(ven_dev_at(&out), 0x2b85_10de);
     }
 
     fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {
@@ -3352,6 +3444,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // 1. 0x01000001 KMD_ADAPTER_INFO (0xc0 B over D3DKMTEscape)
@@ -3587,6 +3681,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -3597,6 +3693,8 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // Allocate client via 0x0500002a RM_ALLOC_INLINE
@@ -3929,6 +4027,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         let mut host = MockGspRpcHost {
@@ -4058,6 +4158,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // --- Part 1: nvidia-smi -q / nvmlInit_v2 replay ---
@@ -4237,6 +4339,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let hopper_boot42 = (0x180 << 20) | (0xa << 16) | (0x1 << 12);
         let hopper = ProbedIdentity {
@@ -4246,6 +4350,8 @@ mod tests {
             arch_family: ArchFamily::Hopper,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // --- 0x2080_a612 PWR_MONITOR_GET_INFO: 11680 B, channelMask @ +0x08 ---
@@ -4410,6 +4516,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
         let gv100_boot0 = (0x140 << 20) | (0xa << 4) | 0x1;
         let gv100_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
@@ -4420,6 +4528,8 @@ mod tests {
             arch_family: ArchFamily::Volta,
             gsp_abi: GspAbiVersion::R580,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // 1. D3D12 (nvwgf2umx.dll) / Vulkan (nvoglv64.dll) R620 0xCDF8 handshake
@@ -4545,6 +4655,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         });
         assert_eq!(coherent_aperture_bytes(None, 1 << 30), None);
         assert_eq!(coherent_aperture_bytes(identity, 0), None);
@@ -4647,6 +4759,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // 1. \\.\NvAdminDevice IOCTL 0x08DE0004 (WDDM mode=1 -> 1 adapter; TCC mode=2 -> 0)
@@ -4837,6 +4951,8 @@ mod tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: None,
+            pci_subsystem_id: None,
         };
 
         // 1. UMDRIVERPRIVATE (0xCDF8) Wave 16 CUDA/NVML fields
@@ -5071,6 +5187,8 @@ mod identity_statics_segment_tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         }
     }
 

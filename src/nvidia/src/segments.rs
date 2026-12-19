@@ -238,6 +238,8 @@ mod identity_statics_tests {
             arch_family: ArchFamily::Blackwell2,
             gsp_abi: GspAbiVersion::R620,
             gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
         }
     }
 
@@ -286,5 +288,32 @@ mod identity_statics_tests {
             // segment, so the existing bound is already conservative.
             assert_eq!(local_bytes_for(Some(gb207), bar1), local_bytes(bar1));
         }
+    }
+
+    /// F12 (target/agent-notes/identity-deviceid.md): the FB ceiling follows
+    /// the (chip, device) board variant — the probed device id takes
+    /// precedence when present.
+    #[test]
+    fn device_keyed_ceiling_follows_the_board_variant() {
+        let board = |chip_id: u32, dev: u16| ProbedIdentity {
+            pci_device_id: Some(dev),
+            pci_subsystem_id: Some(0x10b0),
+            ..identity(chip_id)
+        };
+        // RTX 5070 Ti (DEV_2C05) and RTX 5080 (DEV_2C02): both 16 GiB [E-pub].
+        for dev in [0x2c05u16, 0x2c02u16] {
+            let id = board(0x1b3, dev);
+            assert_eq!(local_bytes_for(Some(id), 16 << 30), 16 << 30);
+            assert_eq!(local_bytes_for(Some(id), 32 << 30), 16 << 30);
+        }
+        // RTX 5090 (DEV_2B85): 32 GiB ceiling never binds below the 30 GiB
+        // reservation cap — byte-identical to the chip-keyed behavior [O].
+        let id = board(0x1b2, 0x2b85);
+        assert_eq!(local_bytes_for(Some(id), 32 << 30), 30 << 30);
+        assert_eq!(local_bytes_for(Some(id), 16 << 30), local_bytes(16 << 30));
+        // Present but unpinned device id: conservative — no pinned board's
+        // ceiling is applied [A] (BAR1-derived bound only).
+        let id = board(0x1b3, 0x9999);
+        assert_eq!(local_bytes_for(Some(id), 32 << 30), local_bytes(32 << 30));
     }
 }
