@@ -3816,11 +3816,17 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 // No verified mid-buffer role-1 descriptor in this topology.
+                // Stage-1 0x10E follow-up (review finding A4): the paging
+                // advertisement (MemoryManagementCaps, paging node ordinal)
+                // is filled per probed identity from the shared table
+                // `rmapi::paging_caps_for` — the same table the StartDevice
+                // PgGate consumes via `ctx.preemption_caps`.
                 match fill_driver_caps_for_model(
                     out,
                     ctx.preemption_caps,
                     None,
                     ctx.model.adapter(),
+                    ctx.adapter.identity,
                 ) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
@@ -3871,7 +3877,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                match fill_page_table_level_desc(level_index, out) {
+                match fill_page_table_level_desc(ctx.adapter.identity, level_index, out) {
                     Ok(()) => NtStatus::SUCCESS.raw(),
                     Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
                 }
@@ -3888,13 +3894,22 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if member != 0 {
                 return NtStatus::INVALID_PARAMETER.raw();
             }
+            // Stage-1 0x10E follow-up (review finding A4): the paging node
+            // ordinal is advertised only for identity classes whose table
+            // entry serves GPU-MMU paging (`rmapi::paging_caps_for`), the
+            // same table the DriverCaps/GpuMmuCaps paths and the StartDevice
+            // PgGate consume. [A] Unserved classes write 0 rather than an
+            // invented ordinal; unreachable live (PgGate fails them first).
+            let paging_advertised =
+                nv_win_core::rmapi::paging_caps_for(ctx.adapter.identity).paging_node_advertised;
+            let paging_node = if paging_advertised { PAGING_NODE } else { 0 };
             let caps = PhysicalAdapterCaps {
                 nodes: SCHEDULER_NODES,
-                paging: PAGING_NODE,
+                paging: paging_node,
                 handle: ctx.dxgk_interface.device_handle as u64,
                 version: ctx.model.adapter(),
                 vpr_setting: ctx.vpr_setting,
-                vpr_node: PAGING_NODE,
+                vpr_node: paging_node,
             };
             let len = (q.output_data_size as usize).min(0x18);
             let out = unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), len) };

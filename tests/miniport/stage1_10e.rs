@@ -206,3 +206,176 @@ fn route_uses_the_driver_model_encoding() {
     let arm = outer(NtStatus::NOT_SUPPORTED).raw() as u32;
     assert!(dxgmms2_accepts(arm));
 }
+
+// ---------------------------------------------------------------------------
+// Stage-1 follow-up (independent pre-live review finding A4, additive):
+// identity-aware paging-capability advertisement. The shared identity table
+// (`nv_win_core::rmapi::paging_caps_for`) is the single source of truth for
+// BOTH the QueryAdapterInfo advertisement (GpuMmuCaps, PageTableLevelDesc,
+// DriverCaps MemoryManagementCaps + paging node) and the StartDevice/flush
+// gate (`native_preemption_for_model` -> `capabilities::gb202` -> the same
+// `paging_identity_class`), so advertisement and gate can never diverge.
+// ---------------------------------------------------------------------------
+
+use nv_win_abi::wddm::QueryGpuMmuCaps;
+use nv_win_abi::{NvStatus, Wire};
+use nv_win_core::rmapi::{
+    fill_driver_caps_for_model, fill_gpu_mmu_caps, fill_page_table_level_desc, paging_caps_for,
+    paging_caps_info, paging_identity_class, PagingIdentityClass,
+};
+
+fn identity_of(boot42: u32, family: ArchFamily, abi: GspAbiVersion) -> ProbedIdentity {
+    ProbedIdentity {
+        boot0: 0,
+        boot42,
+        boot_id: BootId::decode(0, boot42),
+        arch_family: family,
+        gsp_abi: abi,
+        gsp_firmware: None,
+    }
+}
+
+/// Every probed identity shape classifies into exactly one table class, and
+/// the gate predicate (`paging_flush_servable` via the verified producer)
+/// equals the table's `flush_servable` for that class — the property that
+/// prevents a repeat of the stage-1 divergence (advertised paging the
+/// FLUSH_TLB path could not serve).
+#[test]
+fn identity_table_classification_matches_the_gate() {
+    let gb202 = identity_of(
+        (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Blackwell2,
+        GspAbiVersion::R620,
+    );
+    // The incident card: GB203 chip 0x1b3 (crash klog ProbeOK c=0x1b3).
+    let gb203 = identity_of(
+        (0x1b3 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Blackwell2,
+        GspAbiVersion::R620,
+    );
+    let gb207 = identity_of(
+        (0x1b7 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Blackwell2,
+        GspAbiVersion::R620,
+    );
+    // Verified chip with the wrong GSP ABI is not the verified config.
+    let gb202_r580 = identity_of(
+        (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Blackwell2,
+        GspAbiVersion::R580,
+    );
+    let ada = identity_of(
+        (0x192 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Ada,
+        GspAbiVersion::R580,
+    );
+
+    let cases: [(Option<ProbedIdentity>, PagingIdentityClass); 6] = [
+        (None, PagingIdentityClass::Gb202Verified), // offline default-5090
+        (Some(gb202), PagingIdentityClass::Gb202Verified),
+        (Some(gb203), PagingIdentityClass::BlackwellUnverified),
+        (Some(gb207), PagingIdentityClass::BlackwellUnverified),
+        (Some(gb202_r580), PagingIdentityClass::BlackwellUnverified),
+        (Some(ada), PagingIdentityClass::PreBlackwell),
+    ];
+    for (id, expected) in cases {
+        assert_eq!(paging_identity_class(id), expected, "identity {id:?}");
+        let table = paging_caps_for(id);
+        assert_eq!(table, paging_caps_info(expected));
+        if let Some(id) = id {
+            let gate = native_preemption_for_model(id, PreemptionSettings::default(), 0x2600);
+            assert_eq!(
+                table.flush_servable,
+                gate.paging_flush_servable(),
+                "gate/advertisement diverged for {expected:?}"
+            );
+        }
+    }
+}
+
+/// The advertisement fill functions emit exactly the shared table values:
+/// the verified GB202 class keeps the stock 621.01 capture [O] (GpuMmuCaps
+/// flags 0x3d, 47-bit VA, 4 levels; MemoryManagementCaps 0x77 + paging
+/// node), and every unserved class (GB203/GB207/pre-Blackwell) is refused
+/// (GpuMmuCaps/PageTableLevelDesc -> NOT_SUPPORTED) and advertises the
+/// conservative serve-less MemoryManagementCaps 0 with no paging node [A].
+#[test]
+fn advertisement_fill_functions_emit_the_table_values() {
+    let gb202 = identity_of(
+        (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Blackwell2,
+        GspAbiVersion::R620,
+    );
+    let gb203 = identity_of(
+        (0x1b3 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Blackwell2,
+        GspAbiVersion::R620,
+    );
+    let ada = identity_of(
+        (0x192 << 20) | (0xa << 16) | (0x1 << 12),
+        ArchFamily::Ada,
+        GspAbiVersion::R580,
+    );
+
+    for id in [Some(gb202), Some(gb203), Some(ada), None] {
+        let table = paging_caps_for(id);
+        // GpuMmuCaps.
+        let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
+        let mmu = fill_gpu_mmu_caps(id, &mut mmu_raw);
+        assert_eq!(mmu.is_ok(), table.gpu_mmu_served, "identity {id:?}");
+        if mmu.is_ok() {
+            let decoded = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+            assert_eq!(decoded.flags, table.mmu_flags);
+            assert_eq!(decoded.va_bit_count, table.va_bit_count);
+            assert_eq!(decoded.page_table_level_count, table.page_table_level_count);
+        } else {
+            assert_eq!(mmu, Err(NvStatus::NOT_SUPPORTED));
+        }
+        // PageTableLevelDesc.
+        let mut pt_raw = [0u8; 0x14];
+        assert_eq!(
+            fill_page_table_level_desc(id, 0, &mut pt_raw).is_ok(),
+            table.gpu_mmu_served,
+            "identity {id:?}"
+        );
+        // DriverCaps MemoryManagementCaps (+0x44) and paging node (+0x48).
+        let mut caps_raw = [0u8; 0x250];
+        let gate_caps = id.map_or_else(Capabilities::default, |i| {
+            native_preemption_for_model(i, PreemptionSettings::default(), 0x2600)
+        });
+        fill_driver_caps_for_model(&mut caps_raw, gate_caps, None, 0x2600, id).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
+            table.memory_management_caps,
+            "identity {id:?}"
+        );
+        let expected_node = if table.paging_node_advertised {
+            nv_win_core::wddm_state::PAGING_NODE
+        } else {
+            0
+        };
+        assert_eq!(
+            u32::from_le_bytes(caps_raw[0x48..0x4c].try_into().unwrap()),
+            expected_node,
+            "identity {id:?}"
+        );
+    }
+
+    // Pin the exact verified values so they cannot silently change.
+    let verified = paging_caps_info(PagingIdentityClass::Gb202Verified);
+    assert_eq!(verified.mmu_flags, 0x3d);
+    assert_eq!(
+        (verified.va_bit_count, verified.page_table_level_count),
+        (47, 4)
+    );
+    assert_eq!(verified.memory_management_caps, 0x77);
+    assert!(verified.gpu_mmu_served && verified.paging_node_advertised && verified.flush_servable);
+    for class in [
+        PagingIdentityClass::BlackwellUnverified,
+        PagingIdentityClass::PreBlackwell,
+    ] {
+        let t = paging_caps_info(class);
+        assert!(!t.gpu_mmu_served && !t.paging_node_advertised && !t.flush_servable);
+        assert_eq!(t.memory_management_caps, 0);
+    }
+}

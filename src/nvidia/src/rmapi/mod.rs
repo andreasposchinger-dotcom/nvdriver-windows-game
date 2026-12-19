@@ -6,6 +6,9 @@ mod allocation;
 #[cfg(test)]
 mod allocation_tests;
 mod capabilities;
+pub use capabilities::{
+    paging_caps_for, paging_caps_info, paging_identity_class, PagingCapsInfo, PagingIdentityClass,
+};
 pub mod channel;
 mod classes;
 mod dma;
@@ -1984,12 +1987,24 @@ pub fn fill_umdriver_private_with_inventory(
 /// Uses 4-level 47-bit (`9+9+8+9+12`) CPU-virtual page tables matching native Blackwell (`GB202`)
 /// `GMMU_FMT_VERSION_3` (`PD2 -> PD1 -> dual PD0 (256x16B) -> PT_4K (512x8B)`), wrapped under
 /// static per-process `PD4[0] -> PD3[0] -> WDDM PD2`.
-pub fn fill_gpu_mmu_caps(
-    _identity: Option<ProbedIdentity>,
-    out: &mut [u8],
-) -> Result<(), NvStatus> {
+///
+/// Stage-1 0x10E follow-up (review finding A4): the values come from the
+/// shared per-identity table [`capabilities::paging_caps_for`], the same
+/// table the StartDevice/flush gate consumes via
+/// `native_preemption_for_model` -> `capabilities::gb202`. Identities whose
+/// class is not served (GB203/GB207, pre-Blackwell) get
+/// `Err(NvStatus::NOT_SUPPORTED)` — the query is refused instead of
+/// advertising GPU-MMU paging the identity's implementation cannot serve
+/// (consistent with the existing QAITYPE-47 refusal). This is defense in
+/// depth: the StartDevice PgGate already fails unserved identities before
+/// dxgkrnl can issue QueryAdapterInfo.
+pub fn fill_gpu_mmu_caps(identity: Option<ProbedIdentity>, out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() < QueryGpuMmuCaps::SIZE {
         return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let caps = capabilities::paging_caps_for(identity);
+    if !caps.gpu_mmu_served {
+        return Err(NvStatus::NOT_SUPPORTED);
     }
     let mmu = QueryGpuMmuCaps {
         // 621.01 0x141952705..728 clears bit 5 for GPU_PHYSICAL
@@ -1997,12 +2012,12 @@ pub fn fill_gpu_mmu_caps(
         // run on the CPU. Require VidMm to suspend every context sharing
         // the address space while changing translations (WDK bit 5).
         // ReadOnly | ZeroInPte | ExplicitInvalidation | CacheCoherent
-        // | PageTableUpdateRequireAddressSpaceIdle.
-        flags: 0x3d,
+        // | PageTableUpdateRequireAddressSpaceIdle (table `mmu_flags`).
+        flags: caps.mmu_flags,
         page_table_update_mode: 0, // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
-        va_bit_count: 47,
+        va_bit_count: caps.va_bit_count,
         leaf_page_table_size_64k: 0,
-        page_table_level_count: 4,
+        page_table_level_count: caps.page_table_level_count,
         legacy_behaviors: 0,
     };
     mmu.encode(&mut out[..QueryGpuMmuCaps::SIZE])
@@ -2015,8 +2030,21 @@ pub fn fill_gpu_mmu_caps(
 /// - Level 1 (`PD0` dual PDE): 8 index bits (`[28:21]`, 256 x 16 B = 4 KiB)
 /// - Level 2 (`PD1`): 9 index bits (`[37:29]`, 512 x 8 B = 4 KiB)
 /// - Level 3 (`PD2` root): 9 index bits (`[46:38]`, 512 x 8 B = 4 KiB)
-pub fn fill_page_table_level_desc(level_index: u16, out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() < 0x14 || level_index >= 4 {
+///
+/// Stage-1 0x10E follow-up (review finding A4): gated on the same shared
+/// per-identity table as [`fill_gpu_mmu_caps`] — unserved identities get
+/// `Err(NvStatus::NOT_SUPPORTED)` and the level count comes from the table
+/// instead of a hardcoded 4.
+pub fn fill_page_table_level_desc(
+    identity: Option<ProbedIdentity>,
+    level_index: u16,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    let caps = capabilities::paging_caps_for(identity);
+    if !caps.gpu_mmu_served {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    if out.len() < 0x14 || level_index as u32 >= caps.page_table_level_count {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     out.fill(0);
@@ -2325,10 +2353,17 @@ pub fn native_preemption_for_model(
 
 /// Populates exact x64 WDK `DXGK_DRIVERCAPS` (`DXGKQAITYPE_DRIVERCAPS = 1`, `0x23c..0x250` B).
 /// Offsets compiler-verified against WDK `10.0.28000.0\shared\d3dkmddi.h`.
+///
+/// `identity` selects the shared per-identity paging advertisement table
+/// entry ([`capabilities::paging_caps_for`]) for `MemoryManagementCaps`
+/// and the paging node ordinal (stage-1 0x10E follow-up, review finding
+/// A4). `None` is the offline default-5090 convention and selects the
+/// verified GB202 entry, which is what the baseline below models.
 pub fn fill_driver_caps_baseline(out: &mut [u8]) -> Result<(), NvStatus> {
     fill_driver_caps(
         out,
         crate::scheduler::capabilities::Capabilities::default(),
+        None,
         None,
     )
 }
@@ -2337,8 +2372,9 @@ pub fn fill_driver_caps(
     out: &mut [u8],
     caps: crate::scheduler::capabilities::Capabilities,
     type_one_flags: Option<u32>,
+    identity: Option<ProbedIdentity>,
 ) -> Result<(), NvStatus> {
-    fill_driver_caps_for_model(out, caps, type_one_flags, WDDM_VERSION)
+    fill_driver_caps_for_model(out, caps, type_one_flags, WDDM_VERSION, identity)
 }
 
 /// 1419512AF. Report the same negotiated value as WDDMDEVICECAPS.
@@ -2347,6 +2383,7 @@ pub fn fill_driver_caps_for_model(
     caps: crate::scheduler::capabilities::Capabilities,
     type_one_flags: Option<u32>,
     model: u32,
+    identity: Option<ProbedIdentity>,
 ) -> Result<(), NvStatus> {
     if out.len() < 0x154 {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -2367,10 +2404,29 @@ pub fn fill_driver_caps_for_model(
     out[0x03C..0x040].copy_from_slice(&0x3bu32.to_le_bytes());
     // +0x040: SchedulingCaps (matches stock nvlddmkm.sys 0x14195125d = 0x4f)
     out[0x040..0x044].copy_from_slice(&0x4fu32.to_le_bytes());
-    // +0x044: MemoryManagementCaps (OutOfOrderLock|DedicatedPaging|Paging|CrossAdapter|VA|GpuMmu|CrossAdapterTexture = 0x77)
-    out[0x044..0x048].copy_from_slice(&0x0000_0077u32.to_le_bytes());
+    // +0x044: MemoryManagementCaps — from the shared per-identity paging
+    // table (stage-1 0x10E follow-up, review finding A4): the verified
+    // GB202/R620 class advertises the stock 0x77 (OutOfOrderLock |
+    // DedicatedPagingEngine | PagingEngineCanSwizzle | CrossAdapterResource
+    // | VirtualAddressingSupported | GpuMmuSupported per WDK DXGK_VIDMMCAPS);
+    // every unserved class advertises 0 — conservative serve-less default
+    // [A], no stock per-chip capture exists to derive bits from. The gate
+    // side consumes the same table via `native_preemption_for_model` ->
+    // `capabilities::gb202` -> `paging_identity_class`.
+    let paging = capabilities::paging_caps_for(identity);
+    out[0x044..0x048].copy_from_slice(&paging.memory_management_caps.to_le_bytes());
     // 141951275 reads the same selection as physical adapter query 15.
-    out[0x048..0x04C].copy_from_slice(&crate::wddm_state::PAGING_NODE.to_le_bytes());
+    // [A] Unserved classes advertise no paging node ordinal (0) rather than
+    // inventing a value; unreachable in the live flow because StartDevice
+    // fails unserved identities at the PgGate before QueryAdapterInfo.
+    out[0x048..0x04C].copy_from_slice(
+        &if paging.paging_node_advertised {
+            crate::wddm_state::PAGING_NODE
+        } else {
+            0
+        }
+        .to_le_bytes(),
+    );
     // +0x04c: GpuEngineTopology.NbAsymetricProcessingNodes
     out[0x04C..0x050].copy_from_slice(&crate::wddm_state::SCHEDULER_NODES.to_le_bytes());
     // +0x150: WDDMVersion
@@ -2790,6 +2846,156 @@ mod tests {
     use crate::gpu::gsp_boot::GspAbiVersion;
     use nv_win_abi::wddm::{NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_VERSION_1_2};
     use std::vec;
+
+    /// Stage-1 0x10E follow-up (independent pre-live review finding A4,
+    /// `target/agent-notes/prelive-review.md`): the paging-capability
+    /// advertisement and the StartDevice/flush gate must consume ONE shared
+    /// identity table (`rmapi::capabilities`). For every identity shape this
+    /// pins: (1) the classification, (2) table `flush_servable` == the gate
+    /// predicate `native_preemption_for_model(...).paging_flush_servable()`,
+    /// (3) every QueryAdapterInfo fill function emits exactly the table
+    /// values (GpuMmuCaps served/values, PageTableLevelDesc served,
+    /// DriverCaps MemoryManagementCaps + paging node ordinal).
+    #[test]
+    fn paging_advertisement_and_gate_share_one_table() {
+        use crate::scheduler::capabilities::Capabilities;
+        use crate::settings::PreemptionSettings;
+        let identity = |boot42: u32, family: ArchFamily, abi: GspAbiVersion| ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: family,
+            gsp_abi: abi,
+            gsp_firmware: None,
+        };
+        let gb202 = identity(
+            (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        );
+        let gb203 = identity(
+            (0x1b3 << 20) | (0xa << 16) | (0x1 << 12),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        );
+        let gb207 = identity(
+            (0x1b7 << 20) | (0xa << 16) | (0x1 << 12),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        );
+        // Verified chip but wrong GSP ABI: not the verified config.
+        let gb202_r580 = identity(
+            (0x1b2 << 20) | (0xa << 16) | (0x1 << 12),
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R580,
+        );
+        let ada = identity(
+            (0x192 << 20) | (0xa << 16) | (0x1 << 12),
+            ArchFamily::Ada,
+            GspAbiVersion::R580,
+        );
+        let hopper = identity(
+            (0x180 << 20) | (0xa << 16) | (0x1 << 12),
+            ArchFamily::Hopper,
+            GspAbiVersion::R580,
+        );
+
+        let cases: [(Option<ProbedIdentity>, PagingIdentityClass); 7] = [
+            // None = offline RM server default-5090 convention.
+            (None, PagingIdentityClass::Gb202Verified),
+            (Some(gb202), PagingIdentityClass::Gb202Verified),
+            (Some(gb203), PagingIdentityClass::BlackwellUnverified),
+            (Some(gb207), PagingIdentityClass::BlackwellUnverified),
+            (Some(gb202_r580), PagingIdentityClass::BlackwellUnverified),
+            (Some(ada), PagingIdentityClass::PreBlackwell),
+            (Some(hopper), PagingIdentityClass::PreBlackwell),
+        ];
+        for (id, expected_class) in cases {
+            let class = paging_identity_class(id);
+            assert_eq!(class, expected_class, "identity {id:?} misclassified");
+            let table = paging_caps_for(id);
+            assert_eq!(table, paging_caps_info(class));
+
+            // Gate side (live driver always probes Some(identity)).
+            let gate_caps = id.map_or_else(Capabilities::default, |i| {
+                native_preemption_for_model(i, PreemptionSettings::default(), 0x2600)
+            });
+            if id.is_some() {
+                assert_eq!(
+                    table.flush_servable,
+                    gate_caps.paging_flush_servable(),
+                    "gate/advertisement diverged for {class:?}"
+                );
+            }
+
+            // Advertisement side: GpuMmuCaps served exactly per the table.
+            let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];
+            let mmu = fill_gpu_mmu_caps(id, &mut mmu_raw);
+            assert_eq!(
+                mmu.is_ok(),
+                table.gpu_mmu_served,
+                "GpuMmuCaps served mismatch for {class:?}"
+            );
+            if mmu.is_ok() {
+                let decoded = QueryGpuMmuCaps::decode(&mmu_raw).unwrap();
+                assert_eq!(decoded.flags, table.mmu_flags);
+                assert_eq!(decoded.va_bit_count, table.va_bit_count);
+                assert_eq!(decoded.page_table_level_count, table.page_table_level_count);
+            }
+
+            // PageTableLevelDesc follows the same table.
+            let mut pt_raw = [0u8; 0x14];
+            assert_eq!(
+                fill_page_table_level_desc(id, 0, &mut pt_raw).is_ok(),
+                table.gpu_mmu_served,
+                "PageTableLevelDesc served mismatch for {class:?}"
+            );
+
+            // DriverCaps MemoryManagementCaps + paging node ordinal.
+            let mut caps_raw = [0u8; 0x250];
+            fill_driver_caps_for_model(&mut caps_raw, gate_caps, None, 0x2600, id).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(caps_raw[0x44..0x48].try_into().unwrap()),
+                table.memory_management_caps,
+                "MemoryManagementCaps mismatch for {class:?}"
+            );
+            let expected_node = if table.paging_node_advertised {
+                crate::wddm_state::PAGING_NODE
+            } else {
+                0
+            };
+            assert_eq!(
+                u32::from_le_bytes(caps_raw[0x48..0x4c].try_into().unwrap()),
+                expected_node,
+                "paging node ordinal mismatch for {class:?}"
+            );
+        }
+
+        // The verified class keeps the exact stock 621.01 GB202 values [O].
+        let verified = paging_caps_info(PagingIdentityClass::Gb202Verified);
+        assert_eq!(verified.mmu_flags, 0x3d);
+        assert_eq!(
+            (verified.va_bit_count, verified.page_table_level_count),
+            (47, 4)
+        );
+        assert_eq!(verified.memory_management_caps, 0x77);
+        assert!(
+            verified.gpu_mmu_served && verified.paging_node_advertised && verified.flush_servable
+        );
+        // Unserved classes are conservative serve-less defaults [A].
+        for class in [
+            PagingIdentityClass::BlackwellUnverified,
+            PagingIdentityClass::PreBlackwell,
+        ] {
+            let t = paging_caps_info(class);
+            assert!(!t.gpu_mmu_served && !t.paging_node_advertised && !t.flush_servable);
+            assert_eq!(t.memory_management_caps, 0);
+            assert_eq!(
+                (t.mmu_flags, t.va_bit_count, t.page_table_level_count),
+                (0, 0, 0)
+            );
+        }
+    }
 
     #[test]
     fn rm_server_alloc_dup_control_free_over_admin_ioctl() {
@@ -4007,7 +4213,7 @@ mod tests {
         );
 
         let mut pt_raw = [0u8; 0x14];
-        fill_page_table_level_desc(0, &mut pt_raw).unwrap();
+        fill_page_table_level_desc(Some(gb202), 0, &mut pt_raw).unwrap();
         assert_eq!(u32::from_le_bytes(pt_raw[0..4].try_into().unwrap()), 9);
         assert_eq!(
             u32::from_le_bytes(pt_raw[12..16].try_into().unwrap()),

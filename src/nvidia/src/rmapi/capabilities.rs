@@ -3,12 +3,143 @@
 //! See analysis/closed-driver-621/wddm-submission-audit.md for provenance.
 
 use super::controls::cmd;
-use crate::gpu::{gsp_rpc::GspAbiVersion, ProbedIdentity};
+use crate::gpu::{chip_arch::ArchFamily, gsp_rpc::GspAbiVersion, ProbedIdentity};
 use nv_win_abi::NvStatus;
 
+/// Stage-1 0x10E follow-up (independent pre-live review finding A4,
+/// 2026-12-18, `target/agent-notes/prelive-review.md`): the paging
+/// capability advertisement was unconditional while the FLUSH_TLB gate was
+/// identity-conditional — two mechanisms that could diverge. This enum is
+/// the SINGLE identity classification both sides consume:
+///
+/// - QueryAdapterInfo advertisement (`fill_gpu_mmu_caps`, DriverCaps
+///   `MemoryManagementCaps`, `fill_page_table_level_desc`,
+///   PhysicalAdapterCaps paging node) reads [`paging_caps_for`].
+/// - The StartDevice PgGate / page_table FLUSH_TLB gate reaches
+///   `Capabilities::paging_flush_servable()` through
+///   `native_preemption_for_model` -> [`gb202`], which is defined directly
+///   on [`paging_identity_class`] below.
+///
+/// Consistency between the two sides is pinned by tests
+/// (`paging_advertisement_and_gate_share_one_table` in `rmapi/mod.rs`
+/// and `tests/miniport/stage1_10e.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagingIdentityClass {
+    /// GB202 (chip `0x1b2`) with the R620 GSP ABI: the only identity with
+    /// verified stock 621.01 cap values `[O]` and the only verified
+    /// FLUSH_TLB producer.
+    Gb202Verified,
+    /// Blackwell-family and later chips other than the verified GB202/R620
+    /// config (GB203/GB205/GB206/GB207/GB20B, GB100, Rubin). GSP-RM boot was
+    /// observed on GB203 `[H]` but no FLUSH_TLB producer exists and no
+    /// stock per-chip cap capture exists in this repo `[A]` — conservative
+    /// serve-less defaults.
+    BlackwellUnverified,
+    /// Pre-Blackwell (Hopper and earlier) or unprobed identity: no live
+    /// support in this driver at all; serve-less defaults `[A]`.
+    PreBlackwell,
+}
+
+/// Classify a probed identity for paging-capability advertisement.
+///
+/// `None` is the offline RM server's default-5090 convention (the previous
+/// `gb202(None) == true` behavior) and classifies as the verified GB202
+/// route; the live driver always passes `Some(identity)` after the
+/// `GpuAdapter` probe (`ProbeOK` klog).
+pub const fn paging_identity_class(identity: Option<ProbedIdentity>) -> PagingIdentityClass {
+    let Some(id) = identity else {
+        return PagingIdentityClass::Gb202Verified;
+    };
+    if id.boot_id.chip_id == 0x1b2 && matches!(id.gsp_abi, GspAbiVersion::R620) {
+        return PagingIdentityClass::Gb202Verified;
+    }
+    match id.arch_family {
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
+            PagingIdentityClass::BlackwellUnverified
+        }
+        _ => PagingIdentityClass::PreBlackwell,
+    }
+}
+
+/// Per-class paging capability advertisement — the single source of truth
+/// for what a QueryAdapterInfo path may claim about GPU-MMU paging and for
+/// whether the FLUSH_TLB producer exists. `flush_servable` is the value the
+/// StartDevice/flush gate must agree with (pinned by test).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagingCapsInfo {
+    /// Whether `DXGKQAITYPE_GPUMMUCAPS` (and the page-table level
+    /// descriptors) are served at all.
+    pub gpu_mmu_served: bool,
+    /// `DXGK_GPUMMUCAPS.Flags`.
+    pub mmu_flags: u32,
+    /// `DXGK_GPUMMUCAPS.VirtualAddressBitCount`.
+    pub va_bit_count: u32,
+    /// `DXGK_GPUMMUCAPS.PageTableLevelCount`.
+    pub page_table_level_count: u32,
+    /// `DXGK_DRIVERCAPS.MemoryManagementCaps` (`+0x44`).
+    pub memory_management_caps: u32,
+    /// Whether the paging node ordinal is advertised (DriverCaps `+0x48`,
+    /// PhysicalAdapterCaps paging/VPR node).
+    pub paging_node_advertised: bool,
+    /// Whether the FLUSH_TLB paging path can build its channel flush
+    /// command for this class (drives `Capabilities::paging_flush_servable`).
+    pub flush_servable: bool,
+}
+
+/// The advertisement table. GB202 values are the verified stock 621.01
+/// GB202 capture `[O]` (GpuMmuCaps flags `0x3d` = ReadOnly | ZeroInPte |
+/// ExplicitPageTableInvalidation | CacheCoherent |
+/// PageTableUpdateRequireAddressSpaceIdle, 47-bit VA, 4 levels; DriverCaps
+/// MemoryManagementCaps `0x77` = OutOfOrderLock | DedicatedPagingEngine |
+/// PagingEngineCanSwizzle | CrossAdapterResource | VirtualAddressingSupported
+/// | GpuMmuSupported per WDK `DXGK_VIDMMCAPS`).
+///
+/// Every other class gets conservative serve-less defaults `[A]`: no stock
+/// GB203/GB207/pre-Blackwell DriverCaps or GpuMmuCaps capture exists in
+/// this repo (`captures/golden/` holds GB202 only), so nothing is
+/// advertised that the identity's implementation cannot serve —
+/// `memory_management_caps = 0` claims no memory-management capabilities
+/// rather than inventing bits. Re-derive any nonzero value from a stock
+/// capture before enabling it.
+pub const fn paging_caps_info(class: PagingIdentityClass) -> PagingCapsInfo {
+    match class {
+        PagingIdentityClass::Gb202Verified => PagingCapsInfo {
+            gpu_mmu_served: true,
+            mmu_flags: 0x3d,
+            va_bit_count: 47,
+            page_table_level_count: 4,
+            memory_management_caps: 0x77,
+            paging_node_advertised: true,
+            flush_servable: true,
+        },
+        PagingIdentityClass::BlackwellUnverified | PagingIdentityClass::PreBlackwell => {
+            PagingCapsInfo {
+                gpu_mmu_served: false,
+                mmu_flags: 0,
+                va_bit_count: 0,
+                page_table_level_count: 0,
+                memory_management_caps: 0,
+                paging_node_advertised: false,
+                flush_servable: false,
+            }
+        }
+    }
+}
+
+/// Convenience: the advertisement table entry for a probed identity.
+pub const fn paging_caps_for(identity: Option<ProbedIdentity>) -> PagingCapsInfo {
+    paging_caps_info(paging_identity_class(identity))
+}
+
 pub(super) fn gb202(identity: Option<ProbedIdentity>) -> bool {
-    // The offline RM server uses None for the default 5090.
-    identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2 && id.gsp_abi == GspAbiVersion::R620)
+    // Defined on the shared classification so the StartDevice/flush gate
+    // (via `native_preemption_for_model`) and the QueryAdapterInfo
+    // advertisement consume one table and can never diverge. `None` keeps
+    // the offline RM server default-5090 convention.
+    matches!(
+        paging_identity_class(identity),
+        PagingIdentityClass::Gb202Verified
+    )
 }
 
 // [O] 621.01 single-device GB202 attach snapshot. Volatile PCIe
