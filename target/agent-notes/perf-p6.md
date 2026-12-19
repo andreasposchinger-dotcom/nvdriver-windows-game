@@ -290,7 +290,7 @@ this reason).
 
 ## Factor 3 — Debug/summary logs off the submit hot path (roadmap §P6.5)
 
-Commit: `PENDING` — `wddm: P6.3 gate submit-path diagnostic klog records + paging summary behind the klog::perf rate-limit gate`
+Commit: `3a92424` — `wddm: P6.3 gate submit-path diagnostic klog records + paging summary behind the klog::perf rate-limit gate`
 
 ### Sites found (REA of both submit DDIs + deferred worker)
 
@@ -356,3 +356,93 @@ Commit: `PENDING` — `wddm: P6.3 gate submit-path diagnostic klog records + pag
 - No changes to `klog.rs` internals, `pg_hit` counters, or poller
   hang-path records.
 - No live measurement, no driver load, no device open.
+
+---
+
+## Factor 4 — `state_lock` out of the fast submit path (roadmap §P6.1): BLOCKED-NEEDS-LIVE (documented, not attempted)
+
+Commit: `PENDING` — `docs: P6.4 state_lock submit-path analysis — refactor blocked-needs-live, evidence plan`
+
+Mission rule applied: *"attempt it ONLY if you can prove safety with the
+existing test suite + new race-oriented sim tests … otherwise document
+precisely why it is blocked-needs-live and what evidence would be needed.
+Do NOT ship an unproven lock refactor."* — **No code was changed for this
+factor.** Offline simulation can demonstrate the *presence* of races,
+never their *absence*; a lock removal on the adapter's central state lock
+cannot be proven safe with a host-mock suite, so it was not attempted.
+
+### What `state_lock` protects in the submit path (complete map, dxgk.rs @ `3a92424`)
+
+50 acquisitions crate-wide; the submit-path ones:
+
+| Site | Protects |
+|---|---|
+| legacy submit enqueue block (`lock_raise_to_dpc_perf`) | d3d_q producer serialization: read head/tail → `tracking[i].full()` → `reserve_gp_sequence` → `RecordSource::queue` (tracking + lane mutation) → `wddm_state.submit_command` → **slot write → tail publish** must be atomic vs. concurrent producers |
+| legacy submit post-issue block | `records.end_issue` / `check_channel` + `retire_submissions` (record mutation + completion callback) |
+| virtual submit `effective_gp` resolution | `wddm_state` context table read (`effective_gp`, `context_policy`) — mutated by create/destroy-context DDIs under the same lock |
+| virtual submit enqueue block | `records.full()`, `slot_available`, `paging_batches.take_snapshot` (shared with BuildPagingBuffer), slot write, sequence reserve, `source.queue`, tail publish |
+| worker reconcile (`reconcile_d3d_fifo`) | d3d_q + tracking + lanes consistency after reset bail-outs (bug 2472 R2) |
+| worker per-item record read | `tracking[i].record(ticket)` withdrawn/primary flags — mutated by destroy_context/reset under the same lock |
+| worker post-item block | `end_issue` / `check_channel` + `lane.queued` |
+| worker per-lane retire | `retire_submissions` (records + `dxgk_cb_notify_interruption`) |
+| `issue_record` (inside `begin_issue` closures in `submit_d3d_async`) | `records.begin_issue` — nested acquisition inside the hw submit call |
+
+Lock hierarchy constraints (must be preserved by any redesign):
+`state_lock` (raised to DISPATCH_LEVEL) → disp-channel spinlock;
+`gsp_lock` (separate atomic spinlock) orders GSP session access;
+`dispatch_mutex` excludes the deferred worker vs ResetEngine.
+
+### Why this is not provable offline
+
+1. **Producer/consumer ring semantics**: head/tail are atomics but slot
+   contents are plain writes; correctness rests on the lock making
+   read-tail → write-slot → publish-tail atomic against *concurrent
+   producers*. dxgkrnl's actual concurrency contract (which DDIs may run
+   concurrently, at which IRQL, with what ordering) is [A] offline — a
+   sim can only test our model of that contract, not the contract.
+2. **Destroy/reset races**: `tracking` records and the `wddm_state`
+   context table are mutated by destroy-context/reset paths under the
+   same lock; submit-path lock-free reads would need RCU-style snapshot
+   machinery whose grace-period guarantees depend on real Windows
+   threading [A].
+3. **Incident history**: bug 2472 (pinned FIFO head, reset interplay)
+   and the stage-1 0x10E bugcheck both live in exactly this area; both
+   were root-caused from live dumps. Changing the locking here without
+   live dump evidence repeats that risk pattern.
+4. **No measured problem yet**: the P0.1 `state_lock_wait_ns` counter is
+   already wired at the named submit sites — whether lock *wait time*
+   (not acquisition cost) is a significant fraction of `submit_cpu_ns`
+   is unmeasured [A]. Removing a lock whose wait time is ~0 wins nothing.
+
+### Evidence required before any attempt (precise plan)
+
+1. **Live measurement first**: read `state_lock_wait_ns` vs
+   `submit_cpu_ns` via the perf-counter IOCTL on a High-FPS title
+   (Togges/Cyberpunk). If wait time is not significant, stop — no
+   refactor needed.
+2. **Contract pin [REA]**: which submit-related DDIs dxgkrnl may invoke
+   concurrently and at which IRQL (WDK docs + dxgkrnl REA), recorded in
+   `docs/WDK_COMPAT.md`.
+3. **Designed replacement**, reviewed by the independent pre-live review
+   agent (AGENTS.md §2): per-channel MPSC ring with CAS tail claim for
+   the producer side; RCU/snapshot metadata for `wddm_state` reads;
+   per-lane record ownership transfer; explicit lock-hierarchy
+   preservation table.
+4. **Race-oriented sim tests as a necessary-but-not-sufficient gate**:
+   multithreaded host-mock harness driving concurrent
+   submit/destroy/reset/preempt interleavings, asserting d3d_q
+   invariants (head/tail distance ≤ DISPATCH_SLOTS, no lost slots, pool
+   balance) — recommended as future groundwork; deliberately NOT added
+   to the gate in this session because timing-dependent tests can be
+   flaky in CI and cannot prove absence of races anyway.
+5. **Live stress**: VFIO VM stress (submit/destroy/reset/preempt
+   hammers) with KDNET dumps, then bare-metal only with user approval
+   and rollback nets per `docs/PRE_LIVE_CHECKLIST.md`.
+
+### What was done instead (offline-safe, landed in factors 1–3)
+
+The hot-path costs *around* the lock were reduced without touching the
+locking: persistent mapping cache (factor 1), feature-gated doorbell
+coalescing (factor 2), sampled diagnostic logs + gated paging summary
+(factor 3). `state_lock_wait_ns` remains the measurement instrument for
+a future evidence-based attempt.
