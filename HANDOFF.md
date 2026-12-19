@@ -1,3 +1,18 @@
+## 2026-12-20 (cont.) — preflight selfcheck (preflight-selfcheck agent): READY-FOR-INDEPENDENT-REVIEW, gate 6/6, 3 latent LOW findings
+
+**Agent `preflight-selfcheck` completed (READ-ONLY audit, no code changes).** Report: `target/agent-notes/preflight-selfcheck.md`; gate log `target/agent-notes/preflight-gate-90901d3.log`. Verified against HEAD 90901d3.
+
+- Checklist Section A: **5 PASS / 0 FAIL / 0 UNVERIFIABLE-OFFLINE**. Stage entry criteria: (a) clean-fail StartDevice PASS (all exits enumerated; unwind_live_gsp_on_clean_fail dxgk.rs:2232 still wired on DispFail :2664 + PgGate :2691 before release_device_info), (b) BuildPagingBuffer contract-valid statuses PASS (all 8 exits filtered through paging_contract_status dxgk.rs:6519-6573 / manager.rs:13-17), (c) ad-vs-impl PASS with 2 LOW findings, (d) regression tests PASS, (e) rollback nets user-owned (existence confirmed).
+- High-risk re-verification all PASS: GB202 byte-identical guards green; None-identity convention holds (const fn, no panics, test-pinned); doorbell batching default OFF; zero new unsafe in src/ (forbid(unsafe_code) compile-enforced); max stack 968 B <= 1024.
+- Gate 6/6 PASS: 938 Rust tests + 67 python tests, 0 failures. Artifact precheck: nvdriver_wddm.sys 385,024 B SHA-256 65e5a050…63b4f7 (official HANDOFF SHA still to be rebuilt on clean worktree at attempt time).
+- **3 latent LOW findings (report only; all unreachable live on GB203 at HEAD because PgGate fails such starts cleanly by design):**
+  1. F-1: GpuVersion QAI arm serves "Blackwell (GB202)" unconditionally, not identity-keyed (dxgk.rs:4174-4192) — same class as fixed F9/F12.
+  2. F-2: UMDRIVERPRIVATE FB_INFO cache defaults non-GB202 Blackwell to GB202 VRAM figures (rmapi/mod.rs:1824-1836), inconsistent with identity-aware segment ceiling.
+  3. F-3: DispFail return maps carried status via from_nv_status WITHOUT guarding OK (dxgk.rs:2620/2666; from_nv_status(OK)=SUCCESS) — unreachable today (allocate_live returns OK only when ready) but unpinned at StartDevice level; a future regression here would recreate the exact stage-1 SUCCESS-on-half-init shape.
+
+Next: small conservative fixes for F-1/F-2/F-3 (honest-off, no invented values), then offline queue exhausted — waiting for user GO for re-attempt prep (briefing: target/agent-notes/reattempt-briefing.md).
+
+---
 ## 2026-12-20 (cont.) — register #10 closed (perf-statics agent, c9abddb): per-board clock fallbacks + AdapterPerfDataCaps bandwidth; hygiene fix
 
 **Agent `perf-statics` completed.** Commit `c9abddb` on main, gate 6/6 [V], workspace 589 passed / 0 failed, miniport callbacks 309. Offline only, not pushed by agent (parent pushed). Notes: `target/agent-notes/perf-statics.md`.
