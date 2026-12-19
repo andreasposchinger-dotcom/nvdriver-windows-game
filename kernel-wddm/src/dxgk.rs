@@ -6310,6 +6310,23 @@ unsafe fn build_dma_with<R>(
 /// Every exit of the DDI below must pass through this filter so no raw local
 /// error (NOT_SUPPORTED / INVALID_PARAMETER / UNSUCCESSFUL / NO_MEMORY / …)
 /// can ever reach dxgmms2.
+///
+/// Reviewer observation O-1 (independent pre-live review,
+/// `target/agent-notes/prelive-review.md` §3, low / defense in depth):
+/// `outer` also preserves **0xC01E0102**, which is OUTSIDE the
+/// dump-verified dxgmms2 accepted set on this host build (non-negative or
+/// 0xC01E0001 only — crash-10e.md §1.2, dxgmms2+0xb2074). No current
+/// BuildPagingBuffer path produces 0xC01E0102 (the PRODUCIBLE audit in
+/// `mod stage1_10e_tests` below excludes it; repo-wide the value appears
+/// only in manager.rs, tests and parity.md), so there is no live risk
+/// today. The behavior is pinned by `c01e0102_preserved_but_outside_the_dump_verified_set`
+/// (here) and `c01e0102_is_preserved_by_the_filter_but_outside_the_accepted_set`
+/// (tests/miniport/stage1_10e.rs) so that either producing the status or
+/// dropping it from the preserve-set is a deliberate, reviewed change —
+/// never a silent one. Follow-up option per the review: re-disassemble
+/// dxgmms2+0xb2074 to confirm whether stock accepts 0xC01E0102 somewhere
+/// (stock inner paths do produce it per parity.md:3003), or drop it from
+/// the preserve-set.
 fn paging_contract_status(raw: NtStatusRaw) -> NtStatusRaw {
     paging::manager::outer(NtStatus(raw)).raw()
 }
@@ -10448,6 +10465,25 @@ mod stage1_10e_tests {
             paging_contract_status(NtStatus::SUCCESS.raw()),
             NtStatus::SUCCESS.raw()
         );
+    }
+
+    /// Reviewer O-1 pin (additive): `outer` preserves 0xC01E0102 (stock
+    /// 621.01 14187aa74..ab59, parity.md C10 [D]), but that status is
+    /// OUTSIDE the dump-verified dxgmms2 accepted set on this host build
+    /// (non-negative or 0xC01E0001 only — crash-10e.md §1.2). No current
+    /// BuildPagingBuffer path produces it (the PRODUCIBLE audit above
+    /// excludes it). This pins the current behavior so that producing the
+    /// status or dropping it from the preserve-set is a deliberate change,
+    /// never a silent one.
+    #[test]
+    fn c01e0102_preserved_but_outside_the_dump_verified_set() {
+        const C01E0102: u32 = 0xc01e0102;
+        // Current behavior: preserved by the contract filter.
+        assert_eq!(paging_contract_status(C01E0102 as i32) as u32, C01E0102);
+        // ...but outside the dump-verified dxgmms2 accepted set.
+        assert!(C01E0102 >= 0x8000_0000 && C01E0102 != 0xc01e0001);
+        // ...and not producible by any current path.
+        assert!(!PRODUCIBLE.contains(&C01E0102));
     }
 
     /// Incident shape: an adapter whose probed identity is outside the

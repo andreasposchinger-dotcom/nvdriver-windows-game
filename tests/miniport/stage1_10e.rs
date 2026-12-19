@@ -379,3 +379,18 @@ fn advertisement_fill_functions_emit_the_table_values() {
         assert_eq!(t.memory_management_caps, 0);
     }
 }
+
+/// Reviewer O-1 pin (additive): `outer` preserves 0xC01E0102 (stock 621.01
+/// 14187aa74..ab59, parity.md C10 [D]) although that status is outside the
+/// dump-verified dxgmms2 accepted set on this host build (non-negative or
+/// 0xC01E0001 only — crash-10e.md §1.2). No current BuildPagingBuffer path
+/// produces it, so there is no live risk today; this pins the current
+/// behavior so a change cannot happen silently.
+#[test]
+fn c01e0102_is_preserved_by_the_filter_but_outside_the_accepted_set() {
+    const C01E0102: u32 = 0xc01e0102;
+    // Current filter behavior: preserved.
+    assert_eq!(outer(NtStatus(C01E0102 as i32)).raw() as u32, C01E0102);
+    // ...but dxgmms2 (dump-verified check) would not accept it.
+    assert!(!dxgmms2_accepts(C01E0102));
+}
