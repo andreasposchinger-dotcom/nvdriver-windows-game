@@ -212,3 +212,78 @@ impl RmServer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stage-1 follow-up pins [V]: the display object hierarchy rules that GSP-RM enforced
+    /// when it rejected the 0xca7d alloc with `DispAlEr c=0x36` [O]. `INVALID_PARENT` is
+    /// exactly 0x36, display DMA channels require the NvDisplay family (0xc570) as parent
+    /// with 40-byte params, and the NvDisplay object itself requires the device (0x0080)
+    /// with zero param bytes and single instance. The subdevice (0x2080) is NOT an accepted
+    /// parent for the channel classes — the pre-fix `allocate_live` shape.
+    #[test]
+    fn invalid_parent_status_is_0x36() {
+        assert_eq!(INVALID_PARENT.0, 0x36);
+    }
+
+    #[test]
+    fn display_channels_require_nvdisplay_parent_family() {
+        // Classes present in the 621.01 registry channel rule (0xc77e is absent there).
+        for class in [0xca7d, 0xca7e, 0xca7b, 0xc57d, 0xc57e, 0xc97d, 0xc77d] {
+            let rule = lookup(class).expect("display channel class is in the registry");
+            assert_eq!(rule.bytes, 40, "class {class:#x} param bytes");
+            assert!(rule.required, "class {class:#x} is required");
+            assert!(rule.multiple, "class {class:#x} is multi-instance");
+            assert_eq!(rule.parents, &[0xc570][..], "class {class:#x} parent list");
+            // NvDisplay family members are accepted parents...
+            for disp in [0xc570, 0xc670, 0xc770, 0xc970, 0xca70, 0xcb70, 0xcc70] {
+                assert!(
+                    rule.accepts_parent(disp),
+                    "class {class:#x} must accept NvDisplay {disp:#x} as parent"
+                );
+            }
+            // ...and the subdevice is NOT (the stage-1 rejection shape).
+            assert!(
+                !rule.accepts_parent(0x2080),
+                "class {class:#x} must reject the subdevice as parent (0x36 shape)"
+            );
+            assert!(!rule.accepts_parent(0x0080));
+        }
+        // Cursor PIO channels: same parent family, 16-byte params.
+        let cursor = lookup(0xca7a).expect("cursor class");
+        assert_eq!(cursor.bytes, 16);
+        assert_eq!(cursor.parents, &[0xc570][..]);
+        assert!(!cursor.accepts_parent(0x2080));
+    }
+
+    #[test]
+    fn nvdisplay_object_requires_device_parent_zero_bytes_single() {
+        for class in [0xca70, 0xc770, 0x0073] {
+            let rule = lookup(class).expect("display object class is in the registry");
+            assert_eq!(rule.bytes, 0, "class {class:#x} param bytes");
+            assert!(!rule.required, "class {class:#x} is optional-size");
+            assert!(!rule.multiple, "class {class:#x} is single-instance");
+            assert_eq!(rule.parents, &[0x0080][..], "class {class:#x} parent list");
+            assert!(rule.accepts_parent(0x0080));
+            assert!(
+                !rule.accepts_parent(0x2080),
+                "class {class:#x} must reject the subdevice as parent"
+            );
+        }
+    }
+
+    #[test]
+    fn display_siblings_parent_rules() {
+        // DispCapabilities under the NvDisplay family; DispSfUser under the subdevice.
+        let caps = lookup(0xca73).expect("caps class");
+        assert_eq!(caps.parents, &[0xc570][..]);
+        assert!(caps.accepts_parent(0xca70));
+        assert!(!caps.accepts_parent(0x2080));
+        let sf_user = lookup(0xca71).expect("sf_user class");
+        assert_eq!(sf_user.parents, &[0x2080][..]);
+        assert!(sf_user.accepts_parent(0x2080));
+        assert!(!sf_user.accepts_parent(0xca70));
+    }
+}

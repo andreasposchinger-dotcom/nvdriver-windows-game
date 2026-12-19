@@ -4,11 +4,20 @@
 //! Allocation happens once at `PASSIVE_LEVEL` in `DxgkDdiStartDevice` through the live
 //! GSP-RM session, mirroring Linux `kernel/gsp_route.rs` (`set_disp_channel_pushbuf`,
 //! `0x2080_0a58` + `GSP_RM_ALLOC` for `is_disp_channel_class`):
+//! 0. `GSP_RM_ALLOC` of the NvDisplay parent object (`DisplayProfile::disp_class`, `0xca70`
+//!    on Blackwell2) under the internal **device** handle with zero param bytes — the
+//!    evidence-pinned parent hierarchy [D `nv_win_core::rmapi::allocation` 621.01 registry:
+//!    channels require parent family `0xc570`; `0xca70` requires parent `0x0080`] [E
+//!    nvdriver-linux `resources.rs` 580.178.04 metadata: `0xca7d` parents = internal class of
+//!    `0xca70`]. The stage-1 klog `DispAlEr c=0x36` (`NV_ERR_INVALID_OBJECT_PARENT`) fired
+//!    because the channels were allocated directly under the subdevice (`0x2080`) with no
+//!    NvDisplay object existing,
 //! 1. `DmaAllocation::alloc_coherent` pushbuffer ring in NonPagedPool (16 pre-allocated
 //!    4 KiB slots; the DIRQL flip path never allocates),
 //! 2. `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`, 56 B) with the
 //!    physical pushbuffer description (`kdispSetPushBufferParamsToPhysical`),
-//! 3. `GSP_RM_ALLOC` of the channel class with `NvDispDmaChannelAllocParams` (40 B).
+//! 3. `GSP_RM_ALLOC` of the channel class with `NvDispDmaChannelAllocParams` (40 B) under
+//!    the NvDisplay object handle from step 0 (never under the subdevice).
 //!
 //! Method submission (`stage_and_kick`) writes pre-allocated pushbuffer slots and advances
 //! the channel BAR0 `PUT` register (`NV_PDISP_CORE_PUT 0x680000` / window user area) — the
@@ -29,7 +38,7 @@ use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::display::arch::DisplayProfile;
 use nv_win_core::gpu::display::channels::{
-    nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass, DispUserArea, NV_ERR_GENERIC,
+    nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass, DispUserArea,
     NV_ERR_INVALID_STATE,
 };
 use nv_win_core::gpu::display::nvdisp_pushbuf::{PushBuf, PushBufError};
@@ -203,7 +212,90 @@ pub struct DispChannelManager {
     pub ready: bool,
     pub profile: DisplayProfile,
     next_handle: u32,
+    /// RM handle of the NvDisplay parent object (`DisplayProfile::disp_class`, `0xca70` on
+    /// Blackwell2) allocated under the internal device before any channel; every display
+    /// channel is allocated (and freed) under this handle. 0 = not allocated.
+    /// [D `rmapi::allocation` 621.01 registry] [E nvdriver-linux `resources.rs`].
+    pub disp_object_handle: u32,
     pub channels: [DispChannel; DISP_CHANNEL_COUNT],
+}
+
+/// Narrow RM transport seam for the display alloc sequence so `allocate_live` /
+/// `release_live` are unit-testable with a mock GSP ([V]). Implemented by
+/// [`GspRuntimeSession`] with the live `forward_rm_*_live` calls; the display code never
+/// sees anything else.
+pub trait DispRmTransport {
+    /// Internal client handle (`static_info.internal_client`).
+    fn disp_client(&self) -> u32;
+    /// Internal device handle (`static_info.internal_device`, class `0x0080`).
+    fn disp_device(&self) -> u32;
+    /// Internal subdevice handle (`static_info.internal_subdevice`, class `0x2080`).
+    fn disp_subdevice(&self) -> u32;
+    /// Flat RM control (routes `0x0080`/`0x2080` commands like `forward_rm_control_live`).
+    fn disp_rm_control(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus>;
+    /// `GSP_RM_ALLOC` of `class` under `parent` ([`gsp_session::GspRuntimeSession::forward_rm_alloc_live`]).
+    fn disp_rm_alloc(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus>;
+    /// `GSP_RM_FREE` of `object` under `parent` ([`gsp_session::GspRuntimeSession::forward_rm_free_live`]).
+    fn disp_rm_free(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<NvStatus, NvStatus>;
+}
+
+impl DispRmTransport for GspRuntimeSession {
+    fn disp_client(&self) -> u32 {
+        self.static_info.internal_client
+    }
+    fn disp_device(&self) -> u32 {
+        self.static_info.internal_device
+    }
+    fn disp_subdevice(&self) -> u32 {
+        self.static_info.internal_subdevice
+    }
+    fn disp_rm_control(
+        &mut self,
+        bar0: &mut MappedBar0,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.forward_rm_control_live(bar0, cmd, params)
+    }
+    fn disp_rm_alloc(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.forward_rm_alloc_live(bar0, client, parent, object, class, params)
+    }
+    fn disp_rm_free(
+        &mut self,
+        bar0: &mut MappedBar0,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        self.forward_rm_free_live(bar0, client, parent, object)
+    }
 }
 
 impl DispChannelManager {
@@ -252,9 +344,13 @@ impl DispChannelManager {
             ready: true,
             profile: DisplayProfile::for_family(ArchFamily::Blackwell2),
             next_handle: 0x6d00_0001,
+            // Mirrors the fixed `allocate_live` order: the NvDisplay parent object takes
+            // the first handle, then core/window channels under it.
+            disp_object_handle: 0x6d00_0001,
             channels: [DispChannel::empty(), DispChannel::empty()],
         };
         unsafe { m.lock.init() };
+        m.next_handle = 0x6d00_0001 + 1 + DISP_CHANNEL_COUNT as u32;
         for (idx, class) in [0xca7d_u32, 0xca7e].into_iter().enumerate() {
             let kind = DispChannelClass::from_rm_class(class).expect("known class");
             let num = idx as u32;
@@ -262,7 +358,7 @@ impl DispChannelManager {
             ch.present = true;
             ch.class = class;
             ch.channel_num = num;
-            ch.object_handle = 0x6d00_0001 + idx as u32;
+            ch.object_handle = 0x6d00_0001 + 1 + idx as u32;
             ch.user_area = nvdisp_user_area(kind, num);
             ch.pushbuf = Some(
                 unsafe {
@@ -298,15 +394,25 @@ impl DispChannelManager {
         h
     }
 
-    /// PASSIVE_LEVEL with `gsp_lock` held: allocates the core (`0xca7d`) and window
-    /// (`0xca7e`) display channels through the live GSP-RM session.
+    /// PASSIVE_LEVEL with `gsp_lock` held: allocates the NvDisplay parent object and the
+    /// core (`0xca7d`) / window (`0xca7e`) display channels through the live GSP-RM session.
+    ///
+    /// The parent hierarchy is evidence-pinned, not guessed: the 621.01 Windows RM registry
+    /// table (`nv_win_core::rmapi::allocation`, [D] `1402c5f16..5fde`) requires display
+    /// channel classes (`0xca7d`/`0xca7e`, 40-byte params) to be allocated under the
+    /// NvDisplay family (`0xc570`), and the NvDisplay object (`0xca70`, 0 param bytes, single
+    /// instance) under the device (`0x0080`); the Linux reference's generated 580.178.04 RM
+    /// metadata (`resources.rs`, [E]) pins the same edges via internal classes. Allocating a
+    /// channel directly under the subdevice (`0x2080`) is rejected by GSP-RM with
+    /// `NV_ERR_INVALID_OBJECT_PARENT` (`0x36`) — exactly the stage-1 klog `DispAlEr c=0x36`
+    /// [O].
     ///
     /// # Safety
     /// Caller must hold `gsp_lock` at PASSIVE_LEVEL with `gsp.ready == true`.
     #[inline(never)]
-    pub unsafe fn allocate_live(
+    pub unsafe fn allocate_live<T: DispRmTransport>(
         &mut self,
-        gsp: &mut GspRuntimeSession,
+        gsp: &mut T,
         bar0: &mut MappedBar0,
         hw_exec: *mut HwExecManager,
         family: ArchFamily,
@@ -318,37 +424,76 @@ impl DispChannelManager {
         if !profile.is_nvdisplay {
             return NvStatus::NOT_SUPPORTED;
         }
-        let client = gsp.static_info.internal_client;
-        let subdev = gsp.static_info.internal_subdevice;
-        if client == 0 || subdev == 0 {
+        let client = gsp.disp_client();
+        let device = gsp.disp_device();
+        let subdev = gsp.disp_subdevice();
+        if client == 0 || device == 0 || subdev == 0 {
             return NvStatus::NOT_SUPPORTED;
         }
         self.profile = profile;
+        // 0. NvDisplay parent object (`0xca70` on Blackwell2) under the internal DEVICE,
+        //    zero param bytes (registry rule `Class::optional(0, &[0x0080]).single()`).
+        let disp_handle = self.alloc_handle();
+        let res = gsp.disp_rm_alloc(
+            bar0,
+            client,
+            device,
+            disp_handle,
+            profile.disp_class,
+            &mut [],
+        );
+        if !matches!(res, Ok(NvStatus::OK)) {
+            klog::record(
+                b"DispParEr",
+                u64::from(profile.disp_class),
+                u64::from(disp_handle),
+                u64::from(res.unwrap_or_else(|e| e).0),
+                0,
+            );
+            return match res {
+                Ok(s) => s,
+                Err(e) => e,
+            };
+        }
+        self.disp_object_handle = disp_handle;
+        klog::record(
+            b"DispPar",
+            u64::from(profile.disp_class),
+            u64::from(disp_handle),
+            u64::from(device),
+            0,
+        );
         let specs = [
             (profile.core_channel_class, DISP_CH_CORE),
             (profile.window_channel_class, DISP_CH_WINDOW),
         ];
         for (class, idx) in specs {
             let Some(kind) = DispChannelClass::from_rm_class(class).ok() else {
+                self.unwind_alloc_locked(gsp, bar0, client, device);
                 return NvStatus::NOT_SUPPORTED;
             };
             if !kind.is_dma() {
+                self.unwind_alloc_locked(gsp, bar0, client, device);
                 return NvStatus::NOT_SUPPORTED;
             }
             let ch_num =
                 match nvdisp_v0300_channel_num(kind, 0, profile.head_mask(), profile.window_mask())
                 {
                     Ok(v) => v,
-                    Err(e) => return e,
+                    Err(e) => {
+                        self.unwind_alloc_locked(gsp, bar0, client, device);
+                        return e;
+                    }
                 };
             // 1. NonPaged coherent pushbuffer ring (16 x 4 KiB slots, pre-allocated).
             let Some(pb) = (unsafe {
                 DmaAllocation::alloc_coherent(DISP_PUSHBUFFER_BYTES, DEFAULT_DMA_MAX_PHYS)
             }) else {
+                self.unwind_alloc_locked(gsp, bar0, client, device);
                 return NvStatus::INSUFFICIENT_RESOURCES;
             };
             let phys = pb.phys_addr();
-            // 2. Register the physical pushbuffer with GSP-RM (0x2080_0a58).
+            // 2. Register the physical pushbuffer with GSP-RM (0x2080_0a58, to the subdevice).
             let mut pb_params = [0u8; DISP_PB_PARAMS_BYTES];
             encode_pushbuf_params(
                 &mut pb_params,
@@ -358,7 +503,7 @@ impl DispChannelManager {
                 DISP_PUSHBUFFER_BYTES as u64,
                 subdev,
             );
-            let res = gsp.forward_rm_control_live(
+            let res = gsp.disp_rm_control(
                 bar0,
                 NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER,
                 &mut pb_params[..],
@@ -371,16 +516,22 @@ impl DispChannelManager {
                     u64::from(res.unwrap_or_else(|e| e).0),
                     0,
                 );
-                return res.err().unwrap_or(NV_ERR_GENERIC);
+                let status = match res {
+                    Ok(s) => s,
+                    Err(e) => e,
+                };
+                self.unwind_alloc_locked(gsp, bar0, client, device);
+                return status;
             }
-            // 3. GSP_RM_ALLOC of the channel class.
+            // 3. GSP_RM_ALLOC of the channel class UNDER THE NVDISPLAY OBJECT from step 0
+            //    (registry rule `Class::required(40, &[0xc570])`; never the subdevice).
             let handle = self.alloc_handle();
             let mut alloc_params = [0u8; DISP_DMA_ALLOC_PARAMS_BYTES];
             encode_dma_alloc_params(&mut alloc_params, ch_num, 0);
-            let res = gsp.forward_rm_alloc_live(
+            let res = gsp.disp_rm_alloc(
                 bar0,
                 client,
-                subdev,
+                disp_handle,
                 handle,
                 class,
                 &mut alloc_params[..],
@@ -393,7 +544,14 @@ impl DispChannelManager {
                     u64::from(res.unwrap_or_else(|e| e).0),
                     0,
                 );
-                return res.err().unwrap_or(NV_ERR_GENERIC);
+                // Preserve the true RM status (e.g. 0x36 INVALID_OBJECT_PARENT) instead of
+                // collapsing it to NV_ERR_GENERIC — StartDevice and the klog need it.
+                let status = match res {
+                    Ok(s) => s,
+                    Err(e) => e,
+                };
+                self.unwind_alloc_locked(gsp, bar0, client, device);
+                return status;
             }
             // 4. Best-effort GPU VA mapping into the KMD window (same MMU helpers hw_exec
             //    uses for GR rings). Failure is non-fatal: the display FE uses the physical
@@ -439,20 +597,52 @@ impl DispChannelManager {
         NvStatus::OK
     }
 
-    /// PASSIVE_LEVEL with `gsp_lock` held: frees RM channel objects and pushbuffers.
+    /// Best-effort unwind of everything `allocate_live` allocated so far after a failure:
+    /// completed channels (RM free under the NvDisplay object + pushbuffer free), then the
+    /// NvDisplay parent object itself (RM free under the device). Children are freed before
+    /// their parent. PASSIVE_LEVEL with `gsp_lock` held.
+    fn unwind_alloc_locked<T: DispRmTransport>(
+        &mut self,
+        gsp: &mut T,
+        bar0: &mut MappedBar0,
+        client: u32,
+        device: u32,
+    ) {
+        let disp_handle = self.disp_object_handle;
+        for ch in self.channels.iter_mut() {
+            if ch.present && ch.object_handle != 0 && client != 0 && disp_handle != 0 {
+                let _ = gsp.disp_rm_free(bar0, client, disp_handle, ch.object_handle);
+            }
+            ch.object_handle = 0;
+            ch.present = false;
+            if let Some(mut pb) = ch.pushbuf.take() {
+                pb.free();
+            }
+            ch.put = 0;
+        }
+        if disp_handle != 0 && client != 0 && device != 0 {
+            let _ = gsp.disp_rm_free(bar0, client, device, disp_handle);
+        }
+        self.disp_object_handle = 0;
+    }
+
+    /// PASSIVE_LEVEL with `gsp_lock` held: frees RM channel objects (under the NvDisplay
+    /// parent object), the NvDisplay parent object itself (under the device), and the
+    /// pushbuffers — children before parent, mirroring the alloc hierarchy.
     ///
     /// # Safety
     /// Caller must hold `gsp_lock` at PASSIVE_LEVEL; `gsp.ready` must still be true.
     #[inline(never)]
-    pub unsafe fn release_live(&mut self, gsp: &mut GspRuntimeSession, bar0: &mut MappedBar0) {
+    pub unsafe fn release_live<T: DispRmTransport>(&mut self, gsp: &mut T, bar0: &mut MappedBar0) {
         if !self.ready {
             return;
         }
-        let client = gsp.static_info.internal_client;
-        let subdev = gsp.static_info.internal_subdevice;
+        let client = gsp.disp_client();
+        let device = gsp.disp_device();
+        let disp_handle = self.disp_object_handle;
         for ch in self.channels.iter_mut() {
-            if ch.present && ch.object_handle != 0 && client != 0 && subdev != 0 {
-                let _ = gsp.forward_rm_free_live(bar0, client, subdev, ch.object_handle);
+            if ch.present && ch.object_handle != 0 && client != 0 && disp_handle != 0 {
+                let _ = gsp.disp_rm_free(bar0, client, disp_handle, ch.object_handle);
                 ch.object_handle = 0;
             }
             if let Some(mut pb) = ch.pushbuf.take() {
@@ -461,6 +651,10 @@ impl DispChannelManager {
             ch.present = false;
             ch.put = 0;
         }
+        if disp_handle != 0 && client != 0 && device != 0 {
+            let _ = gsp.disp_rm_free(bar0, client, device, disp_handle);
+        }
+        self.disp_object_handle = 0;
         self.ready = false;
     }
 
@@ -596,6 +790,7 @@ mod tests {
             ready: true,
             profile: DisplayProfile::for_family(ArchFamily::Blackwell2),
             next_handle: 0x6d00_0001,
+            disp_object_handle: 0,
             channels: [DispChannel::empty(), DispChannel::empty()],
         };
         unsafe { m.lock.init() };
@@ -737,6 +932,384 @@ mod tests {
             m.stage_and_kick(9, &mut bar, |pb| pb.push_one(WIN_UPDATE, 1)),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+        unsafe { bar.unmap() };
+    }
+
+    // ---- Mock-GSP alloc-sequence tests (stage-1 DispAlEr 0x36 follow-up) [V] ----
+
+    use std::vec::Vec;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum MockCall {
+        Control {
+            cmd: u32,
+            params: Vec<u8>,
+        },
+        Alloc {
+            client: u32,
+            parent: u32,
+            object: u32,
+            class: u32,
+            params: Vec<u8>,
+        },
+        Free {
+            client: u32,
+            parent: u32,
+            object: u32,
+        },
+    }
+
+    /// Mock GSP-RM transport: records every call; `fail_class` scripts an RM rejection
+    /// returned as `Ok(status)` exactly like `forward_rm_alloc_live` does for a firmware
+    /// rejection (transport OK, RM status nonzero).
+    struct MockDispRm {
+        client: u32,
+        device: u32,
+        subdev: u32,
+        calls: Vec<MockCall>,
+        fail_class: Option<(u32, NvStatus)>,
+    }
+
+    impl MockDispRm {
+        fn new() -> Self {
+            Self {
+                client: 0x100,
+                device: 0x200,
+                subdev: 0x300,
+                calls: Vec::new(),
+                fail_class: None,
+            }
+        }
+    }
+
+    impl DispRmTransport for MockDispRm {
+        fn disp_client(&self) -> u32 {
+            self.client
+        }
+        fn disp_device(&self) -> u32 {
+            self.device
+        }
+        fn disp_subdevice(&self) -> u32 {
+            self.subdev
+        }
+        fn disp_rm_control(
+            &mut self,
+            _bar0: &mut MappedBar0,
+            cmd: u32,
+            params: &mut [u8],
+        ) -> Result<NvStatus, NvStatus> {
+            self.calls.push(MockCall::Control {
+                cmd,
+                params: params.to_vec(),
+            });
+            Ok(NvStatus::OK)
+        }
+        fn disp_rm_alloc(
+            &mut self,
+            _bar0: &mut MappedBar0,
+            client: u32,
+            parent: u32,
+            object: u32,
+            class: u32,
+            params: &mut [u8],
+        ) -> Result<NvStatus, NvStatus> {
+            self.calls.push(MockCall::Alloc {
+                client,
+                parent,
+                object,
+                class,
+                params: params.to_vec(),
+            });
+            if let Some((c, st)) = self.fail_class {
+                if c == class {
+                    return Ok(st);
+                }
+            }
+            Ok(NvStatus::OK)
+        }
+        fn disp_rm_free(
+            &mut self,
+            _bar0: &mut MappedBar0,
+            client: u32,
+            parent: u32,
+            object: u32,
+        ) -> Result<NvStatus, NvStatus> {
+            self.calls.push(MockCall::Free {
+                client,
+                parent,
+                object,
+            });
+            Ok(NvStatus::OK)
+        }
+    }
+
+    fn unready_manager() -> DispChannelManager {
+        let m = DispChannelManager {
+            lock: SpinLock::uninit(),
+            ready: false,
+            profile: DisplayProfile::for_family(ArchFamily::Blackwell2),
+            next_handle: 0x6d00_0001,
+            disp_object_handle: 0,
+            channels: [DispChannel::empty(), DispChannel::empty()],
+        };
+        unsafe { m.lock.init() };
+        m
+    }
+
+    fn mock_bar0() -> MappedBar0 {
+        unsafe {
+            MappedBar0::map(nv_win_abi::wddm::PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x800000,
+            })
+        }
+        .expect("mock map")
+    }
+
+    fn rd_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    }
+
+    /// The corrected sequence: NvDisplay parent object (0xca70) under the device first,
+    /// then per channel the 0x2080_0a58 pushbuffer control (to the subdevice) and the
+    /// channel alloc UNDER the NvDisplay handle — never under the subdevice. This is the
+    /// exact shape the 621.01 registry table and the Linux 580.178.04 metadata pin [D][E];
+    /// the pre-fix code allocated the channels under the subdevice, which GSP-RM rejected
+    /// with 0x36 INVALID_OBJECT_PARENT (stage-1 klog DispAlEr) [O].
+    #[test]
+    fn allocate_live_allocates_nvdisplay_parent_then_channels_under_it() {
+        let mut m = unready_manager();
+        let mut mock = MockDispRm::new();
+        let mut bar = mock_bar0();
+        let st = unsafe {
+            m.allocate_live(
+                &mut mock,
+                &mut bar,
+                core::ptr::null_mut(),
+                ArchFamily::Blackwell2,
+            )
+        };
+        assert_eq!(st, NvStatus::OK);
+        assert!(m.ready);
+        assert_eq!(m.disp_object_handle, 0x6d00_0001);
+        assert_eq!(mock.calls.len(), 5, "calls: {:?}", mock.calls);
+
+        // 0. GSP_RM_ALLOC 0xca70 under the DEVICE, zero param bytes.
+        match &mock.calls[0] {
+            MockCall::Alloc {
+                client,
+                parent,
+                object,
+                class,
+                params,
+            } => {
+                assert_eq!(*client, 0x100);
+                assert_eq!(*parent, 0x200, "NvDisplay object parent must be the device");
+                assert_eq!(*object, 0x6d00_0001);
+                assert_eq!(*class, 0xca70);
+                assert_eq!(params.len(), 0, "0xca70 registry rule is 0 param bytes");
+            }
+            other => panic!("expected disp-object alloc first, got {other:?}"),
+        }
+        // 1. 0x2080_0a58 for the core channel (class 0xca7d, ch 0, subdevice instance).
+        match &mock.calls[1] {
+            MockCall::Control { cmd, params } => {
+                assert_eq!(*cmd, NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER);
+                assert_eq!(params.len(), DISP_PB_PARAMS_BYTES);
+                assert_eq!(rd_u32(params, PB_OFF_CLASS), 0xca7d);
+                assert_eq!(rd_u32(params, PB_OFF_CH_INST), 0);
+                assert_eq!(rd_u32(params, PB_OFF_SUBDEV), 0x300);
+                assert_eq!(rd_u32(params, PB_OFF_ADDR_SPACE), PB_ADDR_SPACE_SYSMEM);
+                assert_eq!(rd_u32(params, PB_OFF_APERTURE), PB_APERTURE_SYSMEM_SNOOPED);
+                assert_eq!(params[PB_OFF_VALID], 1);
+            }
+            other => panic!("expected pushbuf control, got {other:?}"),
+        }
+        // 2. GSP_RM_ALLOC 0xca7d UNDER THE NVDISPLAY HANDLE, 40-byte params, ch_instance 0.
+        match &mock.calls[2] {
+            MockCall::Alloc {
+                client,
+                parent,
+                object,
+                class,
+                params,
+            } => {
+                assert_eq!(*client, 0x100);
+                assert_eq!(
+                    *parent, 0x6d00_0001,
+                    "channel parent must be the NvDisplay object, not the subdevice"
+                );
+                assert_eq!(*object, 0x6d00_0002);
+                assert_eq!(*class, 0xca7d);
+                assert_eq!(params.len(), DISP_DMA_ALLOC_PARAMS_BYTES);
+                assert_eq!(rd_u32(params, 0x00), 0, "channel_instance = core channel 0");
+            }
+            other => panic!("expected core channel alloc, got {other:?}"),
+        }
+        // 3. 0x2080_0a58 for the window channel (class 0xca7e, ch 1).
+        match &mock.calls[3] {
+            MockCall::Control { cmd, params } => {
+                assert_eq!(*cmd, NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER);
+                assert_eq!(rd_u32(params, PB_OFF_CLASS), 0xca7e);
+                assert_eq!(rd_u32(params, PB_OFF_CH_INST), 1);
+            }
+            other => panic!("expected window pushbuf control, got {other:?}"),
+        }
+        // 4. GSP_RM_ALLOC 0xca7e under the same NvDisplay handle, ch_instance 1.
+        match &mock.calls[4] {
+            MockCall::Alloc {
+                parent,
+                object,
+                class,
+                params,
+                ..
+            } => {
+                assert_eq!(*parent, 0x6d00_0001);
+                assert_eq!(*object, 0x6d00_0003);
+                assert_eq!(*class, 0xca7e);
+                assert_eq!(
+                    rd_u32(params, 0x00),
+                    1,
+                    "channel_instance = window channel 1"
+                );
+            }
+            other => panic!("expected window channel alloc, got {other:?}"),
+        }
+        assert_eq!(m.channels[DISP_CH_CORE].object_handle, 0x6d00_0002);
+        assert_eq!(m.channels[DISP_CH_WINDOW].object_handle, 0x6d00_0003);
+        unsafe { bar.unmap() };
+    }
+
+    /// A firmware rejection must reach the caller as the TRUE RM status (0x36
+    /// INVALID_OBJECT_PARENT — the stage-1 shape), not collapsed to NV_ERR_GENERIC, and the
+    /// half-built hierarchy must be unwound (here: only the disp object, under the device).
+    #[test]
+    fn allocate_live_preserves_rm_status_and_unwinds_on_channel_rejection() {
+        let mut m = unready_manager();
+        let mut mock = MockDispRm::new();
+        mock.fail_class = Some((0xca7d, NvStatus(0x36)));
+        let mut bar = mock_bar0();
+        let st = unsafe {
+            m.allocate_live(
+                &mut mock,
+                &mut bar,
+                core::ptr::null_mut(),
+                ArchFamily::Blackwell2,
+            )
+        };
+        assert_eq!(st, NvStatus(0x36), "true RM status must reach StartDevice");
+        assert!(!m.ready);
+        assert_eq!(m.disp_object_handle, 0);
+        assert!(m
+            .channels
+            .iter()
+            .all(|c| !c.present && c.pushbuf.is_none() && c.object_handle == 0));
+        // disp alloc, pb control, rejected channel alloc, unwind free of the disp object.
+        assert_eq!(mock.calls.len(), 4, "calls: {:?}", mock.calls);
+        match &mock.calls[3] {
+            MockCall::Free {
+                client,
+                parent,
+                object,
+            } => {
+                assert_eq!(*client, 0x100);
+                assert_eq!(*parent, 0x200, "disp object is freed under the device");
+                assert_eq!(*object, 0x6d00_0001);
+            }
+            other => panic!("expected unwind free, got {other:?}"),
+        }
+        unsafe { bar.unmap() };
+    }
+
+    /// When the SECOND channel is rejected, the unwind frees the completed core channel
+    /// under the NvDisplay handle FIRST, then the NvDisplay object under the device
+    /// (children before parent).
+    #[test]
+    fn allocate_live_unwinds_children_before_parent_on_window_rejection() {
+        let mut m = unready_manager();
+        let mut mock = MockDispRm::new();
+        mock.fail_class = Some((0xca7e, NvStatus(0x36)));
+        let mut bar = mock_bar0();
+        let st = unsafe {
+            m.allocate_live(
+                &mut mock,
+                &mut bar,
+                core::ptr::null_mut(),
+                ArchFamily::Blackwell2,
+            )
+        };
+        assert_eq!(st, NvStatus(0x36));
+        assert!(!m.ready);
+        assert_eq!(m.disp_object_handle, 0);
+        assert!(m.channels.iter().all(|c| !c.present && c.pushbuf.is_none()));
+        // disp alloc, ctl core, alloc core, ctl window, alloc window (rejected),
+        // free core under disp, free disp under device.
+        assert_eq!(mock.calls.len(), 7, "calls: {:?}", mock.calls);
+        match &mock.calls[5] {
+            MockCall::Free { parent, object, .. } => {
+                assert_eq!(
+                    *parent, 0x6d00_0001,
+                    "core channel freed under the disp object"
+                );
+                assert_eq!(*object, 0x6d00_0002);
+            }
+            other => panic!("expected core channel free, got {other:?}"),
+        }
+        match &mock.calls[6] {
+            MockCall::Free { parent, object, .. } => {
+                assert_eq!(*parent, 0x200, "disp object freed under the device last");
+                assert_eq!(*object, 0x6d00_0001);
+            }
+            other => panic!("expected disp object free, got {other:?}"),
+        }
+        unsafe { bar.unmap() };
+    }
+
+    /// `release_live` mirrors the alloc hierarchy: channels freed under the NvDisplay
+    /// handle, then the NvDisplay object under the device.
+    #[test]
+    fn release_live_frees_channels_under_disp_object_then_disp_object_under_device() {
+        let mut m = unready_manager();
+        let mut mock = MockDispRm::new();
+        let mut bar = mock_bar0();
+        let st = unsafe {
+            m.allocate_live(
+                &mut mock,
+                &mut bar,
+                core::ptr::null_mut(),
+                ArchFamily::Blackwell2,
+            )
+        };
+        assert_eq!(st, NvStatus::OK);
+        mock.calls.clear();
+        unsafe { m.release_live(&mut mock, &mut bar) };
+        assert!(!m.ready);
+        assert_eq!(m.disp_object_handle, 0);
+        assert!(m.channels.iter().all(|c| !c.present && c.pushbuf.is_none()));
+        assert_eq!(mock.calls.len(), 3, "calls: {:?}", mock.calls);
+        match &mock.calls[0] {
+            MockCall::Free { parent, object, .. } => {
+                assert_eq!(*parent, 0x6d00_0001);
+                assert_eq!(*object, 0x6d00_0002, "core channel");
+            }
+            other => panic!("expected core free, got {other:?}"),
+        }
+        match &mock.calls[1] {
+            MockCall::Free { parent, object, .. } => {
+                assert_eq!(*parent, 0x6d00_0001);
+                assert_eq!(*object, 0x6d00_0003, "window channel");
+            }
+            other => panic!("expected window free, got {other:?}"),
+        }
+        match &mock.calls[2] {
+            MockCall::Free { parent, object, .. } => {
+                assert_eq!(*parent, 0x200, "disp object under the device");
+                assert_eq!(*object, 0x6d00_0001);
+            }
+            other => panic!("expected disp object free, got {other:?}"),
+        }
         unsafe { bar.unmap() };
     }
 }
