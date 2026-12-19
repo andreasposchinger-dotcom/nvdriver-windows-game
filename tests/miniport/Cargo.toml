@@ -22,6 +22,13 @@ path = "bug2472.rs"
 name = "stage1_10e"
 path = "stage1_10e.rs"
 
+# Offline regression set for the SupportContextlessPresent cap/impl
+# mismatch (0x10E lesson applied to the present path; see
+# target/agent-notes/present-honesty.md).
+[[test]]
+name = "present_caps"
+path = "present_caps.rs"
+
 [dependencies]
 nv-win-abi = { path = "../../src/common/abi" }
 nv-win-core = { path = "../../src/nvidia" }

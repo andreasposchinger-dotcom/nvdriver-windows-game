@@ -2454,8 +2454,22 @@ pub fn fill_driver_caps_for_model(
         out[0x238] = 1;
     }
     if out.len() >= 0x244 {
-        // +0x240: MiscCaps = SupportContextlessPresent (0x1) | NoHybridDiscreteDListDllSupport (0x20)
-        out[0x240..0x244].copy_from_slice(&0x1u32.to_le_bytes());
+        // +0x240: MiscCaps = 0. SupportContextlessPresent (0x1) is
+        // deliberately NOT advertised — the stage-1 0x10E lesson
+        // (2026-12-18, target/agent-notes/crash-10e.md): never advertise
+        // what you cannot serve. `dxgk_ddi_present` returns
+        // STATUS_NOT_SUPPORTED for h_context == NULL because
+        // DXGKARG_PRESENT carries no adapter handle or VidPnSourceId and
+        // no adapter route from a NULL context exists in this driver [A]
+        // (kernel-wddm/src/dxgk.rs `dxgk_ddi_present`; stock pin
+        // nvlddmkm.sys 0x14188357c [D]). With the bit clear dxgkrnl always
+        // passes a valid context [A: WDK DXGK_DRIVERCAPS.MiscCaps
+        // semantics]; the NULL check in the DDI stays as
+        // defense-in-depth. NoHybridDiscreteDListDllSupport (0x20) is
+        // likewise not advertised — no hybrid-dList DLL exists [A].
+        // Pinned by tests/miniport/present_caps.rs and dxgk.rs
+        // phase_f_present_tests::phase_f_contextless_present_cap_honesty.
+        out[0x240..0x244].copy_from_slice(&0u32.to_le_bytes());
     }
     Ok(())
 }

@@ -4960,9 +4960,16 @@ unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtS
         return NtStatus::INVALID_PARAMETER.raw();
     }
     if h_context.is_null() {
-        // Contextless present: the caps advertise SupportContextlessPresent,
-        // but no adapter route from a NULL context exists yet — fail honestly
-        // instead of silently succeeding without presenting [D].
+        // Contextless present. SupportContextlessPresent is NOT advertised
+        // (MiscCaps bit 0x1 clear in rmapi/mod.rs
+        // `fill_driver_caps_for_model` — the 0x10E lesson: never advertise
+        // what you cannot serve), so dxgkrnl always passes a valid context
+        // [A]. This check is defense-in-depth for any NULL-context call
+        // anyway: DXGKARG_PRESENT carries no adapter handle or VidPnSourceId
+        // and no global adapter route from a NULL context exists in this
+        // driver [A] — fail honestly instead of silently succeeding without
+        // presenting [D]. Pinned by
+        // phase_f_present_tests::phase_f_contextless_present_cap_honesty.
         static CTX0_LOG: AtomicU32 = AtomicU32::new(0);
         if CTX0_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
             klog::record(b"PresCtx0", 0, 0, 0, 0);
@@ -4985,8 +4992,18 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
         return NtStatus::INVALID_PARAMETER.raw();
     }
     // PresentToHwQueue takes the same `DXGKARG_PRESENT` (abi alias) and aliases
-    // the same direct-flip logic for now [D]: the queue owner resolves to the
-    // same adapter; per-queue present routing is a later milestone.
+    // the same direct-flip logic [D]. Honesty note (0x10E lesson, cf.
+    // SupportContextlessPresent): the queue handle is used ONLY to resolve and
+    // validate the adapter — this is NOT per-queue present routing. Honored:
+    // the present is really performed (direct flip to the first active VidPn
+    // path's head, vblank-retired completion) and never silently succeeds
+    // without presenting. NOT honored [A]: ordering of the flip against work
+    // submitted to this specific hardware queue (no queue-fence wait) and
+    // queue-specific target selection — DXGKARG_PRESENT carries no
+    // VidPnSourceId and the head is the first modeled path [D]. Per-queue
+    // routing stays a later milestone; do not claim it in caps or docs until
+    // it exists. Pinned by
+    // phase_f_present_tests::phase_f_present_to_hw_queue_aliases_direct_flip.
     let adapter = unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).adapter };
     if adapter.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
@@ -10392,6 +10409,69 @@ mod phase_f_present_tests {
         // Null args -> INVALID_PARAMETER.
         let st = unsafe { dxgk_ddi_update_active_vid_pn_present_path(dev, core::ptr::null_mut()) };
         assert_eq!(st, NtStatus::INVALID_PARAMETER.raw());
+    }
+
+    /// 0x10E-lesson cap/impl consistency pin (present-honesty, closes the
+    /// perf-backlog P7.1 mismatch): the DriverCaps MiscCaps
+    /// `SupportContextlessPresent` bit (0x1, +0x240) must be CLEAR while
+    /// `dxgk_ddi_present` rejects `h_context == NULL` with NOT_SUPPORTED —
+    /// never advertise what the NULL-context path cannot serve. The same
+    /// present shape WITH a valid context must succeed, proving the NULL
+    /// rejection is specifically the missing NULL-context adapter route
+    /// (DXGKARG_PRESENT carries no adapter handle/VidPnSourceId, no global
+    /// adapter route exists [A]), not the present shape itself.
+    #[test]
+    fn phase_f_contextless_present_cap_honesty() {
+        // Cap side: MiscCaps @ +0x240 in the DriverCaps QAI buffer, for the
+        // default caps and for a verified-GB202 identity — the bit must be
+        // clear regardless of identity (honesty is not identity-conditional).
+        for identity in [
+            None,
+            Some(nv_win_core::gpu::ProbedIdentity {
+                boot0: 0x1b2000a1,
+                boot42: 0x1b2a1000,
+                boot_id: nv_win_core::gpu::chip_arch::BootId::decode(0x1b2000a1, 0x1b2a1000),
+                arch_family: nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2,
+                gsp_abi: nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
+                gsp_firmware: None,
+            }),
+        ] {
+            let mut caps_raw = [0u8; 0x250];
+            fill_driver_caps_for_model(
+                &mut caps_raw,
+                nv_win_core::scheduler::capabilities::Capabilities::default(),
+                None,
+                0x2600,
+                identity,
+            )
+            .unwrap();
+            let misc_caps = u32::from_le_bytes(caps_raw[0x240..0x244].try_into().unwrap());
+            assert_eq!(
+                misc_caps & 0x1,
+                0,
+                "SupportContextlessPresent must not be advertised (identity {identity:?})"
+            );
+        }
+
+        // Impl side: NULL context -> NOT_SUPPORTED (defense-in-depth); the
+        // identical args with a valid context -> SUCCESS.
+        let mut ctx = test_ctx();
+        let adapter = std::ptr::from_mut(&mut *ctx);
+        let mut wrapper = context_wrapper(adapter);
+        let entries = flip_entries();
+        let arg = present_arg(entries.as_ptr());
+        let st_null = unsafe { dxgk_ddi_present(core::ptr::null_mut(), &arg as *const _ as Pvoid) };
+        assert_eq!(st_null, NtStatus::NOT_SUPPORTED.raw());
+        assert!(ctx.present_flips.complete_oldest(0).is_none());
+        let st_ctx = unsafe {
+            dxgk_ddi_present(
+                std::ptr::from_mut(&mut wrapper).cast(),
+                &arg as *const DxgkArgPresent as Pvoid,
+            )
+        };
+        assert_eq!(st_ctx, NtStatus::SUCCESS.raw());
+        assert_eq!(ctx.present_flips.completed, 0);
+        assert!(ctx.present_flips.complete_oldest(0).is_some());
     }
 }
 
