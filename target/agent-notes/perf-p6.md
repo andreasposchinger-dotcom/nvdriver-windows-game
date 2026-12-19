@@ -451,7 +451,7 @@ a future evidence-based attempt.
 
 ## Factor 5 — perf/backlog.md refresh (additive, history kept)
 
-Commit: `PENDING` — `docs: perf/backlog.md status update — landed items + P6 session results (additive)`
+Commit: `8cc6039` — `docs: perf/backlog.md status update — landed items + P6 session results (additive)`
 
 - Added a "Status update 2026-12-19" section at the top: landed-items
   table (P0.1 `c4a944b`, P1a `9f3d7e2`, P2 `c5c9bfa`/`c10e291`/`e6bd940`,
@@ -466,3 +466,27 @@ Commit: `PENDING` — `docs: perf/backlog.md status update — landed items + P6
   "GPFIFO page map per submit" phrasing was corrected in the status
   marker (the real per-submit maps are page-table + pushbuffer source
   pages; GPFIFO/USERD/sem are permanent `DmaAllocation` CPU VAs).
+
+---
+
+## Session summary (final)
+
+Base `5144059` → head `8cc6039` (+ final notes commit), 5 factor commits,
+one factor per commit, gate 6/6 before every commit, `largest_stack`
+968 B and `simd_instructions` 0 on every code commit, nothing pushed.
+
+| Factor | Commit | Result |
+|---|---|---|
+| 1 Persistent mapping cache | `f4644fc` | landed offline + 7 host-mock tests; live A/B pending |
+| 2 Doorbell batching | `b3db9a4` | planner + sim reference comparison landed; wiring feature-gated **default OFF** (hardware semantics [A]); 5 nv-win-core + 4 host-mock tests |
+| 3 Log gating | `3a92424` | landed; 3 tests incl. DDI-level integration |
+| 4 state_lock refactor | `80a8be0` | **not attempted** — blocked-needs-live, precise evidence plan documented |
+| 5 backlog refresh | `8cc6039` | additive update, history kept |
+
+New tests total: 7 (map cache) + 5 (batch planner/sim) + 4 (doorbell
+arm/flush) + 3 (log gating) = **19 new offline tests**, all running in
+the default 6/6 gate. Constraints respected: no host actions, no
+driver load, no GPU/PCI access, no device-handle opens, no push; forbidden
+files untouched (stage_gsp_firmware.py, packaging/inf, scheduler/reset/
+CollectDbgInfo, rmapi/capabilities.rs, disp_channel.rs, present path,
+klog.rs perf internals, tools/perf/read_live_state.py).
