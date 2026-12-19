@@ -1,3 +1,16 @@
+## 2026-12-20 (cont.) — R-4 closed (pmgr-fallback agent, f71dc14): CPU-side PMGR fallback answers pinned 0xa6xx IDs, mislabels fixed
+
+**Agent `pmgr-fallback` completed.** Commit `f71dc14` on main (base c46ca7d), gate 6/6 [V], workspace 562 passed / 0 failed (40 suites). Offline only, not pushed by agent (parent pushed). Notes: `target/agent-notes/pmgr-fallback.md`.
+
+- `src/nvidia/src/rmapi/controls.rs` + `rmapi/mod.rs` (+386/-15): CPU-side no-session fallback now answers the PINNED legacy-non-privileged PMGR IDs with minimal range-checked synthetic replies (only pinned fields written, unpinned fields untouched + marked [A], 0xa5-sentinel "never invent fields" test): `0x2080_a612` PWR_MONITOR_GET_INFO (11680 B min, channelMask @+0x08), `0x2080_a613` PWR_MONITOR_GET_STATUS (board mW @+0x08), `0x2080_a618` PWR_POLICY_GET_INFO (8620 B min, hint @+0x28), `0x2080_a61f` PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET (8 B, cap mW @+0x04).
+- Mislabels fixed: `0x2080_2612` relabeled msg 0x12 = MONITOR_GET_INFO; `0x2080_2604` kept function-unknown [A] (R-1).
+- Deliberate decision (documented): unpinned `0x26xx` IDs (0x2604/0x2612) now fall through to NOT_SUPPORTED — only dependent was the wave10 test itself (updated); synthetic answers on unpinned IDs = GV100 anti-pattern Linux warns about. New test `pmgr_cpu_fallback_answers_pinned_a6xx_ids_only` (ID-drift guard vs live codecs, layouts, range checks, live-decoder round-trips, GB202/Hopper figures, NOT_SUPPORTED for old IDs); wave10 loop exercises all four pinned IDs.
+- Untouched per mission: gsp_telemetry.rs, live_telemetry.rs, forwards_flat allowlist, admin gate, all kernel-wddm/WDDM code.
+- Residual open: R-1 (msg 0x04 function), R-2 (0x26xx encoding acceptance on R620), R-3 (0xa613 reply size on R620: 16916 vs 79936 B) — all mitigated by opt-in gate + range-checked decodes; R-4 CLOSED.
+
+Next offline candidate: GB203 identity correctness audit — hardcoded GB202-specific values served to UMD/WDDM (MaxFrequency 2_407_000_000 hardcoded at dxgk.rs:4050,4067-4068 = RTX 5090 boost; VRAM cap 30 GiB at segments.rs:28-36 vs stock 32,187 MiB; per-chip TjMax) — wrong on the user's RTX 5070 Ti (GB203).
+
+---
 ## 2026-12-20 (cont.) — REA debt cleared (rea-backlog agent): PMGR IDs resolved, P3/P4/P8 pinned, ranked register updated
 
 **Agent `rea-backlog` (READ-ONLY REA documentation) completed.** Full notes: `target/agent-notes/rea-backlog.md` (436 lines, gitignored). No code changes, no host actions, no device opens.
