@@ -4,6 +4,67 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## Pre-Live-Review verdict NO-GO + rollback to normal · 2026-12-18 evening
+
+Independent review agent (prelive-review, fresh context) verified docs/PRE_LIVE_CHECKLIST.md against HEAD b6bb524: **Section A (code contract) all 5 items PASS** (gate 6/6 re-run on exact HEAD, log target/agent-notes/prelive-gate-b6bb524.log; StartDevice clean-fail paths traced before access.bind(); all 8 BuildPagingBuffer exit classes cross paging_contract_status; stage1_10e tests pass; built artifact 372,224 B SHA-256 995ce190…a6b049). **Verdict: NO-GO for any load right now** — blocked on closable B/C items: F-2 host CrashDumpEnabled must be 2 (kernel) at load time; F-3 HANDOFF needs the post-fix artifact SHA-256 recorded before load (995ce190… from reviewer build, path-dependent); F-4 host state at review time (stock driver bound, service absent, testsigning/debug off, INF StartType=3) — all pending user actions. Code follow-ups: F-1 clean-fail gate paths never stop the live GSP-RM session (stop_live only in StopDevice) → call stop_live in gate paths before BAR0 unmap + plan cold power cycle after any clean-fail; O-1 outer preserves 0xC01E0102 outside dump-verified accepted set (not producible by current paths — pin or re-disassemble). Full report: target/agent-notes/prelive-review.md.
+
+Rollback to normal completed [O] same evening: stock oem74.inf rebound (Status OK, Problem 0), oem152.inf uninstalled+deleted, nvdriver_wddm service deleted, test cert removed from all stores, bcdedit testsigning=No debug=No, CrashDumpEnabled restored to 3, firmware staging files removed from System32\drivers. User plans BIOS Secure Boot re-enable + Memory Integrity re-enable (manual UI steps, effect after reboot). Stage-1 evidence preserved at C:\temp\stage1-crash\ + target/agent-notes/. Next live attempt requires: host re-prep per checklist + post-fix artifact hash in HANDOFF + independent review GO + explicit user GO.
+
+---
+
+## Stage-1 0x10E root-cause CONFIRMED + fixes landed · 2026-12-18 (HEAD e7451c3, gate 6/6, offline [V])
+
+Root cause (from MEMORY.DMP evidence, not hypothesis): dxgmms2 issued `DxgkDdiBuildPagingBuffer` with **operation 12 = DXGK_OPERATION_FLUSH_TLB** (VA [0x10000,0x11000), private 0x1190) right after a second process created a device; our driver returned raw **STATUS_NOT_SUPPORTED** → dxgmms2 raise site builds `KeBugCheckEx(0x10E, 0xb, DXGKARG, status, …)`; dxgmms2 accepted set (dump-disassembled) = non-negative status or 0xC01E0001 only. Why unservable: we advertise GPU-MMU paging caps unconditionally (`fill_gpu_mmu_caps` ignores identity, MemoryManagementCaps 0x77) but the flush path is gated on preemption caps only the verified GB202/R620 producer populates — GB203 (chip 0x1b3) keeps default all-false → every flush NOT_SUPPORTED. Contributing: StartDevice ignored the rejected 0xca7d display alloc (DispAlEr c=0x36) and returned SUCCESS.
+
+Fixes (each gate 6/6 before commit): `7bdc50b` (a) `paging_contract_status` applies the stock outer() suppression filter at every BuildPagingBuffer exit — no dxgmms2-invalid status crosses the DDI boundary; `6c85bce` (b)+(c) StartDevice fails cleanly on rejected display alloc (`DispFail`, before access.bind()) and on unservable paging caps (`PgGate` via new `Capabilities::paging_flush_servable()`); `e7451c3` regression set `tests/miniport/stage1_10e.rs` (5) + 8 in-crate tests incl. DDI-level incident-shape test + byte-exact dump Arg2 pinning. Gate 6/6 at e7451c3, miniport callbacks 254 passed. Negative finding documented: Stops::route op-17 gate correct (wrong-encoding hypothesis disproven, not committed).
+
+Re-attempt conditions (target/agent-notes/crash-10e.md): expected post-fix behavior on this GB203 host = **clean StartDevice failure (Code 10, iGPU desktop, NO bugcheck)** — first re-attempt verifies exactly that; mandatory independent pre-live review vs docs/PRE_LIVE_CHECKLIST.md (AGENTS.md §2 rule bf648c5); service stays Disabled until one explicitly approved attempt; INF recommendation StartType 3→4 at nvdriver_wddm.inf:92 (user decision, not changed); stages 2+ NO-GO; open follow-ups: why GSP-RM rejected 0xca7d (status 0x36) — REA vs stock before display bring-up; RootFail void-DDI silence; QAITYPE 47.
+
+---
+
+## Stage-1 attempt #1 · 2026-12-18 · bugcheck 0x10E on driver start (RTX 5070 Ti GB203 bare metal)
+
+Bind sequence executed with user go: Disable-PnpDevice (quiesce, iGPU desktop stayed alive) → pnputil /add-driver … /install (bound oem152.inf to the disabled device) → Enable-PnpDevice → **bugcheck 0x10E VIDEO_MEMORY_MANAGEMENT_INTERNAL** at driver start, then boot crash-loop; user unplugged the GPU to break the loop. **No retry without root-cause fix + explicit user approval.**
+
+Evidence (secured, gitignored): `C:\\temp\\stage1-crash\\MEMORY.DMP` (2 GB kernel dump, valid PAGEDU64; minidumps from the loop were corrupt/all-zero) + copies in `target/agent-notes/stage1-crash-{klog,analyze}.txt`.
+
+klog chain [O]: DxgkInit → AddDevice → BAR0/1/2 → ProbeOK → GspFwOk → GspPcfg (0x2c0510de = DEV_2C05) → GspRiscv → **GspReady (GSP-RM boot SUCCESS on GB203)** → **DispAlEr a=0xca7d b=0x6d000001 c=0x36 (GSP-RM rejected display core channel 0xca7d alloc)** → DispInit a=0xffff → DispBrd → crash.
+
+Dump [O]: Bugcheck **0x10E**, Arg1=0xb = „Driver returned an invalid error code from BuildPagingBuffer“, Arg3=0xffffffffc00000bb = **STATUS_NOT_SUPPORTED**; stack KeBugCheckEx ← watchdog!WdLogSingleEntry5 ← dxgmms2!VidMmInterface+… (host build 26300 vs 26100 symbols → line info approximate). Root-cause hypothesis: capability/implementation mismatch — driver advertises paging capability dxgkrnl uses, but DxgkDdiBuildPagingBuffer cannot serve the request and returns STATUS_NOT_SUPPORTED (invalid per contract → dxgmms2 bugchecks); compounded by StartDevice continuing after the rejected 0xca7d display alloc instead of failing cleanly.
+
+Containment [O]: nvdriver_wddm service set to **Disabled** (no auto-load on replug → no crash loop); device remains bound to oem152.inf; stock package + oem74.inf backed up at `C:\\temp\\stock-driver-backup`; rollback script target/agent-notes/host-rollback-tierB.ps1. Fix work: crash-10e agent (root fix + regression tests, offline only).
+
+---
+
+## Stage-1 build record · 2026-12-18 (HEAD 16ee65f, Tier B admin session)
+
+Host prep complete [O]: Secure Boot off (Confirm-SecureBootUEFI=False) · Memory Integrity/HVCI off (HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity Enabled=0, SecurityServicesRunning={0}; VBS status 2 = hypervisor only) · bcdedit testsigning=Yes debug=Yes · WDK 10.1.26100.6584 installed (Inf2Cat.exe + km libs + Debuggers\\x64\\windbg.exe present) · BitLocker off on all volumes · both displays active 2560x1440 (NVIDIA + AMD iGPU, duplicate mode, two cables to same monitor — iGPU fallback verified live).
+
+Stage-1 artifact built in clean detached worktree `C:\\temp\\nvdriver-stage1` @ 16ee65f (present-m2 WIP excluded): `validate_all.ps1` **6/6 PASSED**, `build_sys.ps1` OK → `target\\wddm\\nvdriver_wddm.sys` **369,152 B, SHA-256 a4b7ef2eb8d6773799bc63e67cdc6f1627d785a893898074adc7a99e727ae1de** (path-dependent digest; same commit built at another path yields a different hash).
+
+Firmware staging plan [O]/[A]: driver `firmware.rs` hardcodes `\\SystemRoot\\System32\\drivers\\{gsp_ga10x.bin, fmc_gb202.bin, bootloader_gb202.bin, ucodes_ga10x.bin}`; `tools/stage_gsp_firmware.py` default (gb202 names) stages the first three — GB203 H2 selection verified **byte-identical** to the GB202 heuristic (FMC SHA db9cbe5b…, BL SHA d015774a…, GSP SHA 6ada8749…); `ucodes_ga10x.bin` copied from active DriverStore `nv_dispi.inf_amd64_a627cd0923d8a1e4` (oem74.inf, driver 32.0.16.2140). Remaining [A] unknowns: GB203 chip selector never directly observed (H2 default assumed), v7 bootloader desc layout (repo-parse vs stride-8 reading).
+
+Debugging: local KD (`windbg -kl`) chosen by user instead of KDNET second device. Stop conditions armed per review-2472.md (any 0x141/0x116/0x117/0x124/TDR/timeout → capture MEMORY.DMP + WinDbg trace first, stop; no hot PnP rebind, no PCI reset/FLR; cold power cycle only as user decision). Rollback: target/agent-notes/host-rollback-tierB.ps1 + stock oem74.inf.
+
+---
+
+## Risk-closure round R1–R7 + GB203 firmware · 2026-12-17 (HEAD ff5aec5, gate 6/6, offline [V] only)
+
+User decision: close residual risks offline BEFORE any host action. Landed (all gate-green, callbacks 240/240, bug2472 16/16, largest stack 952 B):
+`d1401e3` **R2 FIXED** — `reconcile_d3d_fifo` now runs on every ResetFromTimeout bail path (GSP-lock-held, pending-DMA inline; dispatch-mutex failure → `d3d_q_reconcile_pending` flag consumed by the deferred worker/next reset, cannot be skipped) ·
+`55f7176` **R3 PROVEN BOUNDED** (tests only) — permanent credit stall → H2 watchdog fires at limit_ms → reset reconciles; no unbounded path, no stall timeout introduced ·
+R1 re-checked: corrupt-slot path reachable only via pre-existing memory corruption; no code change (defensive fix would be harmful under corruption) ·
+`6ff0323` **R4 accepted open item (Option B kept)** — no-acknowledge-on-reset stays, rationale comment at scheduler.rs:179-192 (stock DOES ack the preemption request on reset, parity.md:2217/:2379, separate from DMA completion :2221/:2375; decisive unknown = type-2 DxgkCbNotifyInterrupt on reset-ack, unpinned; silent ack risks recreating dump1 hang) + DDI-level pin test ·
+`5bab89f` **R5 envelope aligned** — CollectDbgInfo now follows the derivable stock envelope (QPC before validation, 0x20 gate, staged body + terminator, additive checksum published only on full success, stage failure → partial writes + STATUS_UNSUCCESSFUL); per-lane progress body kept port-defined ·
+`ff5aec5` **R6 deferred with spec + fence-49 rule pinned** — restart reconciliation copy NOT implemented offline (processed/cleaned are sequence-valued vs fence-valued published value; copying would reintroduce artificial progress forbidden by H3/parity.md:2219); DDI-level pin `r6_restart_from_timeout_fabricates_no_completion`; 5-point deferred spec in target/agent-notes/risk-code.md §7 ·
+`a867674` **review condition 7 closed** — tools/stage_gsp_firmware.py `--arch gb203`: active DriverStore folder verified (nv_dispi.inf_amd64_a627cd0923d8a1e4 = oem74.inf, driver 32.0.16.2140), 34 BINDATA archives inventoried, H2 case byte-identical to GB202 heuristic (staged bytes identical, filenames differ), 31/31 unit tests; remaining unknowns [A]: GB203 selector never directly observed, v7 bootloader desc layout, driver-side gb203 filenames still hardcoded gb202 (bytes identical under H2).
+
+Fresh artifact at HEAD ff5aec5: `target/wddm/nvdriver_wddm.sys` 369,664 B, SHA-256 `22243473b2316662635e6b32d801a5384f165852f61d64650cd25ee17e129a74` (path-dependent digest).
+
+**Still open (need stock-driver observation material — captures/golden/ is empty, no reference binaries on this host):** R4 type-2-notify unknown, R5 body record layout, R6 reconciliation copy + fence-49 direct observation + 906f0102h routing. Parent action: capture a stock TDR/diagnostics transcript into captures/golden/ (plan needed; do not trigger destructive stock TDRs casually). Stage-1 conditions 1–6 from review-2472.md otherwise unchanged; stages 2+ remain NO-GO until stage 1 passes clean.
+
+---
+
 ## 2026-12-18 18:00 UTC • Tier B prep: INF DEV_2C05 + 2472 parent review (GO) + fresh artifact + approved bare-metal plan
 
 **State:** main @ `68300a8` (this entry's commit; driver code identical to `9cfa274` + `3a15fc0`).
@@ -86,59 +147,6 @@ per AGENTS.md §2):**
 - **Open prerequisites before stage 1:** GB203 GSP firmware filename REA check (live-test-plan.md
   §0.1.4); test-signed package of this exact commit; host prep + user reboot; KDNET second device;
   user acceptance of the residual risks R1–R7 in `target/agent-notes/review-2472.md`.
-
----
-
-## Stage-1 0x10E root-cause CONFIRMED + fixes landed · 2026-12-18 (HEAD e7451c3, gate 6/6, offline [V])
-
-Root cause (from MEMORY.DMP evidence, not hypothesis): dxgmms2 issued `DxgkDdiBuildPagingBuffer` with **operation 12 = DXGK_OPERATION_FLUSH_TLB** (VA [0x10000,0x11000), private 0x1190) right after a second process created a device; our driver returned raw **STATUS_NOT_SUPPORTED** → dxgmms2 raise site builds `KeBugCheckEx(0x10E, 0xb, DXGKARG, status, …)`; dxgmms2 accepted set (dump-disassembled) = non-negative status or 0xC01E0001 only. Why unservable: we advertise GPU-MMU paging caps unconditionally (`fill_gpu_mmu_caps` ignores identity, MemoryManagementCaps 0x77) but the flush path is gated on preemption caps only the verified GB202/R620 producer populates — GB203 (chip 0x1b3) keeps default all-false → every flush NOT_SUPPORTED. Contributing: StartDevice ignored the rejected 0xca7d display alloc (DispAlEr c=0x36) and returned SUCCESS.
-
-Fixes (each gate 6/6 before commit): `7bdc50b` (a) `paging_contract_status` applies the stock outer() suppression filter at every BuildPagingBuffer exit — no dxgmms2-invalid status crosses the DDI boundary; `6c85bce` (b)+(c) StartDevice fails cleanly on rejected display alloc (`DispFail`, before access.bind()) and on unservable paging caps (`PgGate` via new `Capabilities::paging_flush_servable()`); `e7451c3` regression set `tests/miniport/stage1_10e.rs` (5) + 8 in-crate tests incl. DDI-level incident-shape test + byte-exact dump Arg2 pinning. Gate 6/6 at e7451c3, miniport callbacks 254 passed. Negative finding documented: Stops::route op-17 gate correct (wrong-encoding hypothesis disproven, not committed).
-
-Re-attempt conditions (target/agent-notes/crash-10e.md): expected post-fix behavior on this GB203 host = **clean StartDevice failure (Code 10, iGPU desktop, NO bugcheck)** — first re-attempt verifies exactly that; mandatory independent pre-live review vs docs/PRE_LIVE_CHECKLIST.md (AGENTS.md §2 rule bf648c5); service stays Disabled until one explicitly approved attempt; INF recommendation StartType 3→4 at nvdriver_wddm.inf:92 (user decision, not changed); stages 2+ NO-GO; open follow-ups: why GSP-RM rejected 0xca7d (status 0x36) — REA vs stock before display bring-up; RootFail void-DDI silence; QAITYPE 47.
-
----
-
-## Stage-1 attempt #1 · 2026-12-18 · bugcheck 0x10E on driver start (RTX 5070 Ti GB203 bare metal)
-
-Bind sequence executed with user go: Disable-PnpDevice (quiesce, iGPU desktop stayed alive) → pnputil /add-driver … /install (bound oem152.inf to the disabled device) → Enable-PnpDevice → **bugcheck 0x10E VIDEO_MEMORY_MANAGEMENT_INTERNAL** at driver start, then boot crash-loop; user unplugged the GPU to break the loop. **No retry without root-cause fix + explicit user approval.**
-
-Evidence (secured, gitignored): `C:\\temp\\stage1-crash\\MEMORY.DMP` (2 GB kernel dump, valid PAGEDU64; minidumps from the loop were corrupt/all-zero) + copies in `target/agent-notes/stage1-crash-{klog,analyze}.txt`.
-
-klog chain [O]: DxgkInit → AddDevice → BAR0/1/2 → ProbeOK → GspFwOk → GspPcfg (0x2c0510de = DEV_2C05) → GspRiscv → **GspReady (GSP-RM boot SUCCESS on GB203)** → **DispAlEr a=0xca7d b=0x6d000001 c=0x36 (GSP-RM rejected display core channel 0xca7d alloc)** → DispInit a=0xffff → DispBrd → crash.
-
-Dump [O]: Bugcheck **0x10E**, Arg1=0xb = „Driver returned an invalid error code from BuildPagingBuffer“, Arg3=0xffffffffc00000bb = **STATUS_NOT_SUPPORTED**; stack KeBugCheckEx ← watchdog!WdLogSingleEntry5 ← dxgmms2!VidMmInterface+… (host build 26300 vs 26100 symbols → line info approximate). Root-cause hypothesis: capability/implementation mismatch — driver advertises paging capability dxgkrnl uses, but DxgkDdiBuildPagingBuffer cannot serve the request and returns STATUS_NOT_SUPPORTED (invalid per contract → dxgmms2 bugchecks); compounded by StartDevice continuing after the rejected 0xca7d display alloc instead of failing cleanly.
-
-Containment [O]: nvdriver_wddm service set to **Disabled** (no auto-load on replug → no crash loop); device remains bound to oem152.inf; stock package + oem74.inf backed up at `C:\\temp\\stock-driver-backup`; rollback script target/agent-notes/host-rollback-tierB.ps1. Fix work: crash-10e agent (root fix + regression tests, offline only).
-
----
-
-## Stage-1 build record · 2026-12-18 (HEAD 16ee65f, Tier B admin session)
-
-Host prep complete [O]: Secure Boot off (Confirm-SecureBootUEFI=False) · Memory Integrity/HVCI off (HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity Enabled=0, SecurityServicesRunning={0}; VBS status 2 = hypervisor only) · bcdedit testsigning=Yes debug=Yes · WDK 10.1.26100.6584 installed (Inf2Cat.exe + km libs + Debuggers\\x64\\windbg.exe present) · BitLocker off on all volumes · both displays active 2560x1440 (NVIDIA + AMD iGPU, duplicate mode, two cables to same monitor — iGPU fallback verified live).
-
-Stage-1 artifact built in clean detached worktree `C:\\temp\\nvdriver-stage1` @ 16ee65f (present-m2 WIP excluded): `validate_all.ps1` **6/6 PASSED**, `build_sys.ps1` OK → `target\\wddm\\nvdriver_wddm.sys` **369,152 B, SHA-256 a4b7ef2eb8d6773799bc63e67cdc6f1627d785a893898074adc7a99e727ae1de** (path-dependent digest; same commit built at another path yields a different hash).
-
-Firmware staging plan [O]/[A]: driver `firmware.rs` hardcodes `\\SystemRoot\\System32\\drivers\\{gsp_ga10x.bin, fmc_gb202.bin, bootloader_gb202.bin, ucodes_ga10x.bin}`; `tools/stage_gsp_firmware.py` default (gb202 names) stages the first three — GB203 H2 selection verified **byte-identical** to the GB202 heuristic (FMC SHA db9cbe5b…, BL SHA d015774a…, GSP SHA 6ada8749…); `ucodes_ga10x.bin` copied from active DriverStore `nv_dispi.inf_amd64_a627cd0923d8a1e4` (oem74.inf, driver 32.0.16.2140). Remaining [A] unknowns: GB203 chip selector never directly observed (H2 default assumed), v7 bootloader desc layout (repo-parse vs stride-8 reading).
-
-Debugging: local KD (`windbg -kl`) chosen by user instead of KDNET second device. Stop conditions armed per review-2472.md (any 0x141/0x116/0x117/0x124/TDR/timeout → capture MEMORY.DMP + WinDbg trace first, stop; no hot PnP rebind, no PCI reset/FLR; cold power cycle only as user decision). Rollback: target/agent-notes/host-rollback-tierB.ps1 + stock oem74.inf.
-
----
-
-## Risk-closure round R1–R7 + GB203 firmware · 2026-12-17 (HEAD ff5aec5, gate 6/6, offline [V] only)
-
-User decision: close residual risks offline BEFORE any host action. Landed (all gate-green, callbacks 240/240, bug2472 16/16, largest stack 952 B):
-`d1401e3` **R2 FIXED** — `reconcile_d3d_fifo` now runs on every ResetFromTimeout bail path (GSP-lock-held, pending-DMA inline; dispatch-mutex failure → `d3d_q_reconcile_pending` flag consumed by the deferred worker/next reset, cannot be skipped) ·
-`55f7176` **R3 PROVEN BOUNDED** (tests only) — permanent credit stall → H2 watchdog fires at limit_ms → reset reconciles; no unbounded path, no stall timeout introduced ·
-R1 re-checked: corrupt-slot path reachable only via pre-existing memory corruption; no code change (defensive fix would be harmful under corruption) ·
-`6ff0323` **R4 accepted open item (Option B kept)** — no-acknowledge-on-reset stays, rationale comment at scheduler.rs:179-192 (stock DOES ack the preemption request on reset, parity.md:2217/:2379, separate from DMA completion :2221/:2375; decisive unknown = type-2 DxgkCbNotifyInterrupt on reset-ack, unpinned; silent ack risks recreating dump1 hang) + DDI-level pin test ·
-`5bab89f` **R5 envelope aligned** — CollectDbgInfo now follows the derivable stock envelope (QPC before validation, 0x20 gate, staged body + terminator, additive checksum published only on full success, stage failure → partial writes + STATUS_UNSUCCESSFUL); per-lane progress body kept port-defined ·
-`ff5aec5` **R6 deferred with spec + fence-49 rule pinned** — restart reconciliation copy NOT implemented offline (processed/cleaned are sequence-valued vs fence-valued published value; copying would reintroduce artificial progress forbidden by H3/parity.md:2219); DDI-level pin `r6_restart_from_timeout_fabricates_no_completion`; 5-point deferred spec in target/agent-notes/risk-code.md §7 ·
-`a867674` **review condition 7 closed** — tools/stage_gsp_firmware.py `--arch gb203`: active DriverStore folder verified (nv_dispi.inf_amd64_a627cd0923d8a1e4 = oem74.inf, driver 32.0.16.2140), 34 BINDATA archives inventoried, H2 case byte-identical to GB202 heuristic (staged bytes identical, filenames differ), 31/31 unit tests; remaining unknowns [A]: GB203 selector never directly observed, v7 bootloader desc layout, driver-side gb203 filenames still hardcoded gb202 (bytes identical under H2).
-
-Fresh artifact at HEAD ff5aec5: `target/wddm/nvdriver_wddm.sys` 369,664 B, SHA-256 `22243473b2316662635e6b32d801a5384f165852f61d64650cd25ee17e129a74` (path-dependent digest).
-
-**Still open (need stock-driver observation material — captures/golden/ is empty, no reference binaries on this host):** R4 type-2-notify unknown, R5 body record layout, R6 reconciliation copy + fence-49 direct observation + 906f0102h routing. Parent action: capture a stock TDR/diagnostics transcript into captures/golden/ (plan needed; do not trigger destructive stock TDRs casually). Stage-1 conditions 1–6 from review-2472.md otherwise unchanged; stages 2+ remain NO-GO until stage 1 passes clean.
 
 ---
 
