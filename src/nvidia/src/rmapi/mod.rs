@@ -1821,11 +1821,20 @@ pub fn fill_umdriver_private_with_inventory(
             if single_gb202 && capabilities::gb202(identity) {
                 capabilities::write_private(out);
             }
+            // Preflight selfcheck finding F-2: the catch-all no longer
+            // serves the GB202 VRAM figure to every non-V/H/A identity. It
+            // serves the per-board row of the SHARED identity-statics table
+            // (`identity_statics_for`, same (chip_id, device_id) keying as
+            // the WDDM segment ceiling): GB202/`None` stay byte-identical
+            // [O], the pinned GB203 boards serve their [E-pub] 16 GiB, and
+            // unpinned/unknown identities serve less 0 [A] — never another
+            // board's VRAM size. The V/H/A arms above are untouched status
+            // quo; no VRAM size is ever invented.
             let vram_kb: u32 = match identity.map(|id| id.arch_family) {
                 Some(crate::gpu::chip_arch::ArchFamily::Ada) => 24 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Hopper) => 80 * 1024 * 1024,
                 Some(crate::gpu::chip_arch::ArchFamily::Volta) => 32 * 1024 * 1024,
-                _ => capabilities::GB202_RAM_KIB,
+                _ => identity_statics_for(identity).fb_info_ram_kib,
             };
             for i in 0..FB_CACHE_COUNT {
                 let off = FB_CACHE_OFF + i * 8;
@@ -3399,6 +3408,111 @@ mod tests {
         // Present-but-unpinned pair and other unpinned chips: 0/0/0 [A].
         assert_eq!(serve(Some(board(0x1b3, Some(0x9999)))), (0, 0, 0));
         assert_eq!(serve(Some(board(0x1b7, None))), (0, 0, 0));
+    }
+
+    /// Preflight selfcheck finding F-2
+    /// (`target/agent-notes/preflight-selfcheck.md` §5): the UMDRIVERPRIVATE
+    /// FB_INFO cache (`NV2080_CTRL_FB_INFO[69]` at +0x11AB) must serve the
+    /// per-board row of the shared identity-statics table on its catch-all
+    /// arm — not the GB202 VRAM figure for every non-V/H/A identity.
+    /// GB202/`None` stay byte-identical [O] (full 69-entry guard against
+    /// `capabilities::fb_entry` with `GB202_RAM_KIB`); the pinned GB203
+    /// boards serve their [E-pub] 16 GiB; unpinned identities serve less
+    /// 0 [A] — never another board's VRAM size. The V/H/A arms are
+    /// untouched status quo (regression-guarded here).
+    #[test]
+    fn umdriverprivate_fb_cache_serves_the_per_board_row() {
+        let board = |chip_id: u32, dev: Option<u16>, family: ArchFamily| ProbedIdentity {
+            boot0: 0,
+            boot42: (chip_id << 20) | (0xa << 16) | (0x1 << 12),
+            boot_id: BootId::decode(0, (chip_id << 20) | (0xa << 16) | (0x1 << 12)),
+            arch_family: family,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: dev,
+            pci_subsystem_id: dev.map(|_| 0x10b0),
+        };
+        const FB_CACHE_OFF: usize = 0x11ab;
+        const FB_CACHE_COUNT: usize = 69;
+        // (RAM_SIZE 0x07, TOTAL_RAM_SIZE 0x08, HEAP_SIZE 0x09) values,
+        // located by scanning the cache slots for their indices.
+        let fb_row = |out: &[u8]| {
+            let mut ram = None;
+            let mut total = None;
+            let mut heap = None;
+            for i in 0..FB_CACHE_COUNT {
+                let off = FB_CACHE_OFF + i * 8;
+                let idx = u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+                let val = u32::from_le_bytes(out[off + 4..off + 8].try_into().unwrap());
+                assert_eq!(idx, i as u32, "cache slot {i} must carry its index");
+                match idx {
+                    0x07 => ram = Some(val),
+                    0x08 => total = Some(val),
+                    0x09 => heap = Some(val),
+                    _ => {}
+                }
+            }
+            (ram.unwrap(), total.unwrap(), heap.unwrap())
+        };
+        let serve = |id: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(id, 1, 0x0100, &mut out).unwrap();
+            let row = fb_row(&out);
+            (out, row)
+        };
+
+        // GB202 / None: byte-identical [O] — all 69 entries match the
+        // verified `capabilities::fb_entry` table at GB202_RAM_KIB.
+        for id in [
+            None,
+            Some(board(0x1b2, None, ArchFamily::Blackwell2)),
+            Some(board(0x1b2, Some(0x2b85), ArchFamily::Blackwell2)),
+        ] {
+            let (out, (ram, total, heap)) = serve(id);
+            assert_eq!((ram, total), (0x01fd_7c00, 0x01fd_7c00));
+            assert_eq!(heap, 0x01fd_7c00u32.saturating_sub(0x20c40));
+            for i in 0..FB_CACHE_COUNT {
+                let off = FB_CACHE_OFF + i * 8;
+                assert_eq!(
+                    u32::from_le_bytes(out[off + 4..off + 8].try_into().unwrap()),
+                    capabilities::fb_entry(i as u32, capabilities::GB202_RAM_KIB),
+                    "GB202 cache entry {i:#x} must stay byte-identical [O]"
+                );
+            }
+        }
+        // Pinned GB203 boards: [E-pub] 16 GiB = 16 * 1024 * 1024 KiB
+        // (device-id-less GB203 keeps the chip-keyed 5070 Ti row).
+        for id in [
+            Some(board(0x1b3, None, ArchFamily::Blackwell2)),
+            Some(board(0x1b3, Some(0x2c05), ArchFamily::Blackwell2)), // 5070 Ti
+            Some(board(0x1b3, Some(0x2c02), ArchFamily::Blackwell2)), // 5080
+        ] {
+            let (_, (ram, total, heap)) = serve(id);
+            assert_eq!((ram, total), (16 * 1024 * 1024, 16 * 1024 * 1024));
+            assert_eq!(heap, (16 * 1024 * 1024u32).saturating_sub(0x20c40));
+        }
+        // Unpinned chip / present-but-unpinned device id: serve-less 0 [A]
+        // — never the GB202 figure.
+        for id in [
+            Some(board(0x1b7, None, ArchFamily::Blackwell2)),
+            Some(board(0x1b3, Some(0x9999), ArchFamily::Blackwell2)),
+        ] {
+            let (_, row) = serve(id);
+            assert_eq!(row, (0, 0, 0));
+        }
+        // Untouched V/H/A arms: status-quo regression guards.
+        assert_eq!(
+            serve(Some(board(0x192, None, ArchFamily::Ada))).1 .0,
+            24 * 1024 * 1024
+        );
+        assert_eq!(
+            serve(Some(board(0x180, None, ArchFamily::Hopper))).1 .0,
+            80 * 1024 * 1024
+        );
+        assert_eq!(
+            serve(Some(board(0x140, None, ArchFamily::Volta))).1 .0,
+            32 * 1024 * 1024
+        );
     }
 
     fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {

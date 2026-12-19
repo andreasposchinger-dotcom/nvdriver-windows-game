@@ -1,9 +1,13 @@
 //! Per-identity static values served to the UMD/WDDM (clock maxima, the
-//! local-memory ceiling, the CPU-side no-session clock fallbacks and the
-//! memory-bandwidth cap). Audit trail: `target/agent-notes/identity-statics.md`,
+//! local-memory ceiling, the CPU-side no-session clock fallbacks, the
+//! memory-bandwidth cap, the UMDRIVERPRIVATE FB_INFO cache RAM size
+//! [preflight F-2] and the QAI GpuVersion strings [preflight F-1]).
+//! Audit trail: `target/agent-notes/identity-statics.md`,
 //! `target/agent-notes/identity-deviceid.md` (F12) and
 //! `target/agent-notes/perf-statics.md` (register #10); register items
-//! #9/#10/#15 in `target/agent-notes/rea-backlog.md` §6.
+//! #9/#10/#15 in `target/agent-notes/rea-backlog.md` §6; preflight
+//! findings F-1/F-2 in `target/agent-notes/preflight-selfcheck.md` §5
+//! (fixed in `target/agent-notes/preflight-fixes.md`).
 //!
 //! Keyed by the SAME probed-identity mechanism as [`super::capabilities`]
 //! (`ProbedIdentity`, probed once in `GpuAdapter::start_with_pci` and stored
@@ -128,6 +132,28 @@ pub struct IdentityStatics {
     /// `DXGK_ADAPTER_PERFDATACAPS.MaxMemoryBandwidth` (bytes/second).
     /// `0` = serve-less [A] for unpinned identities.
     pub max_mem_bandwidth_bps: u64,
+    /// UMDRIVERPRIVATE FB_INFO cache (`NV2080_CTRL_FB_INFO[69]`) RAM_SIZE /
+    /// TOTAL_RAM_SIZE entries `0x07`/`0x08` (KiB) — preflight selfcheck
+    /// finding F-2. This is the OBSERVED stock FB_INFO figure, deliberately
+    /// distinct from [`fb_ceiling_bytes`](Self::fb_ceiling_bytes) (a
+    /// public-spec segment cap): GB202 serves the live-verified
+    /// `0x01fd_7c00` KiB [O], not the 32 GiB spec ceiling. `0` = serve-less
+    /// [A] for unpinned identities — an unknown board is never served
+    /// another board's VRAM size.
+    pub fb_info_ram_kib: u32,
+    /// `DXGK_GPUVERSION.GpuArchitecture` source bytes (ASCII; the QAI arm
+    /// widens them to UTF-16LE) — preflight selfcheck finding F-1. GB202
+    /// keeps the verified stock string [O]; pinned non-GB202 classes serve
+    /// a family-only name that claims no specific chip [A]; unpinned
+    /// classes serve less (empty) [A]. Never an invented per-chip string.
+    pub gpu_architecture: &'static [u8],
+    /// `DXGK_GPUVERSION.BiosVersion` source bytes (ASCII, widened to
+    /// UTF-16LE by the QAI arm) — preflight selfcheck finding F-1. GB202
+    /// keeps the verified stock VBIOS string [O]; every other class serves
+    /// less (empty) [A]: no non-GB202 VBIOS string is pinned in any allowed
+    /// source, and composing one would be invention. Closing evidence:
+    /// stock QAI GpuVersion capture per board.
+    pub bios_version: &'static [u8],
 }
 
 /// The static-value table. GB202 keeps its current verified values `[O]`
@@ -170,6 +196,16 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // previous hardcoded `1_792_000_000_000` at dxgk.rs
             // AdapterPerfDataCaps.
             max_mem_bandwidth_bps: 1_792_000_000_000,
+            // [O] Observed stock 621.01 GB202 FB_INFO RAM_SIZE (KiB) —
+            // byte-identical to `capabilities::GB202_RAM_KIB` (preflight
+            // F-2 regression guard). NOT the 32 GiB spec ceiling above:
+            // the UMD FB cache carries the observed figure.
+            fb_info_ram_kib: super::capabilities::GB202_RAM_KIB,
+            // [O] Verified stock 621.01 GB202 QAI GpuVersion strings
+            // (preflight F-1 regression guard — byte-identical to the
+            // previous unconditional arm at dxgk.rs GpuVersion).
+            gpu_architecture: b"Blackwell (GB202)",
+            bios_version: b"98.02.2E.00.01",
         },
         StaticIdentityClass::Gb203 => IdentityStatics {
             // NVIDIA public spec: RTX 5070 Ti boost clock 2.45 GHz [E-pub]
@@ -207,6 +243,18 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // [E-pub] = 28 Gbps GDDR7 x 256-bit / 8 (cross-validated:
             // rate x width / 8 reproduces the published figure).
             max_mem_bandwidth_bps: 896_000_000_000,
+            // [E-pub] NVIDIA public spec: RTX 5070 Ti = 16 GB GDDR7
+            // (16 * 1024 * 1024 KiB) — preflight F-2. Matches the pinned
+            // `chip_specs` vram_mb the RM-control FB_INFO path serves, so
+            // the two advertisement paths agree for this board.
+            fb_info_ram_kib: 16 * 1024 * 1024,
+            // [A] Family-only architecture name (preflight F-1): the
+            // probed arch family is Blackwell, but no GB203-specific
+            // arch/VBIOS string is pinned in any allowed source — serving
+            // "Blackwell" claims the probed family and nothing more; an
+            // empty VBIOS string claims no unverified firmware.
+            gpu_architecture: b"Blackwell",
+            bios_version: b"",
         },
         StaticIdentityClass::Gb203_5080 => IdentityStatics {
             // NVIDIA public spec: RTX 5080 reference boost clock 2.62 GHz
@@ -243,6 +291,14 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // sources this session; cross-validated by the rate x width / 8
             // derivation).
             max_mem_bandwidth_bps: 960_000_000_000,
+            // [E-pub] NVIDIA public spec: RTX 5080 = 16 GB GDDR7
+            // (16 * 1024 * 1024 KiB) — preflight F-2.
+            fb_info_ram_kib: 16 * 1024 * 1024,
+            // [A] Family-only architecture name + serve-less VBIOS
+            // (preflight F-1) — same conservative choice as the 5070 Ti
+            // row; no GB203-specific string is pinned anywhere.
+            gpu_architecture: b"Blackwell",
+            bios_version: b"",
         },
         StaticIdentityClass::Unpinned => IdentityStatics {
             // [A] Conservative: claim no unverified clock maximum (0 =
@@ -261,6 +317,15 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             },
             // [A] Serve-less: claim no unverified bandwidth.
             max_mem_bandwidth_bps: 0,
+            // [A] Serve-less: an unpinned identity claims no VRAM size —
+            // never a pinned board's figure (preflight F-2). `0` KiB is
+            // the FB-cache analog of the serve-less clock/bandwidth rows.
+            fb_info_ram_kib: 0,
+            // [A] Serve-less: claim no unverified architecture name or
+            // VBIOS string (preflight F-1) — an unknown identity is told
+            // nothing rather than another board's identity.
+            gpu_architecture: b"",
+            bios_version: b"",
         },
     }
 }
@@ -632,5 +697,110 @@ mod tests {
             .max_mem_bandwidth_bps,
             0
         );
+    }
+
+    /// Preflight F-2 (UMDRIVERPRIVATE FB_INFO cache) + F-1 (QAI GpuVersion
+    /// strings): the new table rows are per-board, GB202/`None` stay
+    /// byte-identical [O], pinned GB203 boards serve their [E-pub] 16 GiB
+    /// and the family-only arch name, and unpinned identities stay
+    /// serve-less [A] — no unknown board is ever served a pinned board's
+    /// VRAM size or identity strings.
+    #[test]
+    fn fb_info_ram_and_gpu_version_rows_are_per_board() {
+        // F-2: FB_INFO cache RAM_SIZE/TOTAL_RAM_SIZE (KiB).
+        let gb202 = identity_statics_for(Some(gb202()));
+        assert_eq!(gb202.fb_info_ram_kib, 0x01fd_7c00);
+        // Byte-identical to the verified constant the GB202-gated paths use.
+        assert_eq!(
+            gb202.fb_info_ram_kib,
+            super::super::capabilities::GB202_RAM_KIB
+        );
+        // None (offline default-5090 convention) and the pinned 5090 board
+        // serve the identical row.
+        assert_eq!(identity_statics_for(None).fb_info_ram_kib, 0x01fd_7c00);
+        assert_eq!(
+            identity_statics_for(Some(gb202_5090())).fb_info_ram_kib,
+            0x01fd_7c00
+        );
+        // [E-pub] pinned GB203 boards: 16 GiB = 16 * 1024 * 1024 KiB.
+        assert_eq!(
+            identity_statics_for(Some(gb203())).fb_info_ram_kib,
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            identity_statics_for(Some(gb203_5070ti())).fb_info_ram_kib,
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            identity_statics_for(Some(gb203_5080())).fb_info_ram_kib,
+            16 * 1024 * 1024
+        );
+        // [A] Unpinned chip and present-but-unpinned device id: serve-less.
+        assert_eq!(
+            identity_statics_for(Some(identity(
+                0x1b7,
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            )))
+            .fb_info_ram_kib,
+            0
+        );
+        assert_eq!(
+            identity_statics_for(Some(board(
+                0x1b3,
+                Some(0x9999),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            )))
+            .fb_info_ram_kib,
+            0
+        );
+
+        // F-1: QAI GpuVersion strings.
+        assert_eq!(gb202.gpu_architecture, b"Blackwell (GB202)");
+        assert_eq!(gb202.bios_version, b"98.02.2E.00.01");
+        assert_eq!(
+            identity_statics_for(None).gpu_architecture,
+            b"Blackwell (GB202)"
+        );
+        assert_eq!(identity_statics_for(None).bios_version, b"98.02.2E.00.01");
+        assert_eq!(
+            identity_statics_for(Some(gb202_5090())).gpu_architecture,
+            b"Blackwell (GB202)"
+        );
+        // Pinned GB203 boards: family-only name, serve-less VBIOS [A].
+        for id in [gb203(), gb203_5070ti(), gb203_5080()] {
+            let s = identity_statics_for(Some(id));
+            assert_eq!(s.gpu_architecture, b"Blackwell");
+            assert_eq!(s.bios_version, b"");
+        }
+        // Unpinned: serve-less both [A].
+        for id in [
+            identity(0x1b7, ArchFamily::Blackwell2, GspAbiVersion::R620),
+            board(
+                0x1b3,
+                Some(0x9999),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620,
+            ),
+        ] {
+            let s = identity_statics_for(Some(id));
+            assert_eq!(s.gpu_architecture, b"");
+            assert_eq!(s.bios_version, b"");
+        }
+        // Honesty invariant: no non-GB202 class ever claims GB202.
+        for class in [
+            StaticIdentityClass::Gb203,
+            StaticIdentityClass::Gb203_5080,
+            StaticIdentityClass::Unpinned,
+        ] {
+            let s = identity_statics_info(class);
+            for bytes in [s.gpu_architecture, s.bios_version] {
+                assert!(
+                    !bytes.windows(b"GB202".len()).any(|w| w == b"GB202"),
+                    "class {class:?} serves a GB202-claiming string"
+                );
+            }
+        }
     }
 }

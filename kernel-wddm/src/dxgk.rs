@@ -2335,6 +2335,53 @@ unsafe fn start_gsp(
     Ok(())
 }
 
+/// Preflight selfcheck finding F-3 (stage-1 incident class, defense-in-depth):
+/// NTSTATUS-level guard for every `DxgkDdiStartDevice` clean-fail exit that
+/// returns a carried status. WDK contract (`DxgkDdiStartDevice`,
+/// dispmprt.h): STATUS_SUCCESS means the adapter started; a failure return
+/// must be an error NTSTATUS from Ntstatus.h — dxgkrnl then fails the
+/// device start (Code 10) instead of proceeding to VidMm/paging setup on a
+/// half-initialized adapter (the 2026-12-18 stage-1 shape). Any success or
+/// otherwise non-failure status is substituted with STATUS_UNSUCCESSFUL —
+/// the same deliberate failure `start_gsp` and the boot_probe-None exit
+/// already return on this function's clean-fail paths, and the same
+/// catch-all `NtStatus::from_nv_status` uses for every unmapped error
+/// status. Fixed-constant exits (INVALID_PARAMETER / INSUFFICIENT_RESOURCES
+/// / UNSUCCESSFUL / NOT_SUPPORTED PgGate) already return deliberate valid
+/// failures and need no guard; the two `st < 0` resource-capture exits are
+/// structurally guarded (the return is only reachable when `st < 0`).
+const fn start_device_fail_ntstatus(status: NtStatus) -> NtStatus {
+    if status.is_success() {
+        NtStatus::UNSUCCESSFUL
+    } else {
+        status
+    }
+}
+
+/// F-3 guard at the NvStatus-carrying clean-fail exits (ProbeErr,
+/// Device::probe, DispFail): `from_nv_status(NvStatus::OK)` is SUCCESS, so
+/// the mapped status must pass the NTSTATUS-level guard before it crosses
+/// the DDI boundary.
+const fn start_device_clean_fail_status(nv: nv_win_abi::NvStatus) -> NtStatus {
+    start_device_fail_ntstatus(NtStatus::from_nv_status(nv))
+}
+
+/// Stage-1 fix (b) + preflight F-3: the DispFail clean-fail exit decision
+/// and its return status, extracted so offline tests drive the exact exit
+/// with mocked `allocate_live` outcomes. `Some(status)` = take the exit
+/// (always a valid failure NTSTATUS — a carried `NvStatus::OK` with
+/// `ready == false`, e.g. a future `allocate_live` regression, is
+/// substituted with STATUS_UNSUCCESSFUL so StartDevice can never report
+/// SUCCESS on a torn-down adapter); `None` = continue startup.
+const fn disp_alloc_clean_fail_exit(res: nv_win_abi::NvStatus, ready: bool) -> Option<NtStatus> {
+    // Raw-field comparison: the derived PartialEq on NvStatus is not const.
+    if res.0 != nv_win_abi::NvStatus::OK.0 || !ready {
+        Some(start_device_clean_fail_status(res))
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn dxgk_ddi_start_device(
     miniport_device_context: Pvoid,
     dxgk_start_info: *const DxgkStartInfo,
@@ -2401,7 +2448,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     }
     if let Err(err) = unsafe { ctx.resources.decode() } {
         unsafe { release_device_info(ctx) };
-        return err.raw();
+        // F-3: a clean-fail exit never returns a non-failure status.
+        return start_device_fail_ntstatus(err).raw();
     }
     let bar0 = ctx.resources.memory(0);
     let bar1 = ctx.resources.memory(1);
@@ -2490,7 +2538,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 );
                 release_device_info(ctx);
             }
-            return NtStatus::from_nv_status(nv_err).raw();
+            // F-3: guard the carried status — never SUCCESS on a clean fail.
+            return start_device_clean_fail_status(nv_err).raw();
         }
     };
 
@@ -2510,7 +2559,8 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         Ok(device) => device,
         Err(status) => {
             unsafe { release_device_info(ctx) };
-            return NtStatus::from_nv_status(status).raw();
+            // F-3: guard the carried status — never SUCCESS on a clean fail.
+            return start_device_clean_fail_status(status).raw();
         }
     };
     ctx.rm_server.attach_instance(instance);
@@ -2617,8 +2667,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
                 0,
                 0,
             );
-            if res != nv_win_abi::NvStatus::OK || !dc.ready {
-                disp_alloc_error = Some(res);
+            // F-3: the exit decision and its guarded return status are
+            // computed together here (pinned by offline tests) so no
+            // carried outcome — including a future OK-with-not-ready
+            // `allocate_live` regression — can return SUCCESS.
+            if let Some(exit) = disp_alloc_clean_fail_exit(res, dc.ready) {
+                disp_alloc_error = Some((res, exit));
             }
         }
         // Ensure GB202 BAR1 is in PHYSICAL VID_MEM mode (base 0) so CPU BAR1 writes
@@ -2649,7 +2703,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     // proper error NTSTATUS so dxgkrnl never proceeds to VidMm/paging setup
     // on a half-initialized adapter — the device shows Code 10 and the
     // desktop stays on the iGPU instead of bugchecking 0x10E later.
-    if let Some(nv) = disp_alloc_error {
+    if let Some((nv, status)) = disp_alloc_error {
         klog::record(
             b"DispFail",
             u64::from(nv.0),
@@ -2663,7 +2717,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         // registrations behind.
         unsafe { unwind_live_gsp_on_clean_fail(ctx) };
         unsafe { release_device_info(ctx) };
-        return NtStatus::from_nv_status(nv).raw();
+        // F-3: the guarded status computed at the carry site — a valid
+        // failure NTSTATUS by construction, never SUCCESS.
+        return status.raw();
     }
 
     // Fix (c): paging servability gate. The paging advertisement is filled
@@ -4182,11 +4238,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40)
-                for (i, &b) in b"98.02.2E.00.01".iter().enumerate() {
+                // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
+                // Preflight selfcheck finding F-1: keyed on the probed
+                // identity through the SHARED identity-statics table
+                // (`rmapi::identity_statics_for`, same (chip_id, device_id)
+                // keying as the perf arms above) — GB202/`None` keep the
+                // verified stock strings byte-identical [O]; pinned
+                // non-GB202 classes serve a family-only arch name and a
+                // serve-less VBIOS string [A]; unpinned identities serve
+                // less (empty) [A]. No non-GB202 VBIOS/arch string is
+                // invented (perf-statics: composing one would be invention).
+                let statics = nv_win_core::rmapi::identity_statics_for(ctx.adapter.identity);
+                for (i, &b) in statics.bios_version.iter().take(32).enumerate() {
                     out[i * 2] = b;
                 }
-                for (i, &b) in b"Blackwell (GB202)".iter().enumerate() {
+                for (i, &b) in statics.gpu_architecture.iter().take(32).enumerate() {
                     out[0x40 + i * 2] = b;
                 }
                 NtStatus::SUCCESS.raw()
@@ -11001,6 +11067,154 @@ mod stage1_10e_tests {
         assert!(NtStatus::NOT_SUPPORTED.raw() < 0);
     }
 
+    /// Preflight selfcheck finding F-3 (stage-1 incident class,
+    /// defense-in-depth): the StartDevice clean-fail status guard. Without
+    /// it, `from_nv_status(NvStatus::OK)` = SUCCESS would let a clean-fail
+    /// exit report a torn-down adapter as started — the exact 2026-12-18
+    /// incident shape. Pin: across the entire carried-NvStatus space the
+    /// guard never yields SUCCESS or any non-failure NTSTATUS, and the
+    /// substitution choice is the deliberate STATUS_UNSUCCESSFUL (WDK
+    /// DxgkDdiStartDevice contract: failure returns are Ntstatus.h error
+    /// codes; same choice as start_gsp / the boot_probe-None exit / the
+    /// from_nv_status catch-all).
+    #[test]
+    fn start_device_clean_fail_guard_never_returns_success() {
+        use nv_win_core::gpu::display::channels::NV_ERR_GENERIC;
+        // The hazard itself: OK maps to SUCCESS without the guard.
+        assert_eq!(
+            NtStatus::from_nv_status(nv_win_abi::NvStatus::OK),
+            NtStatus::SUCCESS
+        );
+        assert_eq!(
+            start_device_clean_fail_status(nv_win_abi::NvStatus::OK),
+            NtStatus::UNSUCCESSFUL
+        );
+        // Every NvStatus value any clean-fail exit can carry — all named
+        // variants plus the observed 0xffff and arbitrary raw values —
+        // must map to a valid failure NTSTATUS (raw < 0).
+        for raw in [
+            0u32,       // OK (the F-3 hazard)
+            0x1a,       // INSUFFICIENT_RESOURCES
+            0x1f,       // INVALID_ARGUMENT
+            0x22,       // INVALID_CLASS
+            0x23,       // INVALID_CLIENT
+            0x25,       // INVALID_DATA
+            0x2f,       // INVALID_LOCK_STATE
+            0x33,       // INVALID_OBJECT_HANDLE
+            0x57,       // OBJECT_NOT_FOUND
+            0x56,       // NOT_SUPPORTED
+            0x63,       // STATE_IN_USE
+            0x65,       // TIMEOUT
+            0xffff,     // NV_ERR_GENERIC (the observed DispInit status)
+            0xdeadbeef, // arbitrary unmapped raw value
+            u32::MAX,
+        ] {
+            let st = start_device_clean_fail_status(nv_win_abi::NvStatus(raw));
+            assert!(
+                st.raw() < 0,
+                "NvStatus 0x{raw:08x} mapped to non-failure 0x{:08x}",
+                st.raw() as u32
+            );
+        }
+        // Error statuses keep their deliberate mappings (unchanged behavior).
+        assert_eq!(
+            start_device_clean_fail_status(NV_ERR_GENERIC),
+            NtStatus::UNSUCCESSFUL
+        );
+        assert_eq!(
+            start_device_clean_fail_status(nv_win_abi::NvStatus::NOT_SUPPORTED),
+            NtStatus::NOT_SUPPORTED
+        );
+        assert_eq!(
+            start_device_clean_fail_status(nv_win_abi::NvStatus::INSUFFICIENT_RESOURCES),
+            NtStatus::INSUFFICIENT_RESOURCES
+        );
+        assert_eq!(
+            start_device_clean_fail_status(nv_win_abi::NvStatus::INVALID_ARGUMENT),
+            NtStatus::INVALID_PARAMETER
+        );
+        // NTSTATUS-level guard (resources.decode Err exit): any non-failure
+        // status in, STATUS_UNSUCCESSFUL out; failures pass through.
+        assert_eq!(
+            start_device_fail_ntstatus(NtStatus::SUCCESS),
+            NtStatus::UNSUCCESSFUL
+        );
+        assert_eq!(
+            start_device_fail_ntstatus(NtStatus::PENDING),
+            NtStatus::UNSUCCESSFUL
+        );
+        assert_eq!(
+            start_device_fail_ntstatus(NtStatus::NOT_SUPPORTED),
+            NtStatus::NOT_SUPPORTED
+        );
+        assert_eq!(
+            start_device_fail_ntstatus(NtStatus::INSUFFICIENT_RESOURCES),
+            NtStatus::INSUFFICIENT_RESOURCES
+        );
+    }
+
+    /// F-3 exit-path pin with mocked failures: drive the exact DispFail
+    /// clean-fail exit decision (`disp_alloc_clean_fail_exit`, the function
+    /// `dxgk_ddi_start_device` uses at the carry site) across the full
+    /// `allocate_live` outcome space. Every outcome that takes the exit
+    /// must return a valid failure NTSTATUS — including the
+    /// `res == OK && !ready` regression shape that would recreate the
+    /// stage-1 SUCCESS-on-half-initialized-adapter incident.
+    #[test]
+    fn disp_fail_exit_never_returns_success_for_any_mocked_outcome() {
+        use nv_win_core::gpu::display::channels::NV_ERR_GENERIC;
+        let outcomes = [
+            nv_win_abi::NvStatus::OK,
+            NV_ERR_GENERIC,
+            nv_win_abi::NvStatus::INSUFFICIENT_RESOURCES,
+            nv_win_abi::NvStatus::NOT_SUPPORTED,
+            nv_win_abi::NvStatus::INVALID_ARGUMENT,
+            nv_win_abi::NvStatus::TIMEOUT,
+            nv_win_abi::NvStatus(0xdeadbeef),
+        ];
+        for res in outcomes {
+            for ready in [false, true] {
+                match disp_alloc_clean_fail_exit(res, ready) {
+                    Some(st) => assert!(
+                        st.raw() < 0,
+                        "DispFail exit with res=0x{:08x} ready={ready} returned \
+                         non-failure 0x{:08x}",
+                        res.0,
+                        st.raw() as u32
+                    ),
+                    None => assert!(
+                        res == nv_win_abi::NvStatus::OK && ready,
+                        "exit skipped for res=0x{:08x} ready={ready}",
+                        res.0
+                    ),
+                }
+            }
+        }
+        // The exact F-3 hazard shape: OK carried with ready == false (a
+        // future allocate_live regression) fails with a deliberate error.
+        assert_eq!(
+            disp_alloc_clean_fail_exit(nv_win_abi::NvStatus::OK, false),
+            Some(NtStatus::UNSUCCESSFUL)
+        );
+        // Today's verified invariant (allocate_live returns OK only when
+        // ready, disp_channel.rs:420/596): OK + ready continues startup.
+        assert_eq!(
+            disp_alloc_clean_fail_exit(nv_win_abi::NvStatus::OK, true),
+            None
+        );
+        // The observed stage-1 shape (DispInit 0xffff after the DispAlEr
+        // 0x36 rejection) keeps its deliberate UNSUCCESSFUL mapping, and
+        // NOT_SUPPORTED keeps its own status.
+        assert_eq!(
+            disp_alloc_clean_fail_exit(NV_ERR_GENERIC, false),
+            Some(NtStatus::UNSUCCESSFUL)
+        );
+        assert_eq!(
+            disp_alloc_clean_fail_exit(nv_win_abi::NvStatus::NOT_SUPPORTED, false),
+            Some(NtStatus::NOT_SUPPORTED)
+        );
+    }
+
     /// Stage-1 honesty item: QAITYPE 47 (`DXGKQAITYPE_64BITONLYCAPS`) was
     /// refused via the generic `_ => NOT_SUPPORTED` fallthrough (stage-1 klog
     /// `QaiErr a=0x2f c=0xc00000bb`). It now has a named, documented arm with
@@ -11863,5 +12077,84 @@ mod identity_statics_qai_tests {
         }
         ctx.adapter.identity = None;
         crate::live_telemetry::reset_for_tests();
+    }
+
+    /// Preflight selfcheck finding F-1: the GpuVersion QAI arm must serve
+    /// the per-identity strings from the shared identity-statics table —
+    /// GB202/`None` byte-identical to the previous unconditional arm [O],
+    /// pinned GB203 boards the family-only "Blackwell" name with a
+    /// serve-less VBIOS string [A], unpinned identities serve-less
+    /// (empty) [A]. No non-GB202 identity is ever told it is a GB202, and
+    /// no non-GB202 VBIOS/arch string is invented.
+    #[test]
+    fn gpu_version_strings_follow_the_probed_identity() {
+        let _g = lock();
+        let gb202 = identity(0x1b2000a1, 0x1b2a1000);
+        let gb203 = identity(0x1b3000a1, 0x1b3a1000);
+        let gb207 = identity(0x1b7000a1, 0x1b7a1000);
+        let gb202_5090 = board(0x1b2000a1, 0x1b2a1000, 0x2b85);
+        let gb203_5070ti = board(0x1b3000a1, 0x1b3a1000, 0x2c05);
+        let gb203_5080 = board(0x1b3000a1, 0x1b3a1000, 0x2c02);
+        let gb203_unknown_dev = board(0x1b3000a1, 0x1b3a1000, 0x9999);
+
+        // Decode a zero-terminated UTF-16LE string from the reply.
+        let read_wstr = |buf: &[u8], off: usize| -> std::string::String {
+            let mut s = std::string::String::new();
+            for i in 0..32 {
+                let c = u16::from_le_bytes([buf[off + i * 2], buf[off + i * 2 + 1]]);
+                if c == 0 {
+                    break;
+                }
+                s.push(char::from_u32(u32::from(c)).unwrap());
+            }
+            s
+        };
+
+        let mut ctx = test_ctx();
+        // (identity, expected BiosVersion, expected GpuArchitecture, is_gb202_class)
+        let cases: [(Option<ProbedIdentity>, &str, &str, bool); 8] = [
+            // None = offline default-5090 convention: unchanged [O].
+            (None, "98.02.2E.00.01", "Blackwell (GB202)", true),
+            // GB202 regression guards: byte-identical to the old arm [O].
+            (Some(gb202), "98.02.2E.00.01", "Blackwell (GB202)", true),
+            (
+                Some(gb202_5090),
+                "98.02.2E.00.01",
+                "Blackwell (GB202)",
+                true,
+            ),
+            // Pinned GB203 boards: family-only name, serve-less VBIOS [A].
+            (Some(gb203), "", "Blackwell", false),
+            (Some(gb203_5070ti), "", "Blackwell", false),
+            (Some(gb203_5080), "", "Blackwell", false),
+            // Unpinned chip / present-but-unpinned device id: serve-less [A].
+            (Some(gb207), "", "", false),
+            (Some(gb203_unknown_dev), "", "", false),
+        ];
+        for (id, expected_bios, expected_arch, is_gb202) in cases {
+            ctx.adapter.identity = id;
+            let mut out = [0x55u8; 0x80];
+            assert_eq!(
+                query(&mut ctx, QueryAdapterInfoType::GpuVersion, &mut out),
+                NtStatus::SUCCESS.raw(),
+                "GpuVersion status for {id:?}"
+            );
+            let bios = read_wstr(&out, 0x00);
+            let arch = read_wstr(&out, 0x40);
+            assert_eq!(bios, expected_bios, "BiosVersion for {id:?}");
+            assert_eq!(arch, expected_arch, "GpuArchitecture for {id:?}");
+            // Honesty invariant: a non-GB202 identity is never told GB202.
+            if !is_gb202 {
+                assert!(
+                    !bios.contains("GB202"),
+                    "BiosVersion claims GB202 for {id:?}"
+                );
+                assert!(
+                    !arch.contains("GB202"),
+                    "GpuArchitecture claims GB202 for {id:?}"
+                );
+            }
+        }
+        ctx.adapter.identity = None;
     }
 }
