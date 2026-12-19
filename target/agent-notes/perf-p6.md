@@ -361,7 +361,7 @@ Commit: `3a92424` — `wddm: P6.3 gate submit-path diagnostic klog records + pag
 
 ## Factor 4 — `state_lock` out of the fast submit path (roadmap §P6.1): BLOCKED-NEEDS-LIVE (documented, not attempted)
 
-Commit: `PENDING` — `docs: P6.4 state_lock submit-path analysis — refactor blocked-needs-live, evidence plan`
+Commit: `80a8be0` — `docs: P6.4 state_lock submit-path analysis — refactor blocked-needs-live, evidence plan`
 
 Mission rule applied: *"attempt it ONLY if you can prove safety with the
 existing test suite + new race-oriented sim tests … otherwise document
@@ -446,3 +446,23 @@ locking: persistent mapping cache (factor 1), feature-gated doorbell
 coalescing (factor 2), sampled diagnostic logs + gated paging summary
 (factor 3). `state_lock_wait_ns` remains the measurement instrument for
 a future evidence-based attempt.
+
+---
+
+## Factor 5 — perf/backlog.md refresh (additive, history kept)
+
+Commit: `PENDING` — `docs: perf/backlog.md status update — landed items + P6 session results (additive)`
+
+- Added a "Status update 2026-12-19" section at the top: landed-items
+  table (P0.1 `c4a944b`, P1a `9f3d7e2`, P2 `c5c9bfa`/`c10e291`/`e6bd940`,
+  P7.1 `46d8ee2`, A4 `7094e29`, F-1 `b6fd44c`, O-1 `4391f2d`,
+  disp-alloc `f81e6f7` — all SHAs verified against git log) plus the four
+  P6 factor commits, and a family-status table.
+- All five original families kept **verbatim** below, each with an added
+  `**Status 2026-12-19:**` marker (F1 open, F2 landed via P1a, F3 landed
+  offline via P6.1, F4 open, F5 partial). No history deleted.
+- Verified while updating: the artificial 100 µs dispatch delay cited in
+  family 2 no longer exists in the poller code (P1a landed); family 3's
+  "GPFIFO page map per submit" phrasing was corrected in the status
+  marker (the real per-submit maps are page-table + pushbuffer source
+  pages; GPFIFO/USERD/sem are permanent `DmaAllocation` CPU VAs).
