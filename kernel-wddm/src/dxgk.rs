@@ -33,6 +33,13 @@ pub(crate) fn clock_perf_set_enabled() -> bool {
     driver_settings::clock_perf_set_enabled()
 }
 
+/// Crate-visible view of the live power telemetry query gate
+/// (`EnableLivePowerTelemetry`, default OFF). Only the PMGR power monitor/policy
+/// queries consult it; clock/pstate/temp queries ignore it.
+pub(crate) fn live_power_telemetry_enabled() -> bool {
+    driver_settings::live_power_telemetry_enabled()
+}
+
 static LIVE_ADAPTER_COUNT: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct GspLockGuard<'a> {

@@ -211,6 +211,17 @@ pub const IOMMU: [&str; 3] = [
 /// this is a deliberate safety gate for the GSP-RM clock-control feature.
 pub const CLOCK_PERF_CONTROL: &str = "EnableClockPerfControl";
 
+/// NV-Windows extension gate for the read-only power telemetry queries
+/// (`EnableLivePowerTelemetry`, DWORD, default 0 = OFF): the PMGR power monitor
+/// (`0x2080_a612`/`0x2080_a613`) and power-policy limit (`0x2080_a618`/`0x2080_a61f`)
+/// polls whose reply layouts are pinned only by the Linux `nvdriver` reference
+/// (live 580.x derivation) and are NOT yet live-verified on the Windows R620
+/// target [A]. Clock/pstate/temperature queries never consult this gate; there
+/// is no stock 621.01 counterpart row — a deliberate safety gate so the benchmark
+/// harness opts in explicitly (and the first opted-in live window doubles as the
+/// R620 layout verification capture).
+pub const LIVE_POWER_TELEMETRY: &str = "EnableLivePowerTelemetry";
+
 /// Projection of the 1461E3110 global table used by the miniport.
 /// The model and isolation defaults depend on the provider and OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +233,9 @@ pub struct Startup {
     pub vpr: u8,
     /// Clock/perf SET gate (low byte; default 0 = OFF). Queries are always on.
     pub clock_perf: u8,
+    /// Live power telemetry query gate (low byte; default 0 = OFF). See
+    /// [`LIVE_POWER_TELEMETRY`]; clock/pstate/temp queries ignore it.
+    pub live_power_telemetry: u8,
 }
 
 impl Startup {
@@ -232,6 +246,7 @@ impl Startup {
         let (preemption, isolation) = read_preemption(major, build, read, || IOMMU.map(read)); // 53..55
         let vpr = read(VPR_PAGING_CONTEXT).unwrap_or(0) as u8; // 91
         let clock_perf = read(CLOCK_PERF_CONTROL).unwrap_or(0) as u8; // extension row
+        let live_power_telemetry = read(LIVE_POWER_TELEMETRY).unwrap_or(0) as u8; // extension row
         Self {
             emulator,
             model,
@@ -239,6 +254,7 @@ impl Startup {
             preemption,
             vpr,
             clock_perf,
+            live_power_telemetry,
         }
     }
 }
@@ -364,12 +380,13 @@ mod tests {
         }
         let absent = Absent(Cell::new(0));
         let startup = Startup::read(&absent, 10, 26300);
-        assert_eq!(absent.0.get(), 26);
+        assert_eq!(absent.0.get(), 28);
         assert_eq!(startup.emulator, 0);
         assert_eq!(startup.model, None);
         assert_eq!(startup.isolation, [None; 3]);
         assert_eq!(startup.vpr, 0);
         assert_eq!(startup.clock_perf, 0);
+        assert_eq!(startup.live_power_telemetry, 0);
         assert!(startup.preemption.mid_buffer() && startup.preemption.cuda());
         assert_eq!(startup.preemption, preemption_settings(&absent, 10, 26300));
     }
