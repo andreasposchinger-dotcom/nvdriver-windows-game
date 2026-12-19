@@ -19,7 +19,7 @@ order step 5; perf-backlog `perf/backlog.md` families 3/5 (tier-2).
 
 ## Factor 1 — Persistent VA→PA mapping cache (roadmap §P6.2, backlog family 3)
 
-Commit: `<sha1>` — `wddm: P6.1 persistent PA→kernel-VA mapping cache for the submit page walk + staging`
+Commit: `f4644fc` — `wddm: P6.1 persistent PA→kernel-VA mapping cache for the submit page walk + staging`
 
 ### What the hot path actually does (REA, never guessed)
 
@@ -158,4 +158,130 @@ plus map/unmap call counters. No pre-existing test behavior changes.
   that caches walk *results* and needs `pt_dirty`-style invalidation on
   every PTE update — a separate, riskier factor; not attempted here.
 - `install_private_root` (SetRootPageTable write path) left transient.
+- No live measurement, no driver load, no device open.
+
+---
+
+## Factor 2 — Doorbell batching / submission coalescing (roadmap §P6.4)
+
+Commit: `<sha2>` — `wddm+nvidia: P6.2 doorbell batching planner + flush state machine (feature-gated, default OFF)`
+
+### REA: where the doorbells are
+
+Primary-channel doorbell writes (`bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 /*0x00BB_0090*/, ch.work_submit_token)`) exist at five sites in `hw_exec.rs`; only two are per-submit hot-path sites on the batched path:
+
+| Site | Function | Batched? |
+|---|---|---|
+| `submit_d3d_async` primary block | virtual D3D submit (deferred worker) | **yes** |
+| `submit_async_ex` primary section | legacy submits + `submit_d3d_async` else-branch | **yes** (only ever armed around `submit_d3d_async`) |
+| `submit_and_wait` | synchronous wait path | no (always rings — conservative) |
+| `ensure_channel_live` | channel init | no (cold) |
+| `ring_sibling_slice` / `publish_group_sync` | **sibling/producer** tokens (different channels) | no — batching is per-primary-channel only |
+
+The deferred worker (`service_deferred_submissions`, dxgk.rs) processes
+`d3d_q` slots one at a time; each virtual submit rang its own doorbell.
+`dxgk_ddi_submit_command_virtual` itself never issues hardware work
+directly when work exists — everything funnels through `d3d_q`.
+
+### Design (wire protocol)
+
+Pure planner in `nv-win-core` (`src/nvidia/src/scheduler/batch.rs`,
+`#![forbid(unsafe_code)]`-clean):
+
+- `BatchSlotInfo { kind, ch, lane, legacy }` + `batchable()` (virtual
+  SUBMIT only — PREEMPT slots, legacy submits, unknown kinds are hard
+  boundaries).
+- `continues_batch(cur, next)` — the single predicate used for BOTH
+  arming and flushing.
+- `batch_run_len(get, available)` — run-length metric (tests/metrics).
+
+Worker wiring (all behind `cargo feature "p6-doorbell-batching"`,
+**default OFF** — the shipped default `.sys` compiles to the original
+unconditional doorbell writes, byte-identical behavior):
+
+1. **Arm** (one-slot lookahead): immediately before `submit_d3d_async`,
+   set `ch.doorbell_suppress = 1` iff the next `d3d_q` slot continues the
+   same `(ch, lane)` batch; **disarm to 0 immediately after the call**.
+   Arm/disarm pairs sit inside the GSP-lifetime-guard section, so no
+   other submit path (legacy direct issue, `submit_and_wait`) can ever
+   observe a stale arm.
+2. **Suppress** at the two hot-path doorbell sites
+   (`HwChannel::doorbell_suppressed()`, always compiled + unit-tested):
+   armed → skip the MMIO write, set `doorbell_pending` (AtomicBool,
+   Release); disarmed → ring and clear pending. Stall/fence tracking,
+   USERD GP_PUT publish, WFI semaphore release, `submitted_fence` stores
+   all stay **per-item and unconditional** — the method stream is
+   identical to the unbatched reference by construction.
+3. **Flush**: `flush_all_doorbells` (64-channel pending scan, rings each
+   pending channel with a nonzero token) runs (a) at the top of any loop
+   iteration whose slot does not continue the previous consumed slot's
+   batch (channel switch, preemption point, legacy item, corrupt slot),
+   and (b) once after the loop (covers drain end, `Wait` breaks and
+   defer/credit-stall retention breaks — defer only occurs on the
+   primary-bound copy path, which is never armed).
+4. **Hygiene**: `destroy_channel` clears arm + pending.
+
+**Invariant (proven in sim):** a suppressed publish is always rung on its
+own channel before any different-channel slot is processed, and always
+before the worker returns. A ring covers every entry up to the current
+PUT, so even a flush that races a concurrent set loses nothing (worst
+case: one spurious extra ring; `doorbell_pending` is atomic for exactly
+this reason).
+
+### Tests (all [V])
+
+- `nv-win-core scheduler::batch` (5 tests, run in gate step 4):
+  `continues_batch` truth table; `batch_run_len` vs an independent naive
+  reference **exhaustively** over all 1296 four-slot streams x 4 starts;
+  bounds/empty; **reference-comparison sim** of the wire protocol vs the
+  unbatched reference over boundary streams (channel switch, fence
+  variation inside a batch, preemption points, legacy items, mid-run
+  failures at every position, lane switch, mixed long stream) asserting
+  identical method streams, the coverage invariant, and exact doorbell
+  counts (1 per run + 1 per failure-cut flush vs 1 per item).
+- `kernel-wddm hw_exec::p6_doorbell_batch_tests` (4 tests, run in default
+  gate builds): arm/disarm semantics of `doorbell_suppressed`;
+  `flush_doorbell` rings only when pending+token (host-mock BAR0 reads
+  back the token at `0x00BB_0090`); `flush_all_doorbells` rings each
+  pending channel once and clears token-less pendings; `destroy_channel`
+  clears batch state.
+- Feature build verified separately (not part of the 6/6 gate):
+  `cargo build --release --features p6-doorbell-batching` and
+  `cargo test ... --features p6-doorbell-batching` both green.
+
+### Overhead reasoning [A] (no live measurement performed)
+
+- Win when enabled: one doorbell MMIO write per same-channel run instead
+  of one per item [A — MMIO write cost and GPU fetch behavior not
+  measured live].
+- Cost when enabled: one extra slot-metadata read per issue (lookahead)
+  + a 64-channel pending scan per run boundary and per drain [A].
+- Cost in DEFAULT builds: zero — all wiring is `cfg(feature)`-gated out;
+  only the always-compiled helper/flush functions exist (never called).
+- **Hardware semantics are [A] and were NOT verified offline**: that a
+  single doorbell write after N USERD GP_PUT publishes fetches all N
+  entries on GB202, and that no other fetch trigger exists. This is the
+  exact reason the feature ships default OFF.
+
+### Blocked-needs-live (evidence required to enable the feature)
+
+1. AGENTS.md §2 pre-live review (independent agent, GO recorded in
+   HANDOFF.md) for the feature-enabled build.
+2. Disposable VFIO VM first: A/B doorbell counts (perf-counter IOCTL /
+   klog) and fence-completion correctness under D3D12 load; watch for
+   VIDEO_TDR_FAILURE.
+3. Bare-metal A/B on Togges/Cyberpunk: FPS + 1% lows, zero TDRs, then
+   flip the default only with user approval.
+
+### Deliberately NOT done (factor 2)
+
+- No default-ON enablement (hardware semantics unproven offline).
+- No batching of sibling/producer doorbells (different channels).
+- No batching of the legacy `submit_async` direct-issue path or
+  `submit_and_wait` (conservative; legacy items are batch boundaries).
+- No GPFIFO write-combining across items beyond doorbell coalescing
+  ("write all entries in one pass" in the mission sense): the per-item
+  staging/publication order is preserved exactly; only the doorbell
+  write is coalesced. Full write-combining would require restructuring
+  `submit_d3d_async`'s publication phase — not attempted offline.
 - No live measurement, no driver load, no device open.

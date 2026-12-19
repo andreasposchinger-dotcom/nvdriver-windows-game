@@ -19,7 +19,7 @@ use crate::nt::{
 use crate::pci::MappedBar0;
 use core::mem::size_of;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_win_abi::NvStatus;
 use nv_win_core::channels::{GpEntry, HostFormat};
 use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, USERD_GP_GET, USERD_GP_PUT};
@@ -287,6 +287,20 @@ pub struct HwChannel {
     /// observation time here (sampled completions only); `retire_submissions`
     /// consumes it to measure `notify_latency_us`.
     pub last_observed_at: AtomicU64,
+    /// P6 factor 2 (feature `p6-doorbell-batching`, default OFF): primary
+    /// doorbell suppression arm, set by the deferred worker immediately
+    /// around `submit_d3d_async` calls and always re-set before any issue,
+    /// so no stale value can be observed by another path. Accessed only
+    /// under the GSP lifetime guard (`gsp_lock`); plain integer.
+    pub doorbell_suppress: u32,
+    /// P6 factor 2: set when this channel published GPFIFO entries with
+    /// its primary doorbell suppressed; cleared by the ringing doorbell
+    /// site or by `flush_doorbell`/`flush_all_doorbells`. Atomic so the
+    /// worker's flush points (which do not hold `gsp_lock`) cannot race
+    /// the doorbell sites: a flush that misses a concurrent set is
+    /// re-caught by the next flush, and a ring always covers every entry
+    /// up to the current PUT, so no publish is ever lost.
+    pub doorbell_pending: AtomicBool,
     pub instance_dma: Option<DmaAllocation>,
     pub userd_dma: Option<DmaAllocation>,
     pub mthdbuf_dma: Option<DmaAllocation>,
@@ -483,6 +497,62 @@ impl PersistentMapCache {
     #[cfg(test)]
     pub fn contains(&self, pa: u64) -> bool {
         self.entries.iter().any(|e| e.pa == pa)
+    }
+}
+
+impl HwChannel {
+    /// P6 factor 2 — primary doorbell suppression step, called at the two
+    /// primary-channel doorbell sites (`submit_d3d_async` primary block and
+    /// `submit_async_ex` primary section) under the GSP lifetime guard.
+    /// Returns true when the doorbell write must be SKIPPED (suppression
+    /// armed by the deferred worker): the publish is recorded as pending
+    /// so a later flush rings it. Always compiled so the logic is
+    /// unit-tested in default builds; the feature flag only gates whether
+    /// the worker ever arms suppression (default builds never do, so the
+    /// doorbell sites compile to the original unconditional write).
+    #[inline]
+    pub fn doorbell_suppressed(&mut self) -> bool {
+        if self.doorbell_suppress > 0 {
+            self.doorbell_suppress -= 1;
+            self.doorbell_pending.store(true, Ordering::Release);
+            true
+        } else {
+            self.doorbell_pending.store(false, Ordering::Release);
+            false
+        }
+    }
+}
+
+impl HwExecManager {
+    /// P6 factor 2 — flush one channel's suppressed primary doorbell:
+    /// rings the doorbell iff entries were published with suppression
+    /// pending and the channel still has a submit token. Returns true
+    /// when a ring was written. Always compiled; a no-op unless the
+    /// feature-gated worker armed suppression.
+    pub fn flush_doorbell(&mut self, bar0: &mut MappedBar0, ch_idx: usize) -> bool {
+        let ch = &mut self.channels[ch_idx];
+        if !ch.doorbell_pending.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        if ch.work_submit_token == 0 {
+            return false;
+        }
+        bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+        true
+    }
+
+    /// P6 factor 2 — flush every channel's suppressed primary doorbell.
+    /// Used at deferred-worker run boundaries and loop exit so a
+    /// suppressed publish is always rung before any different-channel
+    /// slot is processed or the worker returns. Returns the ring count.
+    pub fn flush_all_doorbells(&mut self, bar0: &mut MappedBar0) -> u32 {
+        let mut rung = 0;
+        for i in 0..MAX_HW_CHANNELS {
+            if self.flush_doorbell(bar0, i) {
+                rung += 1;
+            }
+        }
+        rung
     }
 }
 
@@ -2391,12 +2461,23 @@ impl HwExecManager {
                 );
             }
             fence(Ordering::SeqCst);
-            bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
-            // P0.1: primary doorbell rung — stamp for the doorbell→complete
-            // handoff when the perf sample gate fires.
-            if crate::klog::perf::sample_gate() {
-                ch.last_doorbell_at
-                    .store(crate::klog::perf::now_ticks(), Ordering::Relaxed);
+            // P6 factor 2 (feature `p6-doorbell-batching`, default OFF):
+            // skip the primary doorbell write when the deferred worker
+            // armed suppression for a same-channel batch; the publish is
+            // recorded pending and rung by the batch's last item or a
+            // flush point. Default builds compile to the original write.
+            #[cfg(feature = "p6-doorbell-batching")]
+            let ring = !ch.doorbell_suppressed();
+            #[cfg(not(feature = "p6-doorbell-batching"))]
+            let ring = true;
+            if ring {
+                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                // P0.1: primary doorbell rung — stamp for the doorbell→complete
+                // handoff when the perf sample gate fires.
+                if crate::klog::perf::sample_gate() {
+                    ch.last_doorbell_at
+                        .store(crate::klog::perf::now_ticks(), Ordering::Relaxed);
+                }
             }
         }
 
@@ -2522,6 +2603,12 @@ impl HwExecManager {
                 // impossible because WDDM-owned PT pages and user pushbuffer
                 // pages are not tracked here.
                 unsafe { self.map_cache.invalidate_all() };
+                // P6 factor 2 hygiene: a destroyed channel must never keep a
+                // suppressed-doorbell arm or a pending flush.
+                self.channels[i].doorbell_suppress = 0;
+                self.channels[i]
+                    .doorbell_pending
+                    .store(false, Ordering::Release);
                 self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
@@ -3219,7 +3306,19 @@ impl HwExecManager {
                     );
                 }
                 fence(Ordering::SeqCst);
-                bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                // P6 factor 2 (feature `p6-doorbell-batching`, default OFF):
+                // skip the primary doorbell write when the deferred worker
+                // armed suppression for a same-channel batch; the publish is
+                // recorded pending and rung by the batch's last item or a
+                // flush point. Default builds compile to the original write.
+                // Stall/fence tracking below stays per-item and unconditional.
+                #[cfg(feature = "p6-doorbell-batching")]
+                let ring = !ch.doorbell_suppressed();
+                #[cfg(not(feature = "p6-doorbell-batching"))]
+                let ring = true;
+                if ring {
+                    bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, ch.work_submit_token);
+                }
                 if ch
                     .stall_fence
                     .compare_exchange(0, fence_id, Ordering::AcqRel, Ordering::Acquire)
@@ -3650,5 +3749,131 @@ mod p6_map_cache_tests {
         );
         cleanup(mgr);
         host::set_pa_aware(false);
+    }
+}
+
+#[cfg(test)]
+mod p6_doorbell_batch_tests {
+    //! P6 factor 2 — doorbell batching offline host-mock tests [V]
+    //! (roadmap §P6.4). Simulation only — no hardware, no VM, no driver
+    //! load (AGENTS.md §2). The suppression arm/flush logic is always
+    //! compiled so these tests run in DEFAULT builds; the feature flag
+    //! `p6-doorbell-batching` only gates whether the deferred worker ever
+    //! arms suppression (default OFF = byte-identical unbatched behavior).
+    use super::*;
+    use crate::pci::MappedBar0;
+    use nv_win_abi::wddm::PciResourceBar;
+    use nv_win_core::fifo::NV_VIRTUAL_FUNCTION_DOORBELL_BAR0;
+    use nv_win_core::gpu::MmioAccess;
+
+    /// Host-mock BAR0 large enough to cover the doorbell offset
+    /// (`0x00BB_0090`); MMIO accesses are bounds-checked in `MappedBar0`.
+    fn mock_bar0() -> MappedBar0 {
+        unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: 0x100_0000,
+            })
+        }
+        .expect("host mock BAR0 map")
+    }
+
+    #[test]
+    fn doorbell_suppressed_arm_disarm_semantics() {
+        let mut ch: HwChannel = unsafe { core::mem::zeroed() };
+        // Disarmed: rings (returns false) and clears pending.
+        ch.doorbell_pending.store(true, Ordering::Release);
+        assert!(!ch.doorbell_suppressed(), "disarmed channel must ring");
+        assert!(!ch.doorbell_pending.load(Ordering::Acquire));
+        // Armed with 2: two suppressions, each recording pending.
+        ch.doorbell_suppress = 2;
+        assert!(ch.doorbell_suppressed(), "first armed item suppresses");
+        assert!(ch.doorbell_pending.load(Ordering::Acquire));
+        assert_eq!(ch.doorbell_suppress, 1);
+        assert!(ch.doorbell_suppressed(), "second armed item suppresses");
+        assert_eq!(ch.doorbell_suppress, 0);
+        // Arm exhausted: rings and clears pending.
+        assert!(!ch.doorbell_suppressed(), "exhausted arm must ring");
+        assert!(!ch.doorbell_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn flush_doorbell_rings_only_when_pending_with_token() {
+        let mut mgr: HwExecManager = unsafe { core::mem::zeroed() };
+        let mut bar0 = mock_bar0();
+        // Nothing pending: no ring, no write.
+        assert!(!mgr.flush_doorbell(&mut bar0, 0));
+        assert_eq!(bar0.read32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0), 0);
+        // Pending but no submit token (destroyed channel): no ring.
+        mgr.channels[0]
+            .doorbell_pending
+            .store(true, Ordering::Release);
+        assert!(!mgr.flush_doorbell(&mut bar0, 0));
+        assert_eq!(
+            mgr.channels[0].doorbell_pending.load(Ordering::Acquire),
+            false,
+            "flush clears the pending flag even without a token"
+        );
+        // Pending with token: exactly one ring with the token value.
+        mgr.channels[0].work_submit_token = 0xC0FFEE;
+        mgr.channels[0]
+            .doorbell_pending
+            .store(true, Ordering::Release);
+        assert!(mgr.flush_doorbell(&mut bar0, 0));
+        assert_eq!(
+            bar0.read32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0),
+            0xC0FFEE,
+            "flush must ring the channel's submit token"
+        );
+        assert!(!mgr.channels[0].doorbell_pending.load(Ordering::Acquire));
+        // Second flush is a no-op (pending cleared).
+        assert!(!mgr.flush_doorbell(&mut bar0, 0));
+        unsafe { bar0.unmap() };
+    }
+
+    #[test]
+    fn flush_all_doorbells_rings_each_pending_channel_once() {
+        let mut mgr: HwExecManager = unsafe { core::mem::zeroed() };
+        let mut bar0 = mock_bar0();
+        mgr.channels[1].work_submit_token = 0x1111;
+        mgr.channels[1]
+            .doorbell_pending
+            .store(true, Ordering::Release);
+        mgr.channels[5].work_submit_token = 0x5555;
+        mgr.channels[5]
+            .doorbell_pending
+            .store(true, Ordering::Release);
+        // Channel 3 pending but token 0 -> cleared without a ring.
+        mgr.channels[3]
+            .doorbell_pending
+            .store(true, Ordering::Release);
+        assert_eq!(mgr.flush_all_doorbells(&mut bar0), 2);
+        assert_eq!(bar0.read32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0), 0x5555);
+        assert!(!mgr.channels[1].doorbell_pending.load(Ordering::Acquire));
+        assert!(!mgr.channels[3].doorbell_pending.load(Ordering::Acquire));
+        assert!(!mgr.channels[5].doorbell_pending.load(Ordering::Acquire));
+        // All clear now: no-op scan.
+        assert_eq!(mgr.flush_all_doorbells(&mut bar0), 0);
+        unsafe { bar0.unmap() };
+    }
+
+    #[test]
+    fn destroy_channel_clears_doorbell_batch_state() {
+        let mgr_ptr = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!mgr_ptr.is_null());
+        let m = unsafe { &mut *mgr_ptr };
+        m.channels[0].in_use = true;
+        m.channels[0].context_handle = 0x77;
+        m.channels[0].doorbell_suppress = 3;
+        m.channels[0]
+            .doorbell_pending
+            .store(true, Ordering::Release);
+        let mut bar0 = MappedBar0::unmapped();
+        unsafe { m.destroy_channel(None, &mut bar0, u64::MAX, 0x77) };
+        assert_eq!(m.channels[0].doorbell_suppress, 0);
+        assert!(!m.channels[0].doorbell_pending.load(Ordering::Acquire));
+        unsafe { crate::nt::ExFreePoolWithTag(mgr_ptr.cast(), crate::nt::NVWIN_POOL_TAG) };
     }
 }

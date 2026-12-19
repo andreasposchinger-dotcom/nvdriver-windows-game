@@ -7516,6 +7516,10 @@ fn retire_submissions(
 #[inline(never)]
 unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
     let mut any_pending = false;
+    // P6 factor 2 (feature `p6-doorbell-batching`, default OFF): previous
+    // consumed slot's batch metadata for run-boundary flush decisions.
+    #[cfg(feature = "p6-doorbell-batching")]
+    let mut p6_prev: Option<nv_win_core::scheduler::batch::BatchSlotInfo> = None;
     {
         // 141932e63..e74 shares this guard with ResetEngine. Acquire
         // before reading the consumer, release before reporting DMA.
@@ -7545,6 +7549,29 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
             }
             any_pending = true;
             let item = &ctx.d3d_q[scheduler::dispatch_slot(head)];
+            // P6 factor 2 (feature-gated): batch metadata of the head slot.
+            #[cfg(feature = "p6-doorbell-batching")]
+            let p6_info = nv_win_core::scheduler::batch::BatchSlotInfo {
+                kind: item.kind,
+                ch: item.ch,
+                lane: item.lane,
+                legacy: item.legacy,
+            };
+            #[cfg(feature = "p6-doorbell-batching")]
+            {
+                // Before any slot that does not continue the previous
+                // consumed slot's same-channel batch, ring every suppressed
+                // primary doorbell so no publish stays unrung across a
+                // channel switch, preemption point, legacy item or corrupt
+                // slot. No-op when nothing is pending.
+                if p6_prev
+                    .is_some_and(|p| !nv_win_core::scheduler::batch::continues_batch(&p, &p6_info))
+                    && !ctx.hw_exec.is_null()
+                {
+                    let hw = unsafe { &mut *ctx.hw_exec };
+                    hw.flush_all_doorbells(&mut ctx.bar0_map);
+                }
+            }
             // P0.1: consume any stamped enqueue timestamp (submit slots).
             record_dispatch_perf(item);
             let Some(i) = gp_lane(item.node_ord, item.eng_ord) else {
@@ -7552,6 +7579,10 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                 // a pinned head would block the whole adapter FIFO.
                 ctx.d3d_q_head
                     .store(head.wrapping_add(1), Ordering::Release);
+                #[cfg(feature = "p6-doorbell-batching")]
+                {
+                    p6_prev = Some(p6_info);
+                }
                 continue;
             };
             let lane = &ctx.lanes[i];
@@ -7702,7 +7733,29 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 )
                             });
                         }
-                        break 'attempt unsafe {
+                        // P6 factor 2 (feature-gated): arm primary-doorbell
+                        // suppression when the next queue slot continues this
+                        // same-channel batch (one-slot lookahead); disarm
+                        // immediately after the call so no other submit path
+                        // can ever observe a stale arm. Reached only on the
+                        // non-primary, non-legacy virtual path.
+                        #[cfg(feature = "p6-doorbell-batching")]
+                        {
+                            let tail = ctx.d3d_q_tail.load(Ordering::Acquire);
+                            let next_head = head.wrapping_add(1);
+                            let suppress = next_head != tail && {
+                                let next = &ctx.d3d_q[scheduler::dispatch_slot(next_head)];
+                                let next_info = nv_win_core::scheduler::batch::BatchSlotInfo {
+                                    kind: next.kind,
+                                    ch: next.ch,
+                                    lane: next.lane,
+                                    legacy: next.legacy,
+                                };
+                                nv_win_core::scheduler::batch::continues_batch(&p6_info, &next_info)
+                            };
+                            hw.channels[ch_idx].doorbell_suppress = u32::from(suppress);
+                        }
+                        let p6_result = unsafe {
                             hw.submit_d3d_async(
                                 &mut ctx.bar0_map,
                                 ch_idx,
@@ -7729,6 +7782,11 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
                                 },
                             )
                         };
+                        #[cfg(feature = "p6-doorbell-batching")]
+                        {
+                            hw.channels[ch_idx].doorbell_suppress = 0;
+                        }
+                        break 'attempt p6_result;
                     };
                     if defer {
                         // Credit stall after the partial prefix PUT
@@ -7755,6 +7813,18 @@ unsafe fn service_deferred_submissions(ctx: &mut WddmAdapterContext) -> bool {
             }
             ctx.d3d_q_head
                 .store(head.wrapping_add(1), Ordering::Release);
+            #[cfg(feature = "p6-doorbell-batching")]
+            {
+                p6_prev = Some(p6_info);
+            }
+        }
+        // P6 factor 2 (feature-gated): after-loop flush — every suppressed
+        // publish is rung before the worker returns (covers drain end,
+        // Wait breaks and defer/credit-stall retention breaks).
+        #[cfg(feature = "p6-doorbell-batching")]
+        if !ctx.hw_exec.is_null() {
+            let hw = unsafe { &mut *ctx.hw_exec };
+            hw.flush_all_doorbells(&mut ctx.bar0_map);
         }
     }
     // 140e405c0 uses the completed *record*. Neither an arbitrary

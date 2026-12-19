@@ -32,3 +32,11 @@ path = "present_caps.rs"
 [dependencies]
 nv-win-abi = { path = "../../src/common/abi" }
 nv-win-core = { path = "../../src/nvidia" }
+
+[features]
+# P6 factor 2 doorbell batching (roadmap section P6.4). Default OFF:
+# the shipped default .sys behavior is byte-identical to the
+# unbatched reference; enabling requires the live evidence listed
+# in target/agent-notes/perf-p6.md (factor 2) plus an AGENTS.md
+# section 2 pre-live review.
+p6-doorbell-batching = []
