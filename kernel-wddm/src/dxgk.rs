@@ -6240,6 +6240,28 @@ fn pg_hit(i: usize) -> u32 {
     PG_OBS[i].fetch_add(1, Ordering::Relaxed)
 }
 
+/// P6 factor 3: per-submit diagnostic klog records are sampled through
+/// the P0.1 perf rate-limit infrastructure (`klog::perf`): one relaxed
+/// load when the perf gate is disabled (admin IOCTL), one sampled
+/// sequence step when enabled — instead of an unconditional klog
+/// spinlock acquire + performance-counter read + ring formatting on
+/// every submit (roadmap §P6.5 "selteneres Sampling").
+#[inline]
+fn submit_log_sampled() -> bool {
+    klog::perf::sample_gate()
+}
+
+/// P6 factor 3: the paging-summary interval counter only advances while
+/// the perf gate is enabled; when disabled (admin IOCTL) the submit hot
+/// path keeps a single relaxed load — no fetch_add, no summary.
+#[inline]
+fn paging_summary_due(interval: &AtomicU32) -> bool {
+    klog::perf::enabled()
+        && interval
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(1024)
+}
+
 #[inline(never)]
 fn paging_summary() {
     static LAST: AtomicU32 = AtomicU32::new(0);
@@ -6803,13 +6825,17 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
         );
     }
     drop(owner);
-    klog::record(
-        b"Submit",
-        u64::from(fence_id),
-        u64::from(node_ord),
-        u64::from(sub_len),
-        arg.dma_buffer_virtual_address,
-    );
+    // P6 factor 3: sampled through the perf rate-limit gate instead of
+    // an unconditional klog record on every legacy submit.
+    if submit_log_sampled() {
+        klog::record(
+            b"Submit",
+            u64::from(fence_id),
+            u64::from(node_ord),
+            u64::from(sub_len),
+            arg.dma_buffer_virtual_address,
+        );
+    }
     NtStatus::SUCCESS.raw()
 }
 
@@ -6853,10 +6879,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
         }
     }
     static PG_INTERVAL: AtomicU32 = AtomicU32::new(0);
-    if PG_INTERVAL
-        .fetch_add(1, Ordering::Relaxed)
-        .is_multiple_of(1024)
-    {
+    // P6 factor 3: interval counter + summary only while the perf gate is
+    // enabled; disabled keeps a single relaxed load on the hot path.
+    if paging_summary_due(&PG_INTERVAL) {
         paging_summary();
     }
 
@@ -7026,25 +7051,32 @@ unsafe extern "system" fn dxgk_ddi_submit_command_virtual(
                     let last_pre = u32::from_le_bytes(pdata[0x270..0x274].try_into().unwrap());
                     let sub_n = u32::from_le_bytes(pdata[0x274..0x278].try_into().unwrap());
                     if first_pre != 0 || last_pre != 0 || sub_n != 0 || h18 != 0 {
-                        klog::record(
-                            b"D3dNo20",
-                            u64::from(node_ord),
-                            u64::from(fence_id),
-                            u64::from(h18),
-                            (u64::from(sub_n) << 16) | u64::from(last_pre),
-                        );
+                        // P6 factor 3: sampled diagnostic (unusual layout).
+                        if submit_log_sampled() {
+                            klog::record(
+                                b"D3dNo20",
+                                u64::from(node_ord),
+                                u64::from(fence_id),
+                                u64::from(h18),
+                                (u64::from(sub_n) << 16) | u64::from(last_pre),
+                            );
+                        }
                     }
                 }
             } else if gp_count == 0 {
                 // Unknown/D3D11/DWM NVDA layout: log and complete cleanly without slamming
                 // non-GPFIFO metadata into the GB202 host engine.
-                klog::record(
-                    b"SubOth",
-                    u64::from(ch),
-                    (u64::from(node_ord) << 32) | u64::from(fence_id),
-                    off as u64,
-                    u64::from(umd_priv_sz),
-                );
+                // P6 factor 3: sampled diagnostic (can fire per-submit for
+                // D3D11/DWM layouts [A]).
+                if submit_log_sampled() {
+                    klog::record(
+                        b"SubOth",
+                        u64::from(ch),
+                        (u64::from(node_ord) << 32) | u64::from(fence_id),
+                        off as u64,
+                        u64::from(umd_priv_sz),
+                    );
+                }
             }
         }
     }
@@ -11363,6 +11395,162 @@ mod p01_perf_counter_tests {
             read_u64(&buf, 0x90),
             1,
             "no double sample without a pending stamp"
+        );
+        free_ctx(ctx);
+    }
+}
+
+#[cfg(test)]
+mod p6_log_gating_tests {
+    //! P6 factor 3 — hot-path log gating offline tests [V] (roadmap
+    //! §P6.5). Host-mock sim only — no hardware, no VM, no driver load
+    //! (AGENTS.md §2). Serializes on `klog::perf::TEST_LOCK` because the
+    //! perf gate is thread-local in test builds and the klog ring is
+    //! global.
+    use super::*;
+    use crate::klog::perf;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        perf::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            perf::set_enabled(false);
+            perf::set_sample_every(1000);
+            perf::clear();
+        }
+    }
+
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let mut storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = storage.as_mut_ptr();
+        let mut ctx = unsafe {
+            (&raw mut (*p).dxgk_interface).write(DxgkInterface::empty());
+            (&raw mut (*p).state_lock).write(SpinLock::uninit());
+            (&raw mut (*p).bar0_map).write(MappedBar0::unmapped());
+            (&raw mut (*p).adapter).write(GpuAdapter::new_added());
+            (&raw mut (*p).rm_server).write(RmServer::new());
+            (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
+            (&raw mut (*p).wddm_state).write(WddmState::new());
+            (&raw mut (*p).display).write(DisplayEngine::new());
+            storage.assume_init()
+        };
+        unsafe {
+            ctx.state_lock.init();
+            ctx.dispatch_mutex.init();
+            ctx.paging_mutex.init();
+            ctx.paging_events.init();
+            ctx.hw_exec = HwExecManager::alloc_uninit();
+        }
+        assert!(!ctx.hw_exec.is_null());
+        ctx
+    }
+
+    fn free_ctx(mut ctx: std::boxed::Box<WddmAdapterContext>) {
+        unsafe { ExFreePoolWithTag(ctx.hw_exec.cast(), NVWIN_POOL_TAG) };
+        ctx.hw_exec = core::ptr::null_mut();
+    }
+
+    /// Counts klog lines carrying the exact tag `tag` (space-delimited).
+    fn count_tag(tag: &[u8]) -> usize {
+        let mut buf = [0u8; 4096];
+        let n = klog::read_into(&mut buf);
+        let hay = &buf[..n];
+        let mut needle = std::vec::Vec::new();
+        needle.push(b' ');
+        needle.extend_from_slice(tag);
+        needle.push(b' ');
+        hay.windows(needle.len())
+            .filter(|w| *w == needle.as_slice())
+            .count()
+    }
+
+    #[test]
+    fn submit_log_sampled_follows_perf_gate() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        // Gate disabled: never sampled (one relaxed load per call).
+        perf::set_enabled(false);
+        for _ in 0..64 {
+            assert!(!submit_log_sampled(), "disabled gate must never sample");
+        }
+        // Enabled with sample_every=1: every call sampled.
+        perf::set_enabled(true);
+        perf::set_sample_every(1);
+        perf::clear();
+        for _ in 0..8 {
+            assert!(submit_log_sampled(), "sample_every=1 must sample all");
+        }
+        // Enabled with sample_every=4: exactly one in four (sequence
+        // starts at 0 after clear, so calls 1 and 5 of 8 sample).
+        perf::set_sample_every(4);
+        perf::clear();
+        let sampled = (0..8).filter(|_| submit_log_sampled()).count();
+        assert_eq!(sampled, 2, "sample_every=4 must sample 2 of 8 calls");
+    }
+
+    #[test]
+    fn paging_summary_due_requires_perf_gate() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        let interval = AtomicU32::new(0);
+        // Disabled: never due AND the interval counter is never advanced
+        // (proves the hot path performs no fetch_add when gated off).
+        perf::set_enabled(false);
+        for _ in 0..2048 {
+            assert!(!paging_summary_due(&interval));
+        }
+        assert_eq!(
+            interval.load(Ordering::Relaxed),
+            0,
+            "disabled gate must not advance the interval counter"
+        );
+        // Enabled: due exactly at the 1024-multiples (fetch_add returns
+        // the previous value, so calls 1 and 1025 of 2048 are due).
+        perf::set_enabled(true);
+        let due = (0..2048).filter(|_| paging_summary_due(&interval)).count();
+        assert_eq!(due, 2, "enabled gate must fire every 1024 submits");
+        assert_eq!(interval.load(Ordering::Relaxed), 2048);
+    }
+
+    #[test]
+    fn legacy_submit_record_is_gated_off_when_perf_disabled() {
+        let _g = lock();
+        let _r = Reset;
+        perf::clear();
+        perf::set_enabled(false);
+        perf::set_sample_every(1);
+        klog::clear();
+        let mut ctx = test_ctx();
+        // Direct-issue path: gsp_lock free, empty queue, zero-length
+        // submit (start == end -> no GP entry) reaches the final record.
+        let mut arg: DxgkArgSubmitCommand = unsafe { core::mem::zeroed() };
+        arg.submission_fence_id = 1;
+        arg.node_ordinal = 0;
+        arg.engine_ordinal = 0;
+        let st = unsafe { dxgk_ddi_submit_command(core::ptr::from_mut(&mut *ctx).cast(), &arg) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(
+            count_tag(b"Submit"),
+            0,
+            "perf gate disabled must suppress the per-submit klog record"
+        );
+        // Same drive with the gate enabled and sample_every=1: the record
+        // must appear (sampling preserves diagnosability).
+        perf::set_enabled(true);
+        perf::clear();
+        klog::clear();
+        arg.submission_fence_id = 2;
+        let st = unsafe { dxgk_ddi_submit_command(core::ptr::from_mut(&mut *ctx).cast(), &arg) };
+        assert_eq!(st, NtStatus::SUCCESS.raw());
+        assert_eq!(
+            count_tag(b"Submit"),
+            1,
+            "perf gate enabled + sample_every=1 must emit the record"
         );
         free_ctx(ctx);
     }

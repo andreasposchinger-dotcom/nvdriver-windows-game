@@ -164,7 +164,7 @@ plus map/unmap call counters. No pre-existing test behavior changes.
 
 ## Factor 2 — Doorbell batching / submission coalescing (roadmap §P6.4)
 
-Commit: `<sha2>` — `wddm+nvidia: P6.2 doorbell batching planner + flush state machine (feature-gated, default OFF)`
+Commit: `b3db9a4` — `wddm+nvidia: P6.2 doorbell batching planner + flush state machine (feature-gated, default OFF)`
 
 ### REA: where the doorbells are
 
@@ -284,4 +284,75 @@ this reason).
   staging/publication order is preserved exactly; only the doorbell
   write is coalesced. Full write-combining would require restructuring
   `submit_d3d_async`'s publication phase — not attempted offline.
+- No live measurement, no driver load, no device open.
+
+---
+
+## Factor 3 — Debug/summary logs off the submit hot path (roadmap §P6.5)
+
+Commit: `PENDING` — `wddm: P6.3 gate submit-path diagnostic klog records + paging summary behind the klog::perf rate-limit gate`
+
+### Sites found (REA of both submit DDIs + deferred worker)
+
+| Site | Fires | Action |
+|---|---|---|
+| `dxgk_ddi_submit_command` final `klog::record(b"Submit", ...)` (dxgk.rs) | **every legacy submit, unconditionally** (spinlock acquire + `KeQueryPerformanceCounter` + ~90 B ring formatting) | **gated behind `submit_log_sampled()`** (= `klog::perf::sample_gate()`) |
+| `PG_INTERVAL.fetch_add` + `paging_summary()` in `dxgk_ddi_submit_command_virtual` | fetch_add on **every virtual submit**; summary every 1024 (up to ~25 klog records per summary) | **gated behind `paging_summary_due()`** = `klog::perf::enabled() && interval…` — disabled gate keeps a single relaxed load, no fetch_add, no summary |
+| `klog::record(b"D3dNo20", ...)` (unusual prefix layout) | potentially per-submit for some apps [A] | **gated behind `submit_log_sampled()`** |
+| `klog::record(b"SubOth", ...)` (unknown/D3D11/DWM layout) | potentially per-submit for D3D11/DWM workloads [A] | **gated behind `submit_log_sampled()`** |
+| `klog::record(b"D3dBig", ...)` (h18 > 65000, abnormal) | rare/abnormal | left unconditional (error visibility) |
+| `klog::record(b"PgSub", ...)` (paging snapshot rejection) | error path | left unconditional |
+| worker `D3dNoCh`, hw_exec `D3dMiss/D3dRoot/D3dPage` | error paths (D3dMiss already key-rate-limited) | left unconditional |
+| `pg_hit(21/22)` + other `PG_OBS` fetch_adds | paging-flag submits | left (counters, not logs; feed the summary) — documented |
+| poller `HwCh/HwMmu/HwHung…` records | inside hang-detection branches, already once-per-hang gated | left (out of submit-DDI scope) |
+
+### Mechanism (read-only use of `klog::perf` from c4a944b)
+
+- `submit_log_sampled()` → `klog::perf::sample_gate()`: one relaxed load
+  when the perf gate is disabled (admin IOCTL `IOCTL_NV_ADMIN_PERFCOUNTERS_CONTROL`),
+  one sampled sequence step when enabled (default every 1000 invocations).
+  Sampled logs keep diagnosability at 1/1000 submits instead of every
+  submit — the roadmap's "selteneres Sampling" option.
+- `paging_summary_due()` → `klog::perf::enabled() && fetch_add…`: when
+  the admin disables perf counters, the virtual-submit hot path keeps
+  only one relaxed load (no RMW, no summary). Default (enabled) behavior
+  is unchanged for this site.
+- No changes to `klog.rs` (perf module internals untouched, read-only
+  use per mission constraints).
+
+### Tests (all [V], `dxgk::p6_log_gating_tests`, 3 tests)
+
+1. `submit_log_sampled_follows_perf_gate` — disabled: 64/64 false;
+   enabled+every=1: 8/8 true; enabled+every=4: exactly 2 of 8.
+2. `paging_summary_due_requires_perf_gate` — disabled: 2048/2048 false
+   **and interval counter stays 0** (proves no fetch_add on the hot
+   path); enabled: exactly 2 dues per 2048 calls, interval == 2048.
+3. `legacy_submit_record_is_gated_off_when_perf_disabled` — drives the
+   real `dxgk_ddi_submit_command` direct-issue path on a host-mock
+   adapter: gate disabled → zero `Submit` klog lines; gate enabled +
+   sample_every=1 → exactly one line. Proves both the suppression and
+   the preserved diagnosability end-to-end.
+
+### Overhead reasoning [A] (no live measurement performed)
+
+- Legacy submit: removes a spinlock acquire + QPC read + ~90 B format
+  from 999/1000 submits when the gate is enabled, and from all submits
+  when disabled [A — cycle cost not measured live].
+- Virtual submit: removes one shared-cacheline fetch_add per submit plus
+  the periodic summary when the gate is disabled [A].
+- Added cost when enabled: one extra `sample_gate()` sequence step per
+  gated site per submit (shared SEQ atomic RMW) [A — contention not
+  measured; same pattern as the existing P0.1 LatencyGuard sites].
+- Live validation (blocked-needs-live): A/B submit CPU via the
+  `submit_cpu_ns` perf counter with the gate on/off on a High-FPS title.
+
+### Deliberately NOT done (factor 3)
+
+- No compile-time removal feature (the perf gate already provides the
+  runtime off-switch; a feature flag remains an option if the team wants
+  hard removal).
+- No gating of error-path records (D3dBig/PgSub/D3dNoCh/D3dMiss…) —
+  error visibility preserved.
+- No changes to `klog.rs` internals, `pg_hit` counters, or poller
+  hang-path records.
 - No live measurement, no driver load, no device open.
