@@ -29,6 +29,14 @@ crash-loop on RTX 5070 Ti GB203 bare metal.)
 - [ ] Fallback display adapter (e.g. iGPU) **active with a working image** before the load.
 - [ ] Observability ready without relying on local KD (blocked on some builds): klog read
       via admin-device IOCTL, klog auto-flush file, `MEMORY.DMP` on bugcheck, event-log watch.
+      - klog read via admin-device IOCTL, klog auto-flush file, perf-counter snapshot:
+        tool landed — `tools/perf/read_live_state.py` (offline `[V]` tests:
+        `tools/test_read_live_state.py`, gate step 4/6; usage: `tools/perf/README.md`
+        "Live observability without KD"; notes: `target/agent-notes/obs-tooling.md`).
+        Live exercise pending the next session; the independent reviewer checks this
+        box against the exact commit.
+      - `MEMORY.DMP` on bugcheck: host config (`CrashDumpEnabled=2`, rollback nets above).
+      - event-log watch: still open (no tool yet).
 
 ## C. Process
 

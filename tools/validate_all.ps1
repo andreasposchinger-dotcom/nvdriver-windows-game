@@ -39,6 +39,8 @@ try {
         python (Join-Path $RepoRoot "tools\test_compare_dxgkrnl.py")
         if ($LASTEXITCODE -ne 0) { return }
         python (Join-Path $RepoRoot "tools\test_compare_gpu_messages.py")
+        if ($LASTEXITCODE -ne 0) { return }
+        python (Join-Path $RepoRoot "tools\test_read_live_state.py")
     }
 
     Invoke-Step "5/6 build pure-Rust WDDM .sys (kernel-wddm)" {
