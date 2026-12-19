@@ -141,13 +141,73 @@ unsafe extern "system" fn MmMapIoSpace(_: u64, n: usize, _: u32) -> crate::nt::P
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "system" fn MmMapIoSpaceEx(_: u64, n: usize, _: u32) -> crate::nt::Pvoid {
+unsafe extern "system" fn MmMapIoSpaceEx(pa: u64, n: usize, _: u32) -> crate::nt::Pvoid {
+    if PA_AWARE.with(|f| f.get()) && pa != 0 {
+        // PA-aware model (opt-in, P6 persistent-mapping-cache tests): one
+        // stable buffer per physical page; content survives unmap/remap like
+        // real hardware, and repeated maps of the same PA return the same VA.
+        PA_MAP_CALLS.with(|c| c.set(c.get() + 1));
+        let found = PA_REGISTRY
+            .with_borrow_mut(|reg| reg.iter().find(|(p, _)| *p == pa).map(|(_, va)| *va));
+        if let Some(va) = found {
+            return va as crate::nt::Pvoid;
+        }
+        let va = unsafe { ExAllocatePool2(0, n, 0) };
+        if !va.is_null() {
+            PA_REGISTRY.with_borrow_mut(|reg| reg.push((pa, va as usize)));
+        }
+        return va;
+    }
     unsafe { ExAllocatePool2(0, n, 0) }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "system" fn MmUnmapIoSpace(p: crate::nt::Pvoid, _: usize) {
+    if PA_AWARE.with(|f| f.get()) {
+        // PA-aware model: unmapping detaches the kernel VA but the physical
+        // page (buffer + content) stays registered until pa_aware_reset().
+        PA_UNMAP_CALLS.with(|c| c.set(c.get() + 1));
+        let _ = p;
+        return;
+    }
     unsafe { ExFreePoolWithTag(p, 0) }
+}
+
+std::thread_local! {
+    static PA_AWARE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static PA_REGISTRY: core::cell::RefCell<std::vec::Vec<(u64, usize)>> =
+        const { core::cell::RefCell::new(std::vec::Vec::new()) };
+    static PA_MAP_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static PA_UNMAP_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Opts this thread into the PA-aware `MmMapIoSpaceEx`/`MmUnmapIoSpace`
+/// model. Default OFF: every pre-existing test keeps the original
+/// fresh-buffer-per-map behavior, so this is purely additive.
+pub fn set_pa_aware(on: bool) {
+    PA_AWARE.with(|f| f.set(on));
+}
+
+/// Number of `MmMapIoSpaceEx` calls since the last `pa_aware_reset`.
+pub fn pa_map_calls() -> u64 {
+    PA_MAP_CALLS.with(|c| c.get())
+}
+
+/// Number of `MmUnmapIoSpace` calls since the last `pa_aware_reset`.
+pub fn pa_unmap_calls() -> u64 {
+    PA_UNMAP_CALLS.with(|c| c.get())
+}
+
+/// Frees every PA-aware buffer, restores the pool balance and zeroes the
+/// call counters. Call at the end of every PA-aware test.
+pub fn pa_aware_reset() {
+    PA_REGISTRY.with_borrow_mut(|reg| {
+        for (_, va) in reg.drain(..) {
+            unsafe { ExFreePoolWithTag(va as crate::nt::Pvoid, 0) };
+        }
+    });
+    PA_MAP_CALLS.with(|c| c.set(0));
+    PA_UNMAP_CALLS.with(|c| c.set(0));
 }
 
 #[unsafe(no_mangle)]

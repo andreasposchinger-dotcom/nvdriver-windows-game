@@ -309,9 +309,181 @@ pub struct HwExecManager {
     pub gr_global: GrGlobalCtx,
     pub vaspaces: [HwVaSpace; MAX_HW_VASPACES],
     pub channels: [HwChannel; MAX_HW_CHANNELS],
+    /// P6 factor 1: persistent PA→kernel-VA mapping cache for the submit-path
+    /// page walk (`walk_va_to_pa`) and pushbuffer staging (`stage_group`).
+    pub map_cache: PersistentMapCache,
     /// Off-stack scratch buffer for GSP-RM alloc/control payloads (`0x700` B >= `0x680` KGR_GET_CTX_BUFS).
     pub rpc_buf: [u8; 0x700],
     last_copy_failure: u64,
+}
+
+/// P6 factor 1 — persistent mapping cache (roadmap §P6.2, perf-backlog
+/// family 3). The submit hot path used to perform one
+/// `MmMapIoSpaceEx`+`MmUnmapIoSpace` pair per page-table level in
+/// `walk_va_to_pa` (up to 5 per walk) plus one per staged pushbuffer page in
+/// `stage_group`; every unmap costs a cross-core IPI TLB shootdown on
+/// Windows x64. This cache keeps the kernel mapping of a physical page
+/// alive across submits so a hit performs **no** map/unmap at all.
+///
+/// Safety model (REA of all lifetime events, see
+/// `target/agent-notes/perf-p6.md`):
+/// - Entries are keyed by **host physical address**, never by GPU VA, and
+///   the cache stores **mappings, not walk results**: every read still
+///   fetches the current page content volatile, so PTE/PDE updates by
+///   GSP-RM, `map_gr_va_at`, `install_private_root` or GPU DMA remain
+///   visible exactly as with transient mappings (x64 DMA is cache
+///   coherent; the mapping type is the same `PAGE_READWRITE` as before).
+/// - Both consumers are **read-only** (`read_phys_u64` reads PTEs;
+///   `stage_group` reads the pushbuffer source page and writes only into
+///   the channel's own `DmaAllocation` ring), so a stale entry can never
+///   corrupt reused memory — it can only return the current content of
+///   that PA, which is exactly what a fresh transient map would return.
+/// - Nevertheless every lifetime event that can free or detach a cached
+///   page invalidates the **whole** table (selective invalidation is
+///   impossible: WDDM-owned page-table pages and user pushbuffer pages
+///   are not tracked by this driver): `destroy_channel`,
+///   `reclaim_directory` (vaspace teardown/recycle) and
+///   `teardown_and_free` (StopDevice / RemoveDevice / surprise removal).
+///   `dxgk_ddi_reset_engine` frees no cacheable page (verified by code
+///   read: it only resets tracking records and preemption state), so it
+///   needs no hook.
+/// - Concurrency: every accessor and every invalidation site runs under
+///   the GSP lifetime guard (`gsp_lock`) — the same guard that serializes
+///   all `submit_d3d_async` callers (deferred worker holds it per item;
+///   teardown stops the poller first) — so plain `&mut self` access is
+///   sufficient; no atomics, no allocation, fixed-size table.
+pub const MAP_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct MapCacheEntry {
+    /// Host physical address of the mapped 4 KiB page; 0 = empty slot
+    /// (PA 0 is never mapped: both call sites reject it up front).
+    pa: u64,
+    /// Kernel VA returned by `MmMapIoSpaceEx`; valid while `pa != 0`.
+    va: u64,
+    /// LRU tick (wrapping); higher = more recently used.
+    tick: u32,
+}
+
+pub struct PersistentMapCache {
+    entries: [MapCacheEntry; MAP_CACHE_ENTRIES],
+    tick: u32,
+    /// Lookups served without a new `MmMapIoSpaceEx`.
+    pub hits: u64,
+    /// Lookups that required a real `MmMapIoSpaceEx`.
+    pub misses: u64,
+    /// LRU evictions (each performs one `MmUnmapIoSpace`).
+    pub evictions: u64,
+    /// Full invalidations that unmapped at least one entry.
+    pub flushes: u64,
+}
+
+impl PersistentMapCache {
+    #[inline(never)]
+    fn lookup(&mut self, pa: u64) -> Option<u64> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let hits = &mut self.hits;
+        for e in &mut self.entries {
+            if e.pa == pa {
+                e.tick = tick;
+                *hits += 1;
+                return Some(e.va);
+            }
+        }
+        None
+    }
+
+    /// Returns the kernel VA mapping `pa`, persistently mapping it on a
+    /// miss (one `MmMapIoSpaceEx`; LRU eviction unmaps one entry when the
+    /// table is full). `pa` must be non-zero and page-aligned — both call
+    /// sites guarantee this (`read_phys_u64` checks, `stage_group`
+    /// computes `hpa != 0` and page-granular).
+    #[inline(never)]
+    pub unsafe fn map_page(&mut self, pa: u64) -> Option<u64> {
+        if let Some(va) = self.lookup(pa) {
+            return Some(va);
+        }
+        self.misses += 1;
+        // P0.1 counter semantics preserved: MM_MAP_CALLS_TOTAL now counts
+        // REAL map calls only, so `mm_map_calls_per_submit` directly
+        // measures the cache's live effect.
+        crate::klog::perf::count(crate::klog::perf::MM_MAP_CALLS_TOTAL);
+        let va = unsafe { crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE) };
+        if va.is_null() {
+            return None;
+        }
+        let va = va as u64;
+        let mut idx = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.pa == 0 {
+                idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = idx {
+            self.entries[i] = MapCacheEntry {
+                pa,
+                va,
+                tick: self.tick,
+            };
+            return Some(va);
+        }
+        // Table full: evict the least-recently-used entry (largest age).
+        let mut best_age = 0u32;
+        let mut evict = 0usize;
+        for (i, e) in self.entries.iter().enumerate() {
+            let age = self.tick.wrapping_sub(e.tick);
+            if i == 0 || age > best_age {
+                best_age = age;
+                evict = i;
+            }
+        }
+        self.evictions += 1;
+        let old = self.entries[evict];
+        unsafe { crate::nt::MmUnmapIoSpace(old.va as crate::nt::Pvoid, 0x1000) };
+        self.entries[evict] = MapCacheEntry {
+            pa,
+            va,
+            tick: self.tick,
+        };
+        Some(va)
+    }
+
+    /// Unmaps every cached page and empties the table. Cold path only
+    /// (lifetime events); each unmap is one TLB shootdown — exactly what
+    /// the cache avoids on the hot path.
+    #[inline(never)]
+    pub unsafe fn invalidate_all(&mut self) {
+        let mut any = false;
+        for e in &mut self.entries {
+            if e.pa != 0 {
+                any = true;
+                unsafe { crate::nt::MmUnmapIoSpace(e.va as crate::nt::Pvoid, 0x1000) };
+                e.pa = 0;
+                e.va = 0;
+                e.tick = 0;
+            }
+        }
+        if any {
+            self.flushes += 1;
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(|e| e.pa == 0)
+    }
+
+    #[cfg(test)]
+    pub fn entry_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.pa != 0).count()
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, pa: u64) -> bool {
+        self.entries.iter().any(|e| e.pa == pa)
+    }
 }
 
 #[inline(never)]
@@ -1442,6 +1614,10 @@ impl HwExecManager {
         {
             return;
         }
+        // P6 factor 1: the directory is being detached/reclaimed — drop every
+        // persistent mapping before its page-table pages can be freed or the
+        // root PD2 key recycled. Covers both the retained and the free path.
+        unsafe { self.map_cache.invalidate_all() };
         // PD2 can be recycled by Windows before an older CE invalidate
         // retires. Detach this key even if RM is temporarily unavailable.
         va.root_pd2_pa = 0;
@@ -2340,6 +2516,12 @@ impl HwExecManager {
     ) {
         for i in 0..MAX_HW_CHANNELS {
             if self.channels[i].in_use && self.channels[i].context_handle == context_handle {
+                // P6 factor 1: invalidate every persistent mapping before any
+                // page this channel or its vaspace used can be freed/reused.
+                // Cold path (context destroy); selective invalidation is
+                // impossible because WDDM-owned PT pages and user pushbuffer
+                // pages are not tracked here.
+                unsafe { self.map_cache.invalidate_all() };
                 self.channels[i].primary = primary::Queue::Empty;
                 // Disarm poller thread cleanly before freeing sem_dma / GSP channel state.
                 self.channels[i].sem_cpu_va.store(0, Ordering::Release);
@@ -2539,24 +2721,23 @@ impl HwExecManager {
     }
 
     #[inline(never)]
-    pub unsafe fn read_phys_u64(pa: u64, qidx: usize) -> u64 {
+    pub unsafe fn read_phys_u64(&mut self, pa: u64, qidx: usize) -> u64 {
         if pa == 0 || (pa & 0xfff) != 0 {
             return 0;
         }
-        // P0.1: count the per-walk map (mm_map_calls_per_submit numerator).
-        crate::klog::perf::count(crate::klog::perf::MM_MAP_CALLS_TOTAL);
-        let p = unsafe { crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE) };
-        if p.is_null() {
+        // P6 factor 1: persistent mapping cache — a hit performs no
+        // MmMapIoSpaceEx/MmUnmapIoSpace pair at all. The read still fetches
+        // the current page content volatile (mappings are cached, never
+        // values), so PTE updates stay visible exactly as before.
+        let Some(base) = (unsafe { self.map_cache.map_page(pa) }) else {
             return 0;
-        }
-        let v = unsafe { ptr::read_volatile(p.cast::<u64>().add(qidx)) };
-        unsafe { crate::nt::MmUnmapIoSpace(p, 0x1000) };
-        v
+        };
+        unsafe { ptr::read_volatile((base as *const u64).add(qidx)) }
     }
 
     #[inline(never)]
     pub unsafe fn walk_va_to_pa(
-        &self,
+        &mut self,
         ch_idx: usize,
         va: u64,
         bar1_pa: u64,
@@ -2578,18 +2759,18 @@ impl HwExecManager {
             return Err(2);
         }
         let pd2_idx = ((va >> 38) & 0x1ff) as usize;
-        let e2 = unsafe { Self::read_phys_u64(pd2_pa, pd2_idx) };
+        let e2 = unsafe { self.read_phys_u64(pd2_pa, pd2_idx) };
         let ap2 = (e2 >> 1) & 3;
         let pd1_pa = host_pa(e2 & 0x000f_ffff_ffff_f000, ap2).ok_or(3u32)?;
 
         let pd1_idx = ((va >> 29) & 0x1ff) as usize;
-        let e1 = unsafe { Self::read_phys_u64(pd1_pa, pd1_idx) };
+        let e1 = unsafe { self.read_phys_u64(pd1_pa, pd1_idx) };
         let ap1 = (e1 >> 1) & 3;
         let pd0_pa = host_pa(e1 & 0x000f_ffff_ffff_f000, ap1).ok_or(4u32)?;
 
         let pd0_idx = ((va >> 21) & 0xff) as usize;
-        let lo = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2) };
-        let hi = unsafe { Self::read_phys_u64(pd0_pa, pd0_idx * 2 + 1) };
+        let lo = unsafe { self.read_phys_u64(pd0_pa, pd0_idx * 2) };
+        let hi = unsafe { self.read_phys_u64(pd0_pa, pd0_idx * 2 + 1) };
         if (lo & 1) != 0 {
             let ap = (lo >> 1) & 3;
             let pa = (lo & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff);
@@ -2599,7 +2780,7 @@ impl HwExecManager {
         if hi_ap != 0 {
             if let Some(pt_pa) = host_pa(hi & 0x000f_ffff_ffff_f000, hi_ap) {
                 let pte_idx = ((va >> 12) & 0x1ff) as usize;
-                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+                let pte = unsafe { self.read_phys_u64(pt_pa, pte_idx) };
                 if (pte & 1) != 0 {
                     let ap = (pte >> 1) & 3;
                     let pa = (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff);
@@ -2611,7 +2792,7 @@ impl HwExecManager {
         if lo_ap != 0 {
             if let Some(pt_pa) = host_pa(lo & 0x000f_ffff_ffff_f000, lo_ap) {
                 let pte_idx = ((va >> 16) & 0x1f) as usize;
-                let pte = unsafe { Self::read_phys_u64(pt_pa, pte_idx) };
+                let pte = unsafe { self.read_phys_u64(pt_pa, pte_idx) };
                 if (pte & 1) != 0 {
                     let ap = (pte >> 1) & 3;
                     let pa = (pte & 0x000f_ffff_ffff_0000) | (va & 0xffff);
@@ -2648,6 +2829,14 @@ impl HwExecManager {
                 }
                 _ => return Err(7),
             };
+            // P6 factor 1: map (or cache-hit) the pushbuffer source page
+            // BEFORE borrowing the destination ring, so the persistent
+            // cache access never overlaps the channel borrow. A hit
+            // performs no MmMapIoSpaceEx/MmUnmapIoSpace pair; the copy
+            // still reads the current page content volatile.
+            let Some(map) = (unsafe { self.map_cache.map_page(hpa) }) else {
+                return Err(9);
+            };
             let ch = &mut self.channels[id];
             let (gp, start, cap) = match page.route {
                 GpRoute::Main => (&mut ch.gpfifo_dma, ch.gp_put + setup, GPFIFO_ENTRIES),
@@ -2662,13 +2851,7 @@ impl HwExecManager {
             }
             let ptr = ring.as_mut_ptr().cast::<u64>();
             let pos = start + u32::from(wait) + page.dst;
-            // P0.1: count the per-submit staging map (mm_map_calls numerator).
-            crate::klog::perf::count(crate::klog::perf::MM_MAP_CALLS_TOTAL);
-            let map = unsafe { crate::nt::MmMapIoSpaceEx(hpa, 4096, crate::nt::PAGE_READWRITE) };
-            if map.is_null() {
-                return Err(9);
-            }
-            let src = unsafe { map.cast::<u64>().add(((page.va & 4095) / 8) as usize) };
+            let src = unsafe { (map as *const u64).add(((page.va & 4095) / 8) as usize) };
             for k in 0..page.count {
                 let word = unsafe { ptr::read_volatile(src.add(k as usize)) };
                 if page.route == GpRoute::Main && page.dst == 0 && k == 0 {
@@ -2676,7 +2859,6 @@ impl HwExecManager {
                 }
                 unsafe { ptr::write_volatile(ptr.add(((pos + k) & (cap - 1)) as usize), word) };
             }
-            unsafe { crate::nt::MmUnmapIoSpace(map, 4096) };
             Ok(())
         });
         if let Err((page, why)) = result {
@@ -3093,6 +3275,11 @@ impl HwExecManager {
         }
         {
             let mgr = unsafe { &mut *ptr };
+            // P6 factor 1: unmap every persistent mapping BEFORE the manager
+            // block (which owns the cache table) and all referenced pages are
+            // torn down. StopDevice, RemoveDevice and surprise removal all
+            // funnel through here; the poller is already stopped by callers.
+            unsafe { mgr.map_cache.invalidate_all() };
             for i in 0..MAX_HW_CHANNELS {
                 if mgr.channels[i].in_use {
                     let h = mgr.channels[i].context_handle;
@@ -3129,5 +3316,339 @@ impl HwExecManager {
             mgr.gr_global.initialized = 0;
         }
         unsafe { ExFreePoolWithTag(ptr.cast(), NVWIN_POOL_TAG) };
+    }
+}
+
+#[cfg(test)]
+mod p6_map_cache_tests {
+    //! P6 factor 1 — persistent mapping cache offline host-mock tests [V]
+    //! (roadmap `GAMING_PERF_ROADMAP_MISTRAL_VIBE.md` §P6.2, perf-backlog
+    //! family 3). Simulation only — no hardware, no VM, no driver load
+    //! (AGENTS.md §2 respected). Uses the opt-in PA-aware `MmMapIoSpaceEx`
+    //! model in `tests/miniport/host.rs` (one stable buffer per physical
+    //! page, content survives unmap/remap like real hardware; default OFF
+    //! so every pre-existing test keeps its original behavior).
+    use super::*;
+    use crate::host;
+    use crate::pci::MappedBar0;
+
+    const PD2_PA: u64 = 0x1000_0000;
+    const PD1_PA: u64 = 0x1000_1000;
+    const PD0_PA: u64 = 0x1000_2000;
+    const PT_PA: u64 = 0x1000_3000;
+    const DATA_PA: u64 = 0x1000_4000;
+    const DATA2_PA: u64 = 0x1000_5000;
+    const TEST_VA: u64 = 0x0000_0040_1230_5a00;
+
+    fn map_pa(pa: u64) -> u64 {
+        let p = unsafe { crate::nt::MmMapIoSpaceEx(pa, 0x1000, crate::nt::PAGE_READWRITE) };
+        assert!(!p.is_null(), "host mock map of 0x{pa:x} failed");
+        p as u64
+    }
+
+    fn write_entry(page_va: u64, idx: usize, value: u64) {
+        unsafe { ptr::write_volatile((page_va as *mut u64).add(idx), value) };
+    }
+
+    /// Crafts PD2 -> PD1 -> PD0 -> PT mapping `va` to `data_pa` with a
+    /// present 4 KiB PTE at aperture 2 (SYS_COH, host_pa identity) — the
+    /// exact encoding `walk_va_to_pa` decodes.
+    fn craft_page_table(va: u64, data_pa: u64) {
+        let pd2 = map_pa(PD2_PA);
+        let pd1 = map_pa(PD1_PA);
+        let pd0 = map_pa(PD0_PA);
+        let pt = map_pa(PT_PA);
+        let pd2_idx = ((va >> 38) & 0x1ff) as usize;
+        let pd1_idx = ((va >> 29) & 0x1ff) as usize;
+        let pd0_idx = ((va >> 21) & 0xff) as usize;
+        let pte_idx = ((va >> 12) & 0x1ff) as usize;
+        write_entry(pd2, pd2_idx, PD1_PA | (2 << 1));
+        write_entry(pd1, pd1_idx, PD0_PA | (2 << 1));
+        write_entry(pd0, pd0_idx * 2, 0); // lo: not a 2 MiB large page
+        write_entry(pd0, pd0_idx * 2 + 1, PT_PA | (2 << 1)); // hi -> PT
+        write_entry(pt, pte_idx, data_pa | (2 << 1) | 1); // present, SYS_COH
+    }
+
+    fn new_mgr() -> *mut HwExecManager {
+        let ptr = unsafe { HwExecManager::alloc_uninit() };
+        assert!(!ptr.is_null());
+        unsafe {
+            (*ptr).vaspaces[0].in_use = true;
+            (*ptr).vaspaces[0].root_pd2_pa = PD2_PA;
+            (*ptr).channels[0].vaspace_idx = 0;
+        }
+        ptr
+    }
+
+    /// Frees the manager pool block and drains the PA-aware registry so
+    /// every test leaves the host-mock pool balance unchanged.
+    fn cleanup(mgr: *mut HwExecManager) {
+        unsafe {
+            (*mgr).map_cache.invalidate_all();
+            crate::nt::ExFreePoolWithTag(mgr.cast(), crate::nt::NVWIN_POOL_TAG);
+        }
+        host::pa_aware_reset();
+    }
+
+    #[test]
+    fn hit_avoids_remapping_and_reads_current_content() {
+        let start_balance = host::pool_balance();
+        host::set_pa_aware(true);
+        let mgr = new_mgr();
+        let m = unsafe { &mut *mgr };
+        let maps0 = host::pa_map_calls();
+        // Miss: first map performs exactly one MmMapIoSpaceEx.
+        let va1 = unsafe { m.map_cache.map_page(DATA_PA) }.expect("first map");
+        assert_eq!(m.map_cache.misses, 1);
+        assert_eq!(host::pa_map_calls() - maps0, 1);
+        unsafe { ptr::write_volatile(va1 as *mut u64, 0xdead_beef) };
+        // Hit: same VA, no new map call.
+        let va2 = unsafe { m.map_cache.map_page(DATA_PA) }.expect("cache hit");
+        assert_eq!(va1, va2);
+        assert_eq!(m.map_cache.hits, 1);
+        assert_eq!(
+            host::pa_map_calls() - maps0,
+            1,
+            "a hit must not call MmMapIoSpaceEx"
+        );
+        // Reads through the cached mapping always see the CURRENT content
+        // (mappings are cached, never values).
+        assert_eq!(unsafe { m.read_phys_u64(DATA_PA, 0) }, 0xdead_beef);
+        unsafe { ptr::write_volatile(va1 as *mut u64, 0x1234) };
+        assert_eq!(
+            unsafe { m.read_phys_u64(DATA_PA, 0) },
+            0x1234,
+            "read must see updated content through the persistent mapping"
+        );
+        // Guard rails preserved from the transient implementation.
+        assert_eq!(unsafe { m.read_phys_u64(0, 0) }, 0, "PA 0 rejected");
+        assert_eq!(
+            unsafe { m.read_phys_u64(DATA_PA | 3, 0) },
+            0,
+            "misaligned PA rejected"
+        );
+        cleanup(mgr);
+        host::set_pa_aware(false);
+        assert_eq!(host::pool_balance(), start_balance, "no pool leak");
+    }
+
+    #[test]
+    fn walk_caches_mappings_not_walk_results() {
+        let start_balance = host::pool_balance();
+        host::set_pa_aware(true);
+        craft_page_table(TEST_VA, DATA_PA);
+        let mgr = new_mgr();
+        let m = unsafe { &mut *mgr };
+        let maps0 = host::pa_map_calls();
+        // First walk: 5 page reads over 4 distinct pages (pd0 is read
+        // twice) -> 4 misses, 1 hit, 4 real map calls.
+        let (pa, ap) = unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("first walk");
+        assert_eq!(pa, DATA_PA | (TEST_VA & 0xfff));
+        assert_eq!(ap, 2);
+        assert_eq!(m.map_cache.misses, 4);
+        assert_eq!(m.map_cache.hits, 1);
+        assert_eq!(m.map_cache.entry_count(), 4);
+        assert_eq!(host::pa_map_calls() - maps0, 4);
+        // Second walk: every level served from the cache — zero map calls.
+        let maps1 = host::pa_map_calls();
+        let (pa2, _) = unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("warm walk");
+        assert_eq!(pa2, pa);
+        assert_eq!(
+            host::pa_map_calls() - maps1,
+            0,
+            "a warm walk must perform no MmMapIoSpaceEx"
+        );
+        assert_eq!(m.map_cache.misses, 4);
+        assert_eq!(m.map_cache.hits, 6);
+        // A PTE update written through the persistent mapping is visible to
+        // the very next walk: the cache stores mappings, never results.
+        let pt_va = unsafe { m.map_cache.map_page(PT_PA) }.expect("pt cache hit");
+        let pte_idx = ((TEST_VA >> 12) & 0x1ff) as usize;
+        unsafe { ptr::write_volatile((pt_va as *mut u64).add(pte_idx), DATA2_PA | (2 << 1) | 1) };
+        let maps2 = host::pa_map_calls();
+        let (pa3, _) = unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("post-update walk");
+        assert_eq!(
+            pa3,
+            DATA2_PA | (TEST_VA & 0xfff),
+            "walk must observe the updated PTE through the cached mapping"
+        );
+        assert_eq!(host::pa_map_calls() - maps2, 0);
+        cleanup(mgr);
+        host::set_pa_aware(false);
+        assert_eq!(host::pool_balance(), start_balance, "no pool leak");
+    }
+
+    #[test]
+    fn destroy_channel_invalidates_every_mapping() {
+        let start_balance = host::pool_balance();
+        host::set_pa_aware(true);
+        craft_page_table(TEST_VA, DATA_PA);
+        let mgr = new_mgr();
+        let m = unsafe { &mut *mgr };
+        m.channels[0].in_use = true;
+        m.channels[0].context_handle = 0xAB;
+        let (pa, _) = unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("walk");
+        assert_eq!(m.map_cache.entry_count(), 4);
+        let unmaps0 = host::pa_unmap_calls();
+        let mut bar0 = MappedBar0::unmapped();
+        unsafe { m.destroy_channel(None, &mut bar0, 0, 0xAB) };
+        assert!(
+            m.map_cache.is_empty(),
+            "channel destroy must invalidate all persistent mappings"
+        );
+        assert_eq!(m.map_cache.flushes, 1);
+        assert_eq!(
+            host::pa_unmap_calls() - unmaps0,
+            4,
+            "every cached page must be unmapped on destroy"
+        );
+        assert!(!m.map_cache.contains(PD2_PA), "no stale entry survives");
+        // The vaspace was reclaimed: walks fail cleanly instead of using
+        // stale state...
+        assert!(
+            unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.is_err(),
+            "walk on a reclaimed vaspace must fail"
+        );
+        // ...and a re-created vaspace re-maps from scratch (no stale hits).
+        m.vaspaces[0].in_use = true;
+        m.vaspaces[0].root_pd2_pa = PD2_PA;
+        let misses0 = m.map_cache.misses;
+        let (pa2, _) = unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("re-created walk");
+        assert_eq!(pa2, pa);
+        assert_eq!(
+            m.map_cache.misses - misses0,
+            4,
+            "post-destroy walk must re-map every page (no stale hits)"
+        );
+        cleanup(mgr);
+        host::set_pa_aware(false);
+        assert_eq!(host::pool_balance(), start_balance, "no pool leak");
+    }
+
+    #[test]
+    fn reclaim_directory_invalidates_including_retained_path() {
+        let start_balance = host::pool_balance();
+        host::set_pa_aware(true);
+        craft_page_table(TEST_VA, DATA_PA);
+        let mgr = new_mgr();
+        let m = unsafe { &mut *mgr };
+        unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("walk");
+        assert_eq!(m.map_cache.entry_count(), 4);
+        // Retained path: the directory key is detached but the DMAs stay
+        // alive — the cache must still be invalidated (root PD2 recycled).
+        let unmaps0 = host::pa_unmap_calls();
+        let mut bar0 = MappedBar0::unmapped();
+        m.reclaim_directory(0, 1u64, None, &mut bar0);
+        assert!(m.map_cache.is_empty(), "retained reclaim must invalidate");
+        assert_eq!(host::pa_unmap_calls() - unmaps0, 4);
+        assert!(m.vaspaces[0].in_use, "retained directory stays alive");
+        assert_eq!(m.vaspaces[0].root_pd2_pa, 0, "root key detached");
+        // Full reclaim path on a re-populated cache.
+        m.vaspaces[0].root_pd2_pa = PD2_PA;
+        unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("walk2");
+        assert_eq!(m.map_cache.entry_count(), 4);
+        let unmaps1 = host::pa_unmap_calls();
+        m.reclaim_directory(0, 0, None, &mut bar0);
+        assert!(m.map_cache.is_empty(), "full reclaim must invalidate");
+        assert_eq!(host::pa_unmap_calls() - unmaps1, 4);
+        assert!(!m.vaspaces[0].in_use, "full reclaim frees the vaspace");
+        cleanup(mgr);
+        host::set_pa_aware(false);
+        assert_eq!(host::pool_balance(), start_balance, "no pool leak");
+    }
+
+    #[test]
+    fn teardown_and_free_unmaps_everything_before_free() {
+        let start_balance = host::pool_balance();
+        host::set_pa_aware(true);
+        craft_page_table(TEST_VA, DATA_PA);
+        let mgr = new_mgr();
+        let m = unsafe { &mut *mgr };
+        unsafe { m.walk_va_to_pa(0, TEST_VA, 0, 0) }.expect("walk");
+        assert_eq!(m.map_cache.entry_count(), 4);
+        let unmaps0 = host::pa_unmap_calls();
+        let mut bar0 = MappedBar0::unmapped();
+        // StopDevice / RemoveDevice / surprise removal all funnel here.
+        unsafe { HwExecManager::teardown_and_free(mgr, None, &mut bar0) };
+        assert_eq!(
+            host::pa_unmap_calls() - unmaps0,
+            4,
+            "teardown must unmap every cached page before freeing the manager"
+        );
+        host::pa_aware_reset();
+        host::set_pa_aware(false);
+        assert_eq!(
+            host::pool_balance(),
+            start_balance,
+            "manager block and all page buffers freed"
+        );
+    }
+
+    #[test]
+    fn eviction_unmaps_exactly_the_lru_entry() {
+        host::set_pa_aware(true);
+        let mut cache: PersistentMapCache = unsafe { core::mem::zeroed() };
+        let unmaps0 = host::pa_unmap_calls();
+        for i in 0..MAP_CACHE_ENTRIES {
+            let pa = 0x2000_0000 + (i as u64) * 0x1000;
+            assert!(unsafe { cache.map_page(pa) }.is_some());
+        }
+        assert_eq!(cache.entry_count(), MAP_CACHE_ENTRIES);
+        assert_eq!(cache.misses, MAP_CACHE_ENTRIES as u64);
+        assert_eq!(
+            host::pa_unmap_calls() - unmaps0,
+            0,
+            "no eviction while filling"
+        );
+        // Touch entry 0 so entry 1 becomes the least-recently-used.
+        let pa0 = 0x2000_0000u64;
+        assert!(unsafe { cache.map_page(pa0) }.is_some(), "hit on entry 0");
+        let unmaps1 = host::pa_unmap_calls();
+        let extra = 0x2000_0000 + (MAP_CACHE_ENTRIES as u64) * 0x1000;
+        assert!(unsafe { cache.map_page(extra) }.is_some());
+        assert_eq!(cache.evictions, 1);
+        assert_eq!(
+            host::pa_unmap_calls() - unmaps1,
+            1,
+            "eviction unmaps exactly one page"
+        );
+        assert_eq!(cache.entry_count(), MAP_CACHE_ENTRIES);
+        assert!(cache.contains(pa0), "recently used entry survives");
+        assert!(!cache.contains(0x2000_1000), "LRU entry was evicted");
+        assert!(cache.contains(extra));
+        // Invalidate empties the table and unmaps the rest; a second
+        // invalidate on an empty table is a no-op.
+        let unmaps2 = host::pa_unmap_calls();
+        unsafe { cache.invalidate_all() };
+        assert!(cache.is_empty());
+        assert_eq!(host::pa_unmap_calls() - unmaps2, MAP_CACHE_ENTRIES as u64);
+        assert_eq!(cache.flushes, 1);
+        unsafe { cache.invalidate_all() };
+        assert_eq!(cache.flushes, 1, "empty invalidate is not counted");
+        host::pa_aware_reset();
+        host::set_pa_aware(false);
+    }
+
+    #[test]
+    fn map_failure_returns_none_and_read_zero() {
+        host::set_pa_aware(true);
+        let mut cache: PersistentMapCache = unsafe { core::mem::zeroed() };
+        host::fail_next_allocation();
+        assert!(
+            unsafe { cache.map_page(0x3000_0000) }.is_none(),
+            "failed MmMapIoSpaceEx must yield None"
+        );
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(cache.misses, 1);
+        let mgr = new_mgr();
+        let m = unsafe { &mut *mgr };
+        host::fail_next_allocation();
+        assert_eq!(
+            unsafe { m.read_phys_u64(0x3000_1000, 0) },
+            0,
+            "read_phys_u64 maps a failed map to 0 like the transient code"
+        );
+        cleanup(mgr);
+        host::set_pa_aware(false);
     }
 }
