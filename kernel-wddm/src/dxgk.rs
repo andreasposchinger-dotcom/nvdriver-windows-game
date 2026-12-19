@@ -3823,13 +3823,21 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, bar.physical_address, bar.size, aperture, d)
+                fill_segment_descriptor4(
+                    i,
+                    bar.physical_address,
+                    bar.size,
+                    aperture,
+                    ctx.adapter.identity,
+                    d,
+                )
             } else {
                 fill_legacy_segment(
                     i,
                     bar.physical_address,
                     bar.size,
                     aperture,
+                    ctx.adapter.identity,
                     q.r#type == 5,
                     d,
                 )
@@ -4046,8 +4054,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // Read-only live query (default ON): current GPCCLK served from the
                 // live-telemetry TTL cache (GSP-RM CLK_GET_INFO_V2, polled at most
                 // once per 100 ms so this DDI never blocks on the ring); documented
-                // static fallback when no live value exists.
-                let mut hz: u64 = 2_407_000_000;
+                // static fallback when no live value exists. The static fallback and
+                // the Max/OC caps come from the per-identity statics table
+                // (`rmapi::identity_statics_for`, keyed by the probed chip id) so a
+                // non-GB202 chip is never served the GB202 boost clock:
+                // GB202 2.407 GHz [O], GB203 2.45 GHz [E-pub], unpinned 0 [A].
+                let statics = nv_win_core::rmapi::identity_statics_for(ctx.adapter.identity);
+                let mut hz: u64 = statics.max_gpc_hz;
                 unsafe { crate::live_telemetry::refresh_if_due(miniport_device_context.cast()) };
                 if let Some(t) = crate::live_telemetry::read_for(miniport_device_context as u64)
                     && let Some(mhz) = t.gpc_mhz
@@ -4064,8 +4077,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 out.fill(0);
                 // DXGK_NODE_PERFDATA: Frequency / MaxFrequency / MaxFrequencyOC (Hz)
                 out[0x00..0x08].copy_from_slice(&hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&2_407_000_000u64.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&2_407_000_000u64.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&statics.max_gpc_hz.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&statics.max_gpc_hz.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4077,9 +4090,14 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // Live values (default ON) served from the live-telemetry TTL cache
                 // (MCLK via CLK_GET_INFO_V2, temperature via THERM_POLICY_GET_STATUS,
                 // polled at most once per 100 ms); documented static fallbacks per
-                // field when no live value exists.
+                // field when no live value exists. The memory fallback and the
+                // Max/OC caps come from the per-identity statics table
+                // (`rmapi::identity_statics_for`): GB202 14 GHz [O], GB203 carries
+                // the same value forward [A-provisional, no independent pin],
+                // unpinned 0 [A].
+                let statics = nv_win_core::rmapi::identity_statics_for(ctx.adapter.identity);
                 let mut temp_deci_c: u32 = 0;
-                let mut mem_hz: u64 = 14_000_000_000;
+                let mut mem_hz: u64 = statics.max_mem_hz;
                 unsafe { crate::live_telemetry::refresh_if_due(miniport_device_context.cast()) };
                 if let Some(t) = crate::live_telemetry::read_for(miniport_device_context as u64) {
                     if let Some(m) = t.mem_mhz
@@ -4102,8 +4120,8 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                 // +0x00 MemoryFrequency, +0x08 MaxMemoryFrequency, +0x10 MaxMemoryFrequencyOC,
                 // +0x28 FanRPM, +0x2c Power (0.1%), +0x30 Temperature (0.1 C)
                 out[0x00..0x08].copy_from_slice(&mem_hz.to_le_bytes());
-                out[0x08..0x10].copy_from_slice(&14_000_000_000u64.to_le_bytes());
-                out[0x10..0x18].copy_from_slice(&14_000_000_000u64.to_le_bytes());
+                out[0x08..0x10].copy_from_slice(&statics.max_mem_hz.to_le_bytes());
+                out[0x10..0x18].copy_from_slice(&statics.max_mem_hz.to_le_bytes());
                 out[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
                 out[0x2c..0x30].copy_from_slice(&73u32.to_le_bytes());
                 out[0x30..0x34].copy_from_slice(&temp_deci_c.to_le_bytes());
@@ -4560,7 +4578,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(ctx.adapter.bar1.size),
+        segments::local_bytes_for(ctx.adapter.identity, ctx.adapter.bar1.size),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -11553,5 +11571,163 @@ mod p6_log_gating_tests {
             "perf gate enabled + sample_every=1 must emit the record"
         );
         free_ctx(ctx);
+    }
+}
+
+#[cfg(test)]
+mod identity_statics_qai_tests {
+    //! GB203 identity-statics audit [V] (target/agent-notes/identity-statics.md,
+    //! register items #9/#10/#15): the NodePerfData / AdapterPerfData static
+    //! maxima must come from the per-identity table
+    //! (`nv_win_core::rmapi::identity_statics_for`, keyed by the probed chip
+    //! id), never from the GB202 hardcoded constants. Host-mock sim only — no
+    //! hardware, no VM, no driver load (AGENTS.md §2). Pins: GB202 unchanged
+    //! [O] (regression guard), GB203 2.45 GHz [E-pub NVIDIA public spec],
+    //! unpinned identity conservative 0 [A]; `None` keeps the offline
+    //! default-5090 convention. Serializes on `klog::perf::TEST_LOCK` then
+    //! `live_telemetry::TEST_LOCK` (documented order, klog.rs) and resets the
+    //! telemetry cache so the static fallbacks are deterministic.
+    use super::*;
+    use crate::klog::perf;
+    use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
+    use nv_win_core::gpu::gsp_rpc::GspAbiVersion;
+    use nv_win_core::gpu::ProbedIdentity;
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        perf::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn identity(boot0: u32, boot42: u32) -> ProbedIdentity {
+        ProbedIdentity {
+            boot0,
+            boot42,
+            boot_id: BootId::decode(boot0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    fn test_ctx() -> std::boxed::Box<WddmAdapterContext> {
+        let mut storage = std::boxed::Box::<WddmAdapterContext>::new_zeroed();
+        let p = storage.as_mut_ptr();
+        let mut ctx = unsafe {
+            (&raw mut (*p).dxgk_interface).write(DxgkInterface::empty());
+            (&raw mut (*p).state_lock).write(SpinLock::uninit());
+            (&raw mut (*p).bar0_map).write(MappedBar0::unmapped());
+            (&raw mut (*p).adapter).write(GpuAdapter::new_added());
+            (&raw mut (*p).rm_server).write(RmServer::new());
+            (&raw mut (*p).device_group).write(rm_pool::DeviceGroup::default());
+            (&raw mut (*p).wddm_state).write(WddmState::new());
+            (&raw mut (*p).display).write(DisplayEngine::new());
+            storage.assume_init()
+        };
+        unsafe {
+            ctx.state_lock.init();
+            ctx.dispatch_mutex.init();
+            ctx.paging_mutex.init();
+            ctx.paging_events.init();
+        }
+        ctx
+    }
+
+    fn query(ctx: &mut WddmAdapterContext, kind: QueryAdapterInfoType, out: &mut [u8]) -> i32 {
+        let mut q: DxgkArgQueryAdapterInfo = unsafe { core::mem::zeroed() };
+        q.r#type = kind as u32;
+        q.output_data = out.as_mut_ptr().cast();
+        q.output_data_size = out.len() as u32;
+        unsafe { dxgk_ddi_query_adapter_info(core::ptr::from_mut(ctx).cast(), &mut q) }
+    }
+
+    fn read_u64(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn perf_data_statics_follow_the_probed_identity() {
+        let _g = lock();
+        let _t = crate::live_telemetry::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::live_telemetry::reset_for_tests();
+
+        let gb202 = identity(0x1b2000a1, 0x1b2a1000);
+        let gb203 = identity(0x1b3000a1, 0x1b3a1000);
+        let gb207 = identity(0x1b7000a1, 0x1b7a1000);
+        assert_eq!(gb202.boot_id.chip_id, 0x1b2);
+        assert_eq!(gb203.boot_id.chip_id, 0x1b3);
+        assert_eq!(gb207.boot_id.chip_id, 0x1b7);
+
+        let mut ctx = test_ctx();
+        // (identity, expected GPC max Hz, expected memory max Hz)
+        let cases: [(Option<ProbedIdentity>, u64, u64); 4] = [
+            // None = offline default-5090 convention: unchanged [O].
+            (None, 2_407_000_000, 14_000_000_000),
+            // GB202 regression guard: byte-identical to the old constants [O].
+            (Some(gb202), 2_407_000_000, 14_000_000_000),
+            // GB203: pinned NVIDIA public spec boost 2.45 GHz [E-pub];
+            // memory max carries the GB202 [O] value forward [A-provisional].
+            (Some(gb203), 2_450_000_000, 14_000_000_000),
+            // Unpinned identity: conservative serve-less defaults [A].
+            (Some(gb207), 0, 0),
+        ];
+        for (id, expected_gpc_hz, expected_mem_hz) in cases {
+            ctx.adapter.identity = id;
+
+            // DXGK_NODE_PERFDATA (type 24): Frequency / MaxFrequency /
+            // MaxFrequencyOC at +0x00/+0x08/+0x10. No live session exists in
+            // this fixture, so Frequency is the static fallback.
+            let mut node = [0x55u8; 0x20];
+            assert_eq!(
+                query(&mut ctx, QueryAdapterInfoType::NodePerfData, &mut node),
+                NtStatus::SUCCESS.raw(),
+                "NodePerfData status for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&node, 0x00),
+                expected_gpc_hz,
+                "NodePerfData Frequency fallback for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&node, 0x08),
+                expected_gpc_hz,
+                "NodePerfData MaxFrequency for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&node, 0x10),
+                expected_gpc_hz,
+                "NodePerfData MaxFrequencyOC for {id:?}"
+            );
+
+            // DXGK_ADAPTER_PERFDATA (type 25): MemoryFrequency /
+            // MaxMemoryFrequency / MaxMemoryFrequencyOC at +0x00/+0x08/+0x10.
+            let mut adapter = [0x55u8; 0x38];
+            assert_eq!(
+                query(
+                    &mut ctx,
+                    QueryAdapterInfoType::AdapterPerfData,
+                    &mut adapter
+                ),
+                NtStatus::SUCCESS.raw(),
+                "AdapterPerfData status for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&adapter, 0x00),
+                expected_mem_hz,
+                "AdapterPerfData MemoryFrequency fallback for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&adapter, 0x08),
+                expected_mem_hz,
+                "AdapterPerfData MaxMemoryFrequency for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&adapter, 0x10),
+                expected_mem_hz,
+                "AdapterPerfData MaxMemoryFrequencyOC for {id:?}"
+            );
+        }
+        ctx.adapter.identity = None;
+        crate::live_telemetry::reset_for_tests();
     }
 }

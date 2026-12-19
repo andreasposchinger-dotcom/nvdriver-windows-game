@@ -15,6 +15,11 @@ mod dma;
 pub mod groups;
 mod identity;
 pub use identity::ControlStorage;
+mod identity_statics;
+pub use identity_statics::{
+    identity_statics_for, identity_statics_info, static_identity_class, IdentityStatics,
+    StaticIdentityClass,
+};
 mod packet;
 pub mod process;
 pub mod recovery;
@@ -2532,6 +2537,7 @@ fn segment_description(
     bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
+    identity: Option<ProbedIdentity>,
 ) -> Result<SegmentDescription, NvStatus> {
     use crate::segments;
     if seg_index >= segments::COUNT {
@@ -2549,7 +2555,7 @@ fn segment_description(
             let flags = 0x0008_0000 | if visible { 4 } else { 0 };
             (
                 flags,
-                segments::local_bytes(bar1_size),
+                segments::local_bytes_for(identity, bar1_size),
                 0,
                 if visible { bar1_phys } else { 0 },
             )
@@ -2571,6 +2577,7 @@ pub fn fill_legacy_segment(
     bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
+    identity: Option<ProbedIdentity>,
     version3: bool,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
@@ -2582,7 +2589,7 @@ pub fn fill_legacy_segment(
     if out.len() < stride {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let d = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    let d = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes, identity)?;
     out[base..base + 8].fill(0);
     out[base + 8..base + 16].copy_from_slice(&d.cpu.to_le_bytes());
     out[base + 16..base + 24].copy_from_slice(&d.size.to_le_bytes());
@@ -2605,6 +2612,7 @@ pub fn fill_segment_descriptor4(
     bar1_phys: u64,
     bar1_size: u64,
     coherent_bytes: Option<u64>,
+    identity: Option<ProbedIdentity>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
     if out.len() < 0x58 {
@@ -2615,7 +2623,7 @@ pub fn fill_segment_descriptor4(
         size,
         limit,
         cpu,
-    } = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes)?;
+    } = segment_description(seg_index, bar1_phys, bar1_size, coherent_bytes, identity)?;
     // 1419b5c1a..5d52 owns bits 0..13, 16..20 on this interface.
     let saved = u32::from_le_bytes(out[0..4].try_into().unwrap());
     out[..4].copy_from_slice(&((saved & !0x001f_3fff) | flags).to_le_bytes());
@@ -4487,7 +4495,7 @@ mod tests {
             0
         );
         let mut seg0 = [0u8; 0x60];
-        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, &mut seg0).unwrap();
+        fill_segment_descriptor4(1, 0x3828_0000_0000, 32u64 << 30, None, None, &mut seg0).unwrap();
         assert_eq!(
             u64::from_le_bytes(seg0[0x28..0x30].try_into().unwrap()),
             0x3828_0000_0000
@@ -4515,7 +4523,8 @@ mod tests {
                 let id = u32_at(0x10);
                 assert!((1..=u32_at(0)).contains(&id));
                 let mut desc = [0u8; 0x68];
-                fill_segment_descriptor4(id - 1, 0, 0, None, &mut desc[..stride as usize]).unwrap();
+                fill_segment_descriptor4(id - 1, 0, 0, None, None, &mut desc[..stride as usize])
+                    .unwrap();
                 assert_eq!(
                     u32::from_le_bytes(desc[..4].try_into().unwrap()) & 0x100011,
                     0x100011
@@ -4552,7 +4561,7 @@ mod tests {
             let size = coherent_aperture_bytes(identity, raw);
             assert_eq!(size, Some(expected));
             let mut descriptor = [0xcc; 0x68];
-            fill_segment_descriptor4(0, 0, 0, size, &mut descriptor).unwrap();
+            fill_segment_descriptor4(0, 0, 0, size, identity, &mut descriptor).unwrap();
             for i in [0x10, 0x18] {
                 assert_eq!(descriptor[i..i + 8], expected.to_le_bytes());
             }
@@ -5040,3 +5049,50 @@ mod tests {
 
 #[cfg(test)]
 mod channel_tests;
+
+#[cfg(test)]
+mod identity_statics_segment_tests {
+    //! GB203 identity-statics audit [V] (target/agent-notes/identity-statics.md
+    //! finding F8): the WDDM segment descriptor export must thread the probed
+    //! identity into `segments::local_bytes_for` so the LOCAL segment size is
+    //! bounded by the chip's pinned FB ceiling. GB202/`None` unchanged [O]
+    //! (regression guard + offline default-5090 convention); GB203 ceiling
+    //! 16 GiB [E-pub]; unpinned identity keeps the BAR1-derived bound [A].
+    use super::*;
+    use crate::gpu::chip_arch::{ArchFamily, BootId};
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+
+    fn identity(chip_id: u32) -> ProbedIdentity {
+        let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    /// LOCAL segment (index 1) size field at +0x10 of the descriptor.
+    fn local_size(identity: Option<ProbedIdentity>, bar1_size: u64) -> u64 {
+        let mut desc = [0u8; 0x58];
+        fill_segment_descriptor4(1, 0x3828_0000_0000, bar1_size, None, identity, &mut desc)
+            .unwrap();
+        u64::from_le_bytes(desc[0x10..0x18].try_into().unwrap())
+    }
+
+    #[test]
+    fn segment_descriptor_local_size_follows_the_identity_ceiling() {
+        // GB202 regression guard: the 30 GiB reservation cap still binds [O].
+        assert_eq!(local_size(Some(identity(0x1b2)), 32 << 30), 30 << 30);
+        assert_eq!(local_size(None, 32 << 30), 30 << 30);
+        assert_eq!(local_size(Some(identity(0x1b2)), 16 << 30), 16 << 30);
+        // GB203: correctly-programmed BAR1 (16 GiB) unchanged; a BAR1 above
+        // the pinned 16 GiB FB ceiling [E-pub] is clamped to it.
+        assert_eq!(local_size(Some(identity(0x1b3)), 16 << 30), 16 << 30);
+        assert_eq!(local_size(Some(identity(0x1b3)), 32 << 30), 16 << 30);
+        // Unpinned identity: BAR1-derived bound unchanged [A].
+        assert_eq!(local_size(Some(identity(0x1b7)), 32 << 30), 30 << 30);
+    }
+}

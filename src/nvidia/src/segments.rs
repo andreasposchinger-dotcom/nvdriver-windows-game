@@ -35,6 +35,28 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
     }
 }
 
+/// Identity-aware local segment size: the BAR1-derived size with the 30 GiB
+/// reservation cap (`local_bytes`), additionally bounded by the probed
+/// chip's pinned framebuffer ceiling (`rmapi::identity_statics_for`) so a
+/// chip is never advertised more local memory than its pinned FB size.
+///
+/// The ceiling is defensive: BAR1 physically cannot exceed the card's FB,
+/// so on correctly-programmed hardware this never changes the served value
+/// (GB203: BAR1 <= 16 GiB < 30 GiB cap, ceiling 16 GiB [E-pub] never binds;
+/// GB202: ceiling 32 GiB [E-pub] never binds below the 30 GiB cap). It
+/// guards the invariant against a misprogrammed BAR1 and pins the per-chip
+/// FB sizes in one audited table. `None` identity keeps the offline
+/// default-5090 convention (GB202 class), matching `local_bytes` exactly.
+pub const fn local_bytes_for(identity: Option<crate::gpu::ProbedIdentity>, bar1_bytes: u64) -> u64 {
+    let base = local_bytes(bar1_bytes);
+    let ceiling = crate::rmapi::identity_statics_for(identity).fb_ceiling_bytes;
+    if base < ceiling {
+        base
+    } else {
+        ceiling
+    }
+}
+
 pub const fn aperture_bytes(measured: Option<u64>) -> u64 {
     match measured {
         Some(bytes) => bytes,
@@ -193,5 +215,76 @@ impl Placement {
         let allowed = self.read | self.write;
         (allowed & APERTURE_MASK != 0 && aperture != 0 && size <= aperture)
             || (allowed & LOCAL_MASK != 0 && local != 0 && size <= local)
+    }
+}
+
+#[cfg(test)]
+mod identity_statics_tests {
+    //! GB203 identity-statics audit [V] (target/agent-notes/identity-statics.md
+    //! finding F8): `local_bytes_for` must bound the BAR1-derived local size by
+    //! the probed chip's pinned FB ceiling while leaving every pinned
+    //! identity's served value unchanged on correctly-programmed hardware.
+    use super::*;
+    use crate::gpu::chip_arch::{ArchFamily, BootId};
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+    use crate::gpu::ProbedIdentity;
+
+    fn identity(chip_id: u32) -> ProbedIdentity {
+        let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    #[test]
+    fn gb202_and_none_are_unchanged_regression_guard() {
+        let gb202 = identity(0x1b2);
+        for bar1 in [
+            0u64,
+            1 << 20,
+            256 << 20,
+            16 << 30,
+            30 << 30,
+            32 << 30,
+            64 << 30,
+        ] {
+            // GB202 ceiling (32 GiB [E-pub]) never binds below the existing
+            // 30 GiB reservation cap; None keeps the default-5090 convention.
+            assert_eq!(local_bytes_for(Some(gb202), bar1), local_bytes(bar1));
+            assert_eq!(local_bytes_for(None, bar1), local_bytes(bar1));
+        }
+        // The 30 GiB reservation cap still binds on GB202 (stock advertises
+        // 32,187 MiB; the port deliberately serves 30 GiB pending the
+        // reservation inventory, register #9).
+        assert_eq!(local_bytes_for(Some(gb202), 32 << 30), 30 << 30);
+    }
+
+    #[test]
+    fn gb203_ceiling_is_the_pinned_16_gib() {
+        let gb203 = identity(0x1b3);
+        // Correctly-programmed hardware (BAR1 <= 16 GiB FB): unchanged.
+        assert_eq!(local_bytes_for(Some(gb203), 16 << 30), 16 << 30);
+        assert_eq!(local_bytes_for(Some(gb203), 8 << 30), 8 << 30);
+        assert_eq!(local_bytes_for(Some(gb203), 1 << 20), 1 << 20);
+        // Misprogrammed BAR1 above the pinned FB size [E-pub 16 GB]: the
+        // ceiling binds instead of advertising another chip's memory.
+        assert_eq!(local_bytes_for(Some(gb203), 32 << 30), 16 << 30);
+        assert_eq!(local_bytes_for(Some(gb203), 30 << 30), 16 << 30);
+        assert_eq!(local_bytes_for(Some(gb203), u64::MAX), 16 << 30);
+    }
+
+    #[test]
+    fn unpinned_identity_keeps_the_bar1_derived_bound() {
+        let gb207 = identity(0x1b7);
+        for bar1 in [0u64, 1 << 20, 16 << 30, 32 << 30, u64::MAX] {
+            // [A] No unverified ceiling: BAR1 physically bounds the local
+            // segment, so the existing bound is already conservative.
+            assert_eq!(local_bytes_for(Some(gb207), bar1), local_bytes(bar1));
+        }
     }
 }

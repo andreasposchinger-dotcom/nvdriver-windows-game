@@ -202,18 +202,53 @@ struct ChipSpecs {
 fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
     match family {
-        ArchFamily::Blackwell2 => ChipSpecs {
-            name: b"NVIDIA GeForce RTX 5090\0",
-            short_name: b"GB202-A\0",
-            pci_device_id: 0x2b85,
-            vram_mb: 32 * 1024,
-            bus_width_bits: 512,
-            sm_count: 170,
-            max_threads_per_sm: 1536,
-            cc_major: 12,
-            pcie_gen: 5,
-            pcie_lanes: 16,
-            uses_gsp: true,
+        ArchFamily::Blackwell2 => match identity.map(|id| id.boot_id.chip_id) {
+            // GB203 (chip `0x1b3`): per-chip arm keyed by the probed chip id —
+            // the same identity mechanism as `rmapi::identity_statics` and
+            // `paging_identity_class`. Values are the RTX 5070 Ti (`DEV_2C05`)
+            // pins: `[D]` repo product table (`hardware.rs`) / Linux reference
+            // device tables, `[E-pub]` NVIDIA public specifications. Audit:
+            // `target/agent-notes/identity-statics.md` finding F9.
+            // NOTE [A]: chip `0x1b3` is shared by board variants (RTX 5080
+            // `DEV_2C02` shares GB203); `ProbedIdentity` carries no PCI device
+            // id, so this arm serves the 5070 Ti pins to any GB203 board.
+            // Tracked as an open item in identity-statics.md.
+            Some(0x1b3) => ChipSpecs {
+                name: b"NVIDIA GeForce RTX 5070 Ti\0", // [D]/[E-pub]
+                short_name: b"GB203\0",                // [D]
+                pci_device_id: 0x2c05,                 // [D] DEV_2C05
+                vram_mb: 16 * 1024,                    // [E-pub] 16 GB GDDR7
+                bus_width_bits: 256,                   // [E-pub] 256-bit
+                // [E-pub derived] 8960 CUDA cores / 128 FP32 lanes per
+                // Blackwell SM = 70 SMs. No stock GB203 GR-info capture
+                // exists; entries derived from this count remain [A].
+                sm_count: 70,
+                // [A] Blackwell-family value (GB202 [O]); no GB203-specific
+                // pin exists. Conservative same-family carry-over.
+                max_threads_per_sm: 1536,
+                cc_major: 12,   // [E-pub] compute capability 12.0
+                pcie_gen: 5,    // [E-pub]
+                pcie_lanes: 16, // [E-pub]
+                uses_gsp: true, // [D]/[H] GSP-RM boot observed on GB203
+            },
+            // GB202 (RTX 5090) keeps the verified entry [O]; `None` keeps the
+            // offline default-5090 convention. Every other Blackwell2 chip
+            // (GB205/GB206/GB207/GB20B) is unpinned [A] and keeps the current
+            // representative entry — open item in identity-statics.md; do not
+            // invent per-chip values without a pin.
+            _ => ChipSpecs {
+                name: b"NVIDIA GeForce RTX 5090\0",
+                short_name: b"GB202-A\0",
+                pci_device_id: 0x2b85,
+                vram_mb: 32 * 1024,
+                bus_width_bits: 512,
+                sm_count: 170,
+                max_threads_per_sm: 1536,
+                cc_major: 12,
+                pcie_gen: 5,
+                pcie_lanes: 16,
+                uses_gsp: true,
+            },
         },
         ArchFamily::Volta => ChipSpecs {
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
@@ -1468,5 +1503,129 @@ pub(super) fn dispatch_registered(
             }
         }
         _ => NvStatus::NOT_SUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod identity_statics_tests {
+    //! GB203 identity-statics audit [V] (target/agent-notes/identity-statics.md
+    //! finding F9): `chip_specs` must key the Blackwell2 arm by the probed chip
+    //! id so a GB203 (RTX 5070 Ti, DEV_2C05) is never served the GB202/RTX 5090
+    //! representative specs (name, device id, 32 GB VRAM, 512-bit, 170 SMs).
+    //! Pins: [D] repo product table / Linux reference device tables,
+    //! [E-pub] NVIDIA public specifications. GB202 and `None` keep the
+    //! verified 5090 entry [O] (regression guard + offline default-5090
+    //! convention); other Blackwell2 chips stay on the representative entry
+    //! [A] (open item, no pins exist).
+    use super::*;
+    use crate::gpu::chip_arch::{ArchFamily, BootId};
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+
+    fn identity(chip_id: u32) -> ProbedIdentity {
+        let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+        }
+    }
+
+    #[test]
+    fn gb203_gets_its_pinned_specs() {
+        let specs = chip_specs(Some(identity(0x1b3)));
+        assert_eq!(specs.name, b"NVIDIA GeForce RTX 5070 Ti\0");
+        assert_eq!(specs.short_name, b"GB203\0");
+        assert_eq!(specs.pci_device_id, 0x2c05); // [D] DEV_2C05
+        assert_eq!(specs.vram_mb, 16 * 1024); // [E-pub] 16 GB GDDR7
+        assert_eq!(specs.bus_width_bits, 256); // [E-pub]
+        assert_eq!(specs.sm_count, 70); // [E-pub derived] 8960 / 128
+        assert_eq!(specs.cc_major, 12); // [E-pub] compute capability 12.0
+        assert_eq!(specs.pcie_gen, 5); // [E-pub]
+        assert_eq!(specs.pcie_lanes, 16); // [E-pub]
+        assert!(specs.uses_gsp); // [D]/[H] GSP-RM boot observed on GB203
+    }
+
+    #[test]
+    fn gb202_and_none_keep_the_verified_5090_entry() {
+        for id in [None, Some(identity(0x1b2))] {
+            let specs = chip_specs(id);
+            assert_eq!(specs.name, b"NVIDIA GeForce RTX 5090\0");
+            assert_eq!(specs.short_name, b"GB202-A\0");
+            assert_eq!(specs.pci_device_id, 0x2b85);
+            assert_eq!(specs.vram_mb, 32 * 1024);
+            assert_eq!(specs.bus_width_bits, 512);
+            assert_eq!(specs.sm_count, 170);
+        }
+        // Unpinned Blackwell2 chips keep the representative entry [A]
+        // (status quo; open item in identity-statics.md — no pins exist).
+        let specs = chip_specs(Some(identity(0x1b7)));
+        assert_eq!(specs.pci_device_id, 0x2b85);
+        assert_eq!(specs.vram_mb, 32 * 1024);
+    }
+
+    #[test]
+    fn fb_info_v2_serves_the_identity_vram_size() {
+        // NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE (0x07) is physical VRAM KiB.
+        let mut params = [0u8; 4 + 2 * 8];
+        params[0..4].copy_from_slice(&2u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x07u32.to_le_bytes()); // RAM_SIZE
+        params[12..16].copy_from_slice(&0x05u32.to_le_bytes()); // BUS_WIDTH
+
+        let mut gb203 = params;
+        assert_eq!(
+            handle_fb_info_v2(&chip_specs(Some(identity(0x1b3))), &mut gb203),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(gb203[8..12].try_into().unwrap()),
+            16 * 1024 * 1024,
+            "GB203 RAM_SIZE must be 16 GiB in KiB [E-pub]"
+        );
+        assert_eq!(
+            u32::from_le_bytes(gb203[16..20].try_into().unwrap()),
+            256,
+            "GB203 BUS_WIDTH must be 256-bit [E-pub]"
+        );
+
+        // GB202 regression guard: unchanged 32 GiB / 512-bit [O].
+        let mut gb202 = params;
+        assert_eq!(
+            handle_fb_info_v2(&chip_specs(Some(identity(0x1b2))), &mut gb202),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(gb202[8..12].try_into().unwrap()),
+            32 * 1024 * 1024
+        );
+        assert_eq!(u32::from_le_bytes(gb202[16..20].try_into().unwrap()), 512);
+    }
+
+    #[test]
+    fn gpu_name_serves_the_identity_name() {
+        // Long name lands at +0x04 (4-byte flags prefix), short name at +0x00.
+        let mut long = [0xAAu8; 68];
+        assert_eq!(
+            handle_gpu_name(&chip_specs(Some(identity(0x1b3))), false, &mut long),
+            NvStatus::OK
+        );
+        assert_eq!(&long[4..4 + 27], b"NVIDIA GeForce RTX 5070 Ti\0");
+
+        let mut short = [0xAAu8; 64];
+        assert_eq!(
+            handle_gpu_name(&chip_specs(Some(identity(0x1b3))), true, &mut short),
+            NvStatus::OK
+        );
+        assert_eq!(&short[0..6], b"GB203\0");
+
+        // GB202 regression guard [O].
+        let mut long202 = [0xAAu8; 68];
+        assert_eq!(
+            handle_gpu_name(&chip_specs(Some(identity(0x1b2))), false, &mut long202),
+            NvStatus::OK
+        );
+        assert_eq!(&long202[4..4 + 24], b"NVIDIA GeForce RTX 5090\0");
     }
 }
