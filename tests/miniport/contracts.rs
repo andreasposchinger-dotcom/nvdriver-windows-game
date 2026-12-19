@@ -6346,3 +6346,190 @@ fn installed_directory_requires_coherent_readback_and_successful_release() {
 
 #[path = "primary.rs"]
 mod primary;
+
+// ---------------------------------------------------------------------------
+// Stage-1 0x10E follow-up (independent pre-live review finding F-1,
+// additive): every StartDevice clean-fail exit (DispFail / PgGate) must tear
+// down the live GSP-RM session BEFORE release_device_info unmaps BAR0, so a
+// clean fail leaves no live GSP-RM session, no firmware-held DMA
+// registrations and no mapped BARs. These tests drive the exact helper the
+// gate paths call (`unwind_live_gsp_on_clean_fail`, kernel-wddm/src/dxgk.rs)
+// with host-heap BAR0/DMA fixtures; no hardware, no driver load.
+// ---------------------------------------------------------------------------
+
+/// Post-start_gsp live-session shape on a host-heap BAR0: session pool
+/// block + mapped BAR0 + coherent shm DMA, with the RISC-V CPUCTL register
+/// pre-set to HALTED (ACTIVE clear) so `stop_live` skips the GSP_UNLOAD
+/// wire wait and takes the halted release path deterministically.
+fn live_gsp_fixture(ctx: &mut WddmAdapterContext) -> *mut GspRuntimeSession {
+    let session = unsafe { GspRuntimeSession::alloc_uninit() };
+    assert!(!session.is_null());
+    ctx.gsp_session = session;
+    let bar = nv_win_abi::wddm::PciResourceBar {
+        bar_index: 0,
+        flags: 0,
+        physical_address: 0x1000,
+        size: 0x112000, // covers NV_PGSP_RISCV_CPUCTL (0x111388)
+    };
+    ctx.bar0_map = unsafe { MappedBar0::map(bar) }.unwrap();
+    ctx.bar0_map.write32(
+        nv_win_core::gpu::gsp_boot::NV_PGSP_RISCV_CPUCTL,
+        nv_win_core::gpu::gsp_boot::RISCV_CPUCTL_HALTED,
+    );
+    let s = unsafe { &mut *session };
+    s.fsp_sent = true;
+    s.shm_dma = unsafe { crate::dma::DmaAllocation::alloc_coherent(4096, u64::MAX) };
+    assert!(s.shm_dma.is_some());
+    session
+}
+
+/// Common clean-fail shape (both gates): GSP-RM live (fsp_sent + shm DMA),
+/// BAR0 mapped. The unwind must run `stop_live` while BAR0 is still mapped,
+/// release the session DMA on the halted path, and leave no live session
+/// state; the subsequent release_device_info then unmaps BAR0.
+#[test]
+fn clean_fail_teardown_stops_live_gsp_before_bar0_unmap() {
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        let session = live_gsp_fixture(ctx);
+        // session pool block + BAR0 mapping + shm DMA
+        assert_eq!(crate::host::pool_balance(), base + 3);
+        unsafe { unwind_live_gsp_on_clean_fail(ctx) };
+        let s = unsafe { &*session };
+        assert!(
+            !s.ready && !s.fsp_sent,
+            "clean fail must not leave a live GSP-RM session"
+        );
+        assert!(
+            s.shm_dma.is_none(),
+            "halted teardown must release the session DMA"
+        );
+        // Teardown ran while BAR0 was still mapped (stop_live needs MMIO).
+        assert_ne!(ctx.bar0_map.read32(0), u32::MAX);
+        assert_eq!(crate::host::pool_balance(), base + 2);
+        // The gate paths then unmap BAR0 via release_device_info.
+        unsafe { release_device_info(ctx) };
+        assert_eq!(ctx.bar0_map.read32(0), u32::MAX);
+        assert_eq!(crate::host::pool_balance(), base + 1);
+        unsafe { GspRuntimeSession::destroy(session) };
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
+    });
+}
+
+/// Bus-drop shape: BAR0 already unmapped (read32 returns the u32::MAX
+/// sentinel). `stop_live` must still clear the live session state and
+/// release the DMA instead of leaving fsp_sent set.
+#[test]
+fn clean_fail_teardown_handles_bus_dropped_bar0() {
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        let session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!session.is_null());
+        ctx.gsp_session = session;
+        // BAR0 left unmapped on purpose.
+        let s = unsafe { &mut *session };
+        s.fsp_sent = true;
+        s.ready = true;
+        s.shm_dma = unsafe { crate::dma::DmaAllocation::alloc_coherent(4096, u64::MAX) };
+        assert_eq!(crate::host::pool_balance(), base + 2);
+        unsafe { unwind_live_gsp_on_clean_fail(ctx) };
+        let s = unsafe { &*session };
+        assert!(!s.ready && !s.fsp_sent);
+        assert!(s.shm_dma.is_none(), "bus-drop path must still release DMA");
+        assert_eq!(crate::host::pool_balance(), base + 1);
+        unsafe { GspRuntimeSession::destroy(session) };
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
+    });
+}
+
+/// DispFail shape: the display channel alloc was rejected, so the manager
+/// exists but is not ready — the unwind must skip release_live yet still
+/// stop the live GSP-RM session (GSP_UNLOAD also tears down the stale
+/// step-2 pushbuffer registration of the incident shape).
+#[test]
+fn clean_fail_dispfail_shape_skips_unready_display_channel() {
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        let session = live_gsp_fixture(ctx);
+        ctx.disp_channel = unsafe { DispChannelManager::alloc_uninit() };
+        assert!(!ctx.disp_channel.is_null());
+        assert!(!unsafe { &*ctx.disp_channel }.ready);
+        assert_eq!(crate::host::pool_balance(), base + 4);
+        unsafe { unwind_live_gsp_on_clean_fail(ctx) };
+        let s = unsafe { &*session };
+        assert!(!s.ready && !s.fsp_sent && s.shm_dma.is_none());
+        assert!(!unsafe { &*ctx.disp_channel }.ready);
+        assert_eq!(crate::host::pool_balance(), base + 3);
+        unsafe { release_device_info(ctx) };
+        unsafe { DispChannelManager::destroy(ctx.disp_channel) };
+        ctx.disp_channel = null_mut();
+        unsafe { GspRuntimeSession::destroy(session) };
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
+    });
+}
+
+/// PgGate shape: the display alloc succeeded (ready manager with both
+/// pushbuffers registered) and GSP-RM is ready. The unwind must run
+/// release_live (GSP-RM free + pushbuffer free while GSP-RM lives) and then
+/// stop_live. The fixture wires no shm DMA, so the GSP_UNLOAD wire push
+/// fails cleanly on the null shm and the pre-set HALTED flag ends the wait
+/// after one iteration.
+#[test]
+fn clean_fail_pggate_shape_releases_ready_display_channel() {
+    with_adapter(|ctx| {
+        let base = crate::host::pool_balance();
+        let session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!session.is_null());
+        ctx.gsp_session = session;
+        let bar = nv_win_abi::wddm::PciResourceBar {
+            bar_index: 0,
+            flags: 0,
+            physical_address: 0x1000,
+            size: 0x112000,
+        };
+        ctx.bar0_map = unsafe { MappedBar0::map(bar) }.unwrap();
+        ctx.bar0_map.write32(
+            nv_win_core::gpu::gsp_boot::NV_PGSP_RISCV_CPUCTL,
+            nv_win_core::gpu::gsp_boot::RISCV_CPUCTL_HALTED,
+        );
+        {
+            let s = unsafe { &mut *session };
+            s.ready = true;
+            s.fsp_sent = false;
+        }
+        ctx.disp_channel = unsafe { DispChannelManager::alloc_uninit() };
+        assert!(!ctx.disp_channel.is_null());
+        unsafe {
+            core::ptr::write(
+                ctx.disp_channel,
+                DispChannelManager::offline_manager_for_tests(),
+            )
+        };
+        assert!(unsafe { &*ctx.disp_channel }.ready);
+        // session + BAR0 + manager + 2 pushbuffer DMA rings
+        assert_eq!(crate::host::pool_balance(), base + 5);
+        unsafe { unwind_live_gsp_on_clean_fail(ctx) };
+        let dc = unsafe { &*ctx.disp_channel };
+        assert!(!dc.ready, "release_live must clear the ready flag");
+        assert!(
+            dc.channels.iter().all(|ch| !ch.present),
+            "release_live must retire both channels"
+        );
+        // The two pushbuffer DMA rings were freed by release_live.
+        assert_eq!(crate::host::pool_balance(), base + 3);
+        let s = unsafe { &*session };
+        assert!(
+            !s.ready && !s.fsp_sent,
+            "stop_live must end the live session"
+        );
+        unsafe { release_device_info(ctx) };
+        unsafe { DispChannelManager::destroy(ctx.disp_channel) };
+        ctx.disp_channel = null_mut();
+        unsafe { GspRuntimeSession::destroy(session) };
+        ctx.gsp_session = null_mut();
+        assert_eq!(crate::host::pool_balance(), base);
+    });
+}

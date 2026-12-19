@@ -2169,6 +2169,52 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
     ctx.bar1_size = 0;
 }
 
+/// Stage-1 0x10E follow-up (independent pre-live review finding F-1,
+/// `target/agent-notes/prelive-review.md` §3): unwind a live GSP-RM session
+/// on a StartDevice clean-fail exit BEFORE `release_device_info` unmaps
+/// BAR0. Previously the DispFail/PgGate gate paths returned with GSP-RM
+/// still running — WPR2 left locked (a same-boot re-attempt then failed the
+/// `is_wpr2_up` pre-flight with STATE_IN_USE) and firmware still holding
+/// DMA registrations (e.g. the display pushbuffer registered in
+/// `disp_channel::allocate_live` step 2 before the step-3 alloc rejection
+/// of the incident shape) that `DxgkDdiRemoveDevice` would free underneath
+/// the running firmware.
+///
+/// Order mirrors `dxgk_ddi_stop_device`: (1) free the display-channel GSP-RM
+/// objects and pushbuffers while GSP-RM is still live, (2) `stop_live`
+/// (GSP_UNLOAD -> wait RISC-V HALTED -> release session DMA only when
+/// halted; otherwise the DMA stays pinned with a `GspLeakDm` klog) — all
+/// while BAR0 is still mapped. The hw_exec/disp_channel pool blocks are
+/// left for `DxgkDdiRemoveDevice`: AddDevice allocated them once and a
+/// failed StartDevice can be re-attempted without an intervening
+/// RemoveDevice.
+///
+/// PASSIVE_LEVEL, exclusive StartDevice lifecycle, BAR0 mapped.
+unsafe fn unwind_live_gsp_on_clean_fail(ctx: &mut WddmAdapterContext) {
+    // 1. Display channels: GSP-RM free + pushbuffer free while GSP-RM lives.
+    if !ctx.disp_channel.is_null() && !ctx.gsp_session.is_null() {
+        let dc = unsafe { &mut *ctx.disp_channel };
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        if dc.ready && gsp.ready {
+            let _disp_gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
+            unsafe { dc.release_live(gsp, &mut ctx.bar0_map) };
+        }
+    }
+    // 2. GSP-RM session: GSP_UNLOAD -> HALTED wait -> DMA release.
+    if !ctx.gsp_session.is_null() {
+        let gsp = unsafe { &mut *ctx.gsp_session };
+        let was_live = gsp.ready || gsp.fsp_sent;
+        unsafe { gsp.stop_live(&mut ctx.bar0_map) };
+        klog::record(
+            b"GspClean",
+            u64::from(was_live),
+            u64::from(gsp.ready),
+            u64::from(gsp.fsp_sent),
+            0,
+        );
+    }
+}
+
 /// Fresh GB202 device. 140680460 takes the low revision byte and
 /// two full IDs. The snapshot is the header read from this device's PDO.
 /// 14019C180 reacquires the PCI token for STB separately from BAR discovery.
@@ -2572,19 +2618,27 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             0,
             0,
         );
+        // Reviewer F-1: stop the live GSP-RM session (display-channel
+        // GSP-RM free + GSP_UNLOAD) BEFORE release_device_info unmaps BAR0,
+        // so the clean fail leaves no live session and no firmware-held DMA
+        // registrations behind.
+        unsafe { unwind_live_gsp_on_clean_fail(ctx) };
         unsafe { release_device_info(ctx) };
         return NtStatus::from_nv_status(nv).raw();
     }
 
-    // Fix (c): paging servability gate. The driver advertises GPU-MMU paging
-    // (GpuMmuCaps flags/VA levels, DriverCaps MemoryManagementCaps, paging
-    // node) unconditionally, but the FLUSH_TLB path can only build its channel
-    // flush command for identities whose preemption caps came from the
-    // verified GB202/R620 producer (native_preemption_for_model). On any other
-    // identity (e.g. the GB203 stage-1 card, chip 0x1b3) dxgmms2 issues
-    // FLUSH_TLB requests this driver cannot serve. Fail StartDevice earlier
-    // instead of advertising what we cannot serve; remove this gate only when
-    // a verified non-GB202 flush producer exists.
+    // Fix (c): paging servability gate. The paging advertisement is filled
+    // per probed identity from the shared table (`rmapi::paging_caps_for`,
+    // stage-1 follow-up closing review finding A4), and the FLUSH_TLB path
+    // can only build its channel flush command for identities whose
+    // preemption caps came from the verified GB202/R620 producer
+    // (native_preemption_for_model) — both sides consume the same
+    // `paging_identity_class` table, pinned by test. On any unserved
+    // identity (e.g. the GB203 stage-1 card, chip 0x1b3) dxgmms2 would
+    // issue FLUSH_TLB requests this driver cannot serve, so fail StartDevice
+    // before VidMm setup; remove this gate only when a verified non-GB202
+    // flush producer exists AND the table entry for that class is updated
+    // from a stock capture at the same time.
     if !ctx.preemption_caps.paging_flush_servable() {
         klog::record(
             b"PgGate",
@@ -2593,6 +2647,9 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             u64::from(u8::from(ctx.preemption_caps.wide_signal)),
             0,
         );
+        // Reviewer F-1: same teardown as DispFail — stop the live GSP-RM
+        // session BEFORE release_device_info unmaps BAR0.
+        unsafe { unwind_live_gsp_on_clean_fail(ctx) };
         unsafe { release_device_info(ctx) };
         return NtStatus::NOT_SUPPORTED.raw();
     }
