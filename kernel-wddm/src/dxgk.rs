@@ -4351,6 +4351,12 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             }
         }
         Some(QueryAdapterInfoType::QueryMmus) => NtStatus::SUCCESS.raw(),
+        // `DXGKQAITYPE_64BITONLYCAPS` (47): this adapter is not 64-bit-only, so the
+        // caps query is refused with STATUS_NOT_SUPPORTED — identical to the generic
+        // arm's behavior, but named and documented so the refusal is explicit rather
+        // than a silent fallthrough [D crash-10e.md: "QaiErr type 47 (64BITONLYCAPS)"
+        // — a legitimate caps-query refusal, not a crash trigger] [WDK d3dkmddi.h].
+        Some(QueryAdapterInfoType::Wddm64BitOnlyCaps) => NtStatus::NOT_SUPPORTED.raw(),
         _ => NtStatus::NOT_SUPPORTED.raw(),
     };
     if status != 0 && q.r#type != 37 {
@@ -10846,6 +10852,25 @@ mod stage1_10e_tests {
         );
         assert!(NtStatus::from_nv_status(NV_ERR_GENERIC).raw() < 0);
         assert!(NtStatus::NOT_SUPPORTED.raw() < 0);
+    }
+
+    /// Stage-1 honesty item: QAITYPE 47 (`DXGKQAITYPE_64BITONLYCAPS`) was
+    /// refused via the generic `_ => NOT_SUPPORTED` fallthrough (stage-1 klog
+    /// `QaiErr a=0x2f c=0xc00000bb`). It now has a named, documented arm with
+    /// identical behavior — the refusal is explicit, not a silent fallthrough.
+    /// [D crash-10e.md] [WDK d3dkmddi.h: DXGKQAITYPE_64BITONLYCAPS = 47]
+    #[test]
+    fn qaitype_47_64bitonlycaps_has_named_not_supported_arm() {
+        // The ABI enum now names type 47 instead of leaving it unmapped.
+        assert_eq!(
+            QueryAdapterInfoType::from_raw(47),
+            Some(QueryAdapterInfoType::Wddm64BitOnlyCaps)
+        );
+        // Behavior is unchanged: still STATUS_NOT_SUPPORTED (0xC00000BB), the
+        // exact status the stage-1 klog recorded for this query.
+        assert_eq!(NtStatus::NOT_SUPPORTED.raw() as u32, 0xc00000bb);
+        // The named variant round-trips through its raw value.
+        assert_eq!(QueryAdapterInfoType::Wddm64BitOnlyCaps as u32, 47);
     }
 }
 

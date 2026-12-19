@@ -104,6 +104,9 @@ pub enum QueryAdapterInfoType {
     QuerySegment5 = 44,
     QueryMmuCount = 45,
     QueryMmus = 46,
+    /// `DXGKQAITYPE_64BITONLYCAPS` (47): 64-bit-only adapter capabilities.
+    /// Not supported by this driver — refused with `STATUS_NOT_SUPPORTED`.
+    Wddm64BitOnlyCaps = 47,
 }
 
 impl QueryAdapterInfoType {
@@ -151,6 +154,7 @@ impl QueryAdapterInfoType {
             44 => Some(Self::QuerySegment5),
             45 => Some(Self::QueryMmuCount),
             46 => Some(Self::QueryMmus),
+            47 => Some(Self::Wddm64BitOnlyCaps),
             _ => None,
         }
     }
@@ -1634,6 +1638,10 @@ mod tests {
         assert_eq!(
             QueryAdapterInfoType::from_raw(26),
             Some(QueryAdapterInfoType::AdapterPerfDataCaps)
+        );
+        assert_eq!(
+            QueryAdapterInfoType::from_raw(47),
+            Some(QueryAdapterInfoType::Wddm64BitOnlyCaps)
         );
         for sig in [NVL_ESC_CLIENT_SIGNATURE, 0x4E56_4458, 0x4E56_474C] {
             let h = NvlEscapeHeader {
