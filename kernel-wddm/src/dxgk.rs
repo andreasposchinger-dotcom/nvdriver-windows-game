@@ -4043,41 +4043,17 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 0x20 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
-                // Read-only live query (default ON): current GPCCLK from GSP-RM via
-                // NV2080_CTRL_CMD_CLK_GET_INFO_V2; static fallback when unavailable.
+                // Read-only live query (default ON): current GPCCLK served from the
+                // live-telemetry TTL cache (GSP-RM CLK_GET_INFO_V2, polled at most
+                // once per 100 ms so this DDI never blocks on the ring); documented
+                // static fallback when no live value exists.
                 let mut hz: u64 = 2_407_000_000;
-                if !ctx.gsp_session.is_null() {
-                    use nv_win_core::gpu::gsp_clk_perf as clk;
-                    let raw = unsafe {
-                        ExAllocatePool2(
-                            POOL_FLAG_NON_PAGED,
-                            clk::QUERY_SCRATCH_BYTES,
-                            NVWIN_POOL_TAG,
-                        )
-                    };
-                    if !raw.is_null() {
-                        let ctx_mut =
-                            unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-                        let scratch = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                raw.cast::<u8>(),
-                                clk::QUERY_SCRATCH_BYTES,
-                            )
-                        };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
-                        if !ctx_mut.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
-                            if let Some(sample) =
-                                gsp.query_live_clock_perf(&mut ctx_mut.bar0_map, scratch)
-                                && let Some(mhz) = sample.gpc_mhz
-                                && mhz > 0
-                            {
-                                hz = u64::from(mhz) * 1_000_000;
-                            }
-                        }
-                        drop(_gsp_guard);
-                        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
-                    }
+                unsafe { crate::live_telemetry::refresh_if_due(miniport_device_context.cast()) };
+                if let Some(t) = crate::live_telemetry::read_for(miniport_device_context as u64)
+                    && let Some(mhz) = t.gpc_mhz
+                    && mhz > 0
+                {
+                    hz = u64::from(mhz) * 1_000_000;
                 }
                 let out = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -4098,40 +4074,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             if q.output_data.is_null() || q.output_data_size < 0x35 {
                 NtStatus::INVALID_PARAMETER.raw()
             } else {
+                // Live values (default ON) served from the live-telemetry TTL cache
+                // (MCLK via CLK_GET_INFO_V2, temperature via THERM_POLICY_GET_STATUS,
+                // polled at most once per 100 ms); documented static fallbacks per
+                // field when no live value exists.
                 let mut temp_deci_c: u32 = 0;
                 let mut mem_hz: u64 = 14_000_000_000;
-                if !ctx.gsp_session.is_null() {
-                    const THERM_BUF_LEN: usize = 0xcfc;
-                    let raw = unsafe {
-                        ExAllocatePool2(POOL_FLAG_NON_PAGED, THERM_BUF_LEN, NVWIN_POOL_TAG)
-                    };
-                    if !raw.is_null() {
-                        let ctx_mut =
-                            unsafe { &mut *miniport_device_context.cast::<WddmAdapterContext>() };
-                        let scratch = unsafe {
-                            core::slice::from_raw_parts_mut(raw.cast::<u8>(), THERM_BUF_LEN)
-                        };
-                        let _gsp_guard = GspLockGuard::acquire(&ctx_mut.gsp_lock);
-                        if !ctx_mut.gsp_session.is_null() {
-                            let gsp = unsafe { &mut *ctx_mut.gsp_session };
-                            if let Some(t) = unsafe {
-                                gsp.query_live_temp_deci_c(&mut ctx_mut.bar0_map, scratch)
-                            } {
-                                temp_deci_c = t;
-                            }
-                            // Read-only live query (default ON): current MCLK from GSP-RM
-                            // via NV2080_CTRL_CMD_CLK_GET_INFO_V2; static fallback below.
-                            // THERM_BUF_LEN (0xcfc) >= QUERY_SCRATCH_BYTES (1544).
-                            if let Some(sample) =
-                                gsp.query_live_clock_perf(&mut ctx_mut.bar0_map, scratch)
-                                && let Some(mhz) = sample.mem_mhz
-                                && mhz > 0
-                            {
-                                mem_hz = u64::from(mhz) * 1_000_000;
-                            }
-                        }
-                        drop(_gsp_guard);
-                        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+                unsafe { crate::live_telemetry::refresh_if_due(miniport_device_context.cast()) };
+                if let Some(t) = crate::live_telemetry::read_for(miniport_device_context as u64) {
+                    if let Some(m) = t.mem_mhz
+                        && m > 0
+                    {
+                        mem_hz = u64::from(m) * 1_000_000;
+                    }
+                    if let Some(d) = t.temp_deci_c {
+                        temp_deci_c = d;
                     }
                 }
                 let out = unsafe {

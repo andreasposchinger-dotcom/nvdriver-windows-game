@@ -13,6 +13,7 @@ pub mod hw_exec;
 #[cfg(not(test))]
 mod intrinsics;
 pub mod klog;
+pub mod live_telemetry;
 pub mod nt;
 pub mod pci;
 pub mod sync;

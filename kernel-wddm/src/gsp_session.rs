@@ -2084,32 +2084,29 @@ impl GspRuntimeSession {
     /// Queries live GPU temperature in deci-Celsius (`1 = 0.1 C`, matching `DXGK_ADAPTER_PERFDATA`)
     /// from the live RTX 5090 GSP-RM via `NV2080_CTRL_CMD_THERM_POLICY_GET_STATUS` (`0x2080_852b`,
     /// `0xcfc` B). Uses caller-provided NonPagedPool `params_buf` to keep stack usage minimal.
+    ///
+    /// The wire codec lives in `nv_win_core::gpu::gsp_telemetry` (extracted unchanged from
+    /// this function's original live-derived [O] implementation); the GB202 TjMax constant
+    /// is a per-chip pin — other architectures are unverified [A].
     #[inline(never)]
     pub unsafe fn query_live_temp_deci_c(
         &mut self,
         bar0: &mut MappedBar0,
         params_buf: &mut [u8],
     ) -> Option<u32> {
-        const THERM_POLICY_STATUS_CMD: u32 = 0x2080_852b;
-        const THERM_POLICY_STATUS_LEN: usize = 0xcfc;
-        const TJMAX_24_8: i32 = 90 * 256; // 90.0 C GB202 TjMax (T.Limit reference)
+        use nv_win_core::gpu::gsp_telemetry as tele;
+        const TJMAX_24_8: i32 = 90 * 256; // 90.0 C GB202 TjMax (T.Limit reference) [A: per-chip]
 
-        if !self.ready || params_buf.len() < THERM_POLICY_STATUS_LEN {
+        if !self.ready || params_buf.len() < tele::LEN_THERM_POLICY_GET_STATUS {
             return None;
         }
-        let buf = &mut params_buf[..THERM_POLICY_STATUS_LEN];
+        let buf = &mut params_buf[..tele::LEN_THERM_POLICY_GET_STATUS];
         zero_bytes(buf);
-        buf[0..4].copy_from_slice(&0x3u32.to_le_bytes());
-        match self.forward_rm_control_live(bar0, THERM_POLICY_STATUS_CMD, buf) {
-            Ok(NvStatus::OK) => {
-                let t_limit_24_8 = i32::from_le_bytes(buf[0x2e0..0x2e4].try_into().unwrap());
-                if t_limit_24_8 <= 0 || t_limit_24_8 > 100 * 256 {
-                    return None;
-                }
-                let temp_24_8 = TJMAX_24_8.saturating_sub(t_limit_24_8);
-                let deci_c = ((i64::from(temp_24_8) * 10 + 128) / 256).clamp(0, 1250) as u32;
-                Some(deci_c)
-            }
+        if !tele::encode_therm_policy_status_req(buf) {
+            return None;
+        }
+        match self.forward_rm_control_live(bar0, tele::CMD_THERM_POLICY_GET_STATUS, buf) {
+            Ok(NvStatus::OK) => tele::decode_therm_policy_status_deci_c(buf, TJMAX_24_8),
             _ => None,
         }
     }

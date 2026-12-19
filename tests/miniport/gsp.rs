@@ -1287,6 +1287,413 @@ fn live_clock_perf_query_rejects_short_scratch_and_unready_session() {
     assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 0);
 }
 
+// ---- Live telemetry TTL cache poll (live_telemetry::poll_locked) ----
+
+/// Injects one flat `GSP_RM_CONTROL` reply that may span several msgq pages
+/// (full control-length params), returning the next free page slot. `status`
+/// is written to both the RPC result and the RM header status (0 = OK).
+fn inject_control_reply_spanned(
+    f: &mut Fixture,
+    start_slot: u32,
+    seq: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    status: u32,
+    params: &[u8],
+) -> u32 {
+    use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
+    let hdr = RmControlHeader {
+        client,
+        object,
+        cmd,
+        status,
+        params_size: params.len() as u32,
+        flags: 0,
+        metadata: [0; 2],
+    };
+    let mut body = std::vec![0u8; RM_CONTROL_HEADER_BYTES + params.len()];
+    let total = hdr.encode(params, &mut body).unwrap();
+    let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+    rpc.rpc_result = status;
+    rpc.rpc_result_private = 0;
+    let need = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + total;
+    let pages = need.div_ceil(MSG_PAGE_BYTES);
+    let mut staging = std::vec![0u8; pages * MSG_PAGE_BYTES];
+    let (_, count) = pack_message_620(
+        &mut staging,
+        NVDM_TYPE_RM_RPC,
+        &rpc,
+        &body[..total],
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(count as usize, pages);
+    for i in 0..count as usize {
+        let o = i * MSG_PAGE_BYTES;
+        f.page(start_slot + i as u32)
+            .copy_from_slice(&staging[o..o + MSG_PAGE_BYTES]);
+    }
+    start_slot + count
+}
+
+/// Sets up a ready session on a fresh fixture with the standard test handles.
+fn ready_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.static_info.internal_client = 11;
+    s.static_info.internal_device = 22;
+    s.internal_subdevice = 33;
+    f
+}
+
+/// Builds the standard clk/pstate/temp reply triple (1500 MHz GPC, 6001 MHz
+/// MCLK, P2, 3 C T.Limit margin -> 87.0 C) and injects it at `slot` with
+/// sequence numbers starting at `seq`. Returns the next free slot and seq.
+fn inject_clk_pstate_temp_replies(f: &mut Fixture, mut slot: u32, mut seq: u32) -> (u32, u32) {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    use nv_win_core::gpu::gsp_telemetry as tele;
+    let mut clk_params = std::vec![0u8; clk::LEN_CLK_GET_INFO_V2];
+    assert!(clk::encode_clk_get_info_v2_req(&mut clk_params));
+    clk_params[8 + 8..8 + 12].copy_from_slice(&1_500_000u32.to_le_bytes());
+    clk_params[8 + 48 + 8..8 + 48 + 12].copy_from_slice(&6_001_000u32.to_le_bytes());
+    slot = inject_control_reply_spanned(
+        f,
+        slot,
+        seq,
+        11,
+        33,
+        clk::CMD_CLK_GET_INFO_V2,
+        0,
+        &clk_params,
+    );
+    seq += 1;
+    let mut ps_params = std::vec![0u8; clk::LEN_PERF_GET_CURRENT_PSTATE];
+    ps_params[0..4].copy_from_slice(&(1u32 << 2).to_le_bytes());
+    slot = inject_control_reply_spanned(
+        f,
+        slot,
+        seq,
+        11,
+        33,
+        clk::CMD_PERF_GET_CURRENT_PSTATE,
+        0,
+        &ps_params,
+    );
+    seq += 1;
+    let mut th_params = std::vec![0u8; tele::LEN_THERM_POLICY_GET_STATUS];
+    th_params[0x2e0..0x2e4].copy_from_slice(&(3u32 * 256).to_le_bytes());
+    slot = inject_control_reply_spanned(
+        f,
+        slot,
+        seq,
+        11,
+        33,
+        tele::CMD_THERM_POLICY_GET_STATUS,
+        0,
+        &th_params,
+    );
+    seq += 1;
+    (slot, seq)
+}
+
+#[test]
+fn telemetry_poll_publishes_clk_pstate_temp_and_skips_power_when_gate_off() {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    use nv_win_core::gpu::gsp_telemetry as tele;
+    let _g = crate::live_telemetry::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::live_telemetry::reset_for_tests();
+    let mut f = ready_fixture();
+    let (slot, _) = inject_clk_pstate_temp_replies(&mut f, 0, 0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot);
+
+    let mut scratch = std::vec![0u8; crate::live_telemetry::REFRESH_SCRATCH_BYTES];
+    let owner = 0xAAAA_0001u64;
+    let s = unsafe { &mut *f.session };
+    crate::live_telemetry::poll_locked(s, &mut f.bar, &mut scratch, false, 1_000_000, owner);
+
+    let t = crate::live_telemetry::read_for(owner).expect("owner reads its cache");
+    assert_eq!(t.gpc_mhz, Some(1500));
+    assert_eq!(t.mem_mhz, Some(6001));
+    assert_eq!(t.pstate, Some(2));
+    assert_eq!(t.temp_deci_c, Some(870));
+    assert_eq!(t.power_mw, None, "gate off: no power query is sent");
+    assert_eq!(t.power_cap_mw, None, "gate off: no power query is sent");
+    assert_eq!(t.refresh_failures, 0);
+    // Exactly three requests (clk, pstate, temp) — no power controls.
+    assert_eq!(unsafe { &*f.session }.rpc_seq, 3);
+    let mut req = [0u8; 0x28];
+    let (_, _, cmd0, _) = read_cmdq_control_request(&mut f, 0, &mut req);
+    let (_, _, cmd1, _) = read_cmdq_control_request(&mut f, 1, &mut req);
+    let (_, _, cmd2, _) = read_cmdq_control_request(&mut f, 2, &mut req);
+    assert_eq!(
+        [cmd0, cmd1, cmd2],
+        [
+            clk::CMD_CLK_GET_INFO_V2,
+            clk::CMD_PERF_GET_CURRENT_PSTATE,
+            tele::CMD_THERM_POLICY_GET_STATUS,
+        ]
+    );
+    crate::live_telemetry::reset_for_tests();
+}
+
+#[test]
+fn telemetry_poll_power_gate_discovers_then_polls_steady_state() {
+    use nv_win_core::gpu::gsp_telemetry as tele;
+    let _g = crate::live_telemetry::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::live_telemetry::reset_for_tests();
+    let owner = 0xAAAA_0002u64;
+    let mut scratch = std::vec![0u8; crate::live_telemetry::REFRESH_SCRATCH_BYTES];
+
+    // ---- Poll 1: discovery probes + steady state in one pass (8 requests). ----
+    let mut f = ready_fixture();
+    let (mut slot, mut seq) = inject_clk_pstate_temp_replies(&mut f, 0, 0);
+    // a612 reply: channel mask 0x83 @ +0x08.
+    let mut mon_info = std::vec![0u8; tele::LEN_PMGR_PWR_MONITOR_GET_INFO];
+    mon_info[0x08..0x0c].copy_from_slice(&0x83u32.to_le_bytes());
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        seq,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_MONITOR_GET_INFO,
+        0,
+        &mon_info,
+    );
+    seq += 1;
+    // a618 reply: policyIdxs[0] present (@0x28 != 0xff) -> semantic hint 1.
+    let mut pol_info = std::vec![0xffu8; tele::LEN_PMGR_PWR_POLICY_GET_INFO];
+    pol_info[0x28] = 7;
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        seq,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_POLICY_GET_INFO,
+        0,
+        &pol_info,
+    );
+    seq += 1;
+    // a61f candidate reply: cap 575_000 mW @ +0x04 (plausible -> index 1 chosen).
+    let mut cap_params = std::vec![0u8; tele::LEN_PMGR_PWR_POLICY_LIMIT_GET];
+    cap_params[0x04..0x08].copy_from_slice(&575_000u32.to_le_bytes());
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        seq,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+        0,
+        &cap_params,
+    );
+    seq += 1;
+    // a613 reply: board power 45_250 mW @ +0x08.
+    let mut pwr_params = std::vec![0u8; tele::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+    pwr_params[0x08..0x0c].copy_from_slice(&45_250u32.to_le_bytes());
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        seq,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        0,
+        &pwr_params,
+    );
+    seq += 1;
+    // a61f steady-state cap read.
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        seq,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+        0,
+        &cap_params,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot);
+
+    let s = unsafe { &mut *f.session };
+    crate::live_telemetry::poll_locked(s, &mut f.bar, &mut scratch, true, 1_000_000, owner);
+    assert_eq!(unsafe { &*f.session }.rpc_seq, 8, "poll 1 sends 8 requests");
+    let t = crate::live_telemetry::read_for(owner).expect("owner reads its cache");
+    assert_eq!(t.gpc_mhz, Some(1500));
+    assert_eq!(t.temp_deci_c, Some(870));
+    assert_eq!(t.power_mw, Some(45_250), "board power published in mW");
+    assert_eq!(t.power_cap_mw, Some(575_000), "power cap published in mW");
+    assert_eq!(t.refresh_failures, 0);
+
+    // ---- Poll 2 (fresh fixture, same owner): discovery is latched, so only
+    // clk/pstate/temp + the two steady-state power polls are sent (5 requests). ----
+    let mut f2 = ready_fixture();
+    let (mut slot2, mut seq2) = inject_clk_pstate_temp_replies(&mut f2, 0, 0);
+    let mut pwr2 = std::vec![0u8; tele::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+    pwr2[0x08..0x0c].copy_from_slice(&120_000u32.to_le_bytes());
+    slot2 = inject_control_reply_spanned(
+        &mut f2,
+        slot2,
+        seq2,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+        0,
+        &pwr2,
+    );
+    seq2 += 1;
+    let mut cap2 = std::vec![0u8; tele::LEN_PMGR_PWR_POLICY_LIMIT_GET];
+    cap2[0x04..0x08].copy_from_slice(&575_000u32.to_le_bytes());
+    slot2 = inject_control_reply_spanned(
+        &mut f2,
+        slot2,
+        seq2,
+        11,
+        33,
+        tele::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+        0,
+        &cap2,
+    );
+    f2.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot2);
+
+    let s2 = unsafe { &mut *f2.session };
+    crate::live_telemetry::poll_locked(s2, &mut f2.bar, &mut scratch, true, 2_000_000, owner);
+    assert_eq!(
+        unsafe { &*f2.session }.rpc_seq,
+        5,
+        "poll 2 sends no discovery probes once latched"
+    );
+    let t2 = crate::live_telemetry::read_for(owner).expect("owner reads its cache");
+    assert_eq!(t2.power_mw, Some(120_000), "steady-state power refreshed");
+    assert_eq!(t2.power_cap_mw, Some(575_000));
+    assert_eq!(t2.gpc_mhz, Some(1500));
+    // The first power request of poll 2 is the steady-state a613 (page 3 after
+    // the three single-page clk/pstate/temp requests), not an a612 re-probe.
+    let mut req = [0u8; 0x28];
+    let (_, _, cmd3, _) = read_cmdq_control_request(&mut f2, 3, &mut req);
+    assert_eq!(cmd3, tele::CMD_PMGR_PWR_MONITOR_GET_STATUS);
+    crate::live_telemetry::reset_for_tests();
+}
+
+#[test]
+fn telemetry_poll_latches_permanent_unsupported_and_skips_next_poll() {
+    use nv_win_core::gpu::gsp_clk_perf as clk;
+    use nv_win_core::gpu::gsp_telemetry as tele;
+    let _g = crate::live_telemetry::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::live_telemetry::reset_for_tests();
+    let owner = 0xAAAA_0003u64;
+    let mut scratch = std::vec![0u8; crate::live_telemetry::REFRESH_SCRATCH_BYTES];
+
+    // ---- Poll 1: the clk exchange answers permanent-unsupported (0x56). ----
+    let mut f = ready_fixture();
+    // clk reply with status 0x56 (NV_ERR_NOT_SUPPORTED).
+    let clk_err = std::vec![0u8; clk::LEN_CLK_GET_INFO_V2];
+    let mut slot = inject_control_reply_spanned(
+        &mut f,
+        0,
+        0,
+        11,
+        33,
+        clk::CMD_CLK_GET_INFO_V2,
+        0x56,
+        &clk_err,
+    );
+    // pstate + temp answer OK (seq 1, 2).
+    let mut ps_params = std::vec![0u8; clk::LEN_PERF_GET_CURRENT_PSTATE];
+    ps_params[0..4].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        1,
+        11,
+        33,
+        clk::CMD_PERF_GET_CURRENT_PSTATE,
+        0,
+        &ps_params,
+    );
+    let mut th_params = std::vec![0u8; tele::LEN_THERM_POLICY_GET_STATUS];
+    th_params[0x2e0..0x2e4].copy_from_slice(&(3u32 * 256).to_le_bytes());
+    slot = inject_control_reply_spanned(
+        &mut f,
+        slot,
+        2,
+        11,
+        33,
+        tele::CMD_THERM_POLICY_GET_STATUS,
+        0,
+        &th_params,
+    );
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot);
+
+    let s = unsafe { &mut *f.session };
+    crate::live_telemetry::poll_locked(s, &mut f.bar, &mut scratch, false, 1_000_000, owner);
+    assert_eq!(
+        unsafe { &*f.session }.rpc_seq,
+        3,
+        "poll 1 attempts all three"
+    );
+    let t = crate::live_telemetry::read_for(owner).expect("owner reads its cache");
+    assert_eq!(t.gpc_mhz, None, "failed clk exchange publishes nothing");
+    assert_eq!(t.mem_mhz, None);
+    assert_eq!(t.pstate, Some(8));
+    assert_eq!(t.temp_deci_c, Some(870));
+
+    // ---- Poll 2 (fresh fixture): the latched clk group is skipped entirely. ----
+    let mut f2 = ready_fixture();
+    let mut ps2 = std::vec![0u8; clk::LEN_PERF_GET_CURRENT_PSTATE];
+    ps2[0..4].copy_from_slice(&(1u32 << 0).to_le_bytes());
+    let mut slot2 = inject_control_reply_spanned(
+        &mut f2,
+        0,
+        0,
+        11,
+        33,
+        clk::CMD_PERF_GET_CURRENT_PSTATE,
+        0,
+        &ps2,
+    );
+    let mut th2 = std::vec![0u8; tele::LEN_THERM_POLICY_GET_STATUS];
+    th2[0x2e0..0x2e4].copy_from_slice(&(5u32 * 256).to_le_bytes());
+    slot2 = inject_control_reply_spanned(
+        &mut f2,
+        slot2,
+        1,
+        11,
+        33,
+        tele::CMD_THERM_POLICY_GET_STATUS,
+        0,
+        &th2,
+    );
+    f2.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot2);
+
+    let s2 = unsafe { &mut *f2.session };
+    crate::live_telemetry::poll_locked(s2, &mut f2.bar, &mut scratch, false, 2_000_000, owner);
+    assert_eq!(
+        unsafe { &*f2.session }.rpc_seq,
+        2,
+        "latched clk group is not retried"
+    );
+    // The first request of poll 2 is the pstate query, not clk.
+    let mut req = [0u8; 0x28];
+    let (_, _, cmd0, _) = read_cmdq_control_request(&mut f2, 0, &mut req);
+    assert_eq!(cmd0, clk::CMD_PERF_GET_CURRENT_PSTATE);
+    let t2 = crate::live_telemetry::read_for(owner).expect("owner reads its cache");
+    assert_eq!(t2.gpc_mhz, None, "still no clk value");
+    assert_eq!(t2.pstate, Some(0), "pstate refreshed");
+    assert_eq!(t2.temp_deci_c, Some(850), "temp refreshed (90-5 C)");
+    crate::live_telemetry::reset_for_tests();
+}
+
 // ---- Gated clock-offset set side (gsp_clk_perf, EnableClockPerfControl) ----
 
 /// Observed RTX 4060 (AD107) `0x2080_9029` GET_INFO reply fixture
