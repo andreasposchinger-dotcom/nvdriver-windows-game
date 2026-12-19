@@ -17,8 +17,8 @@ mod identity;
 pub use identity::ControlStorage;
 mod identity_statics;
 pub use identity_statics::{
-    identity_statics_for, identity_statics_info, static_identity_class, IdentityStatics,
-    StaticIdentityClass,
+    identity_statics_for, identity_statics_info, static_identity_class, ClkFallbackKhz,
+    IdentityStatics, StaticIdentityClass,
 };
 mod packet;
 pub mod process;
@@ -1777,7 +1777,16 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
                 (2_520_000u32, 10_501_000u32, 1_950_000u32)
             }
-            _ => (2_407_000u32, 14_001_000u32, 1_950_000u32), // GB202 RTX 5090
+            // Register #10 (perf-statics.md A7): the catch-all serves the
+            // per-board identity table row instead of GB202 figures for
+            // every chip. None/GB202 stay byte-identical [O]; GB203 boards
+            // get their pinned GPC boost [E-pub] with serve-less 0
+            // MCLK/VID [A]; unpinned classes get 0/0/0 [A]. V/H/A arms
+            // above are untouched status quo.
+            _ => {
+                let fb = identity_statics_for(identity).clk_fallback_khz;
+                (fb.gpc_khz, fb.mem_khz, fb.vid_khz)
+            }
         };
         out[0x00a8..0x00ac].copy_from_slice(&gr_khz.to_le_bytes());
         out[0x00ac..0x00b0].copy_from_slice(&mem_khz.to_le_bytes());
@@ -3341,6 +3350,55 @@ mod tests {
         fill_umdriver_private(None, 1, 0x0100, &mut out).unwrap();
         assert_eq!(dev_id_at(&out), 0x2b85);
         assert_eq!(ven_dev_at(&out), 0x2b85_10de);
+    }
+
+    /// Register #10 (`target/agent-notes/perf-statics.md` A7): the
+    /// UMDRIVERPRIVATE `+0xA8/+0xAC/+0xB0` clock cache must serve the
+    /// per-board identity table row on its catch-all arm, not GB202 figures
+    /// for every chip. GB202/`None` stay byte-identical [O]; GB203 boards
+    /// get their pinned GPC boost [E-pub] with serve-less 0 MCLK/VID [A];
+    /// unpinned classes get 0/0/0 [A].
+    #[test]
+    fn umdriverprivate_clock_cache_serves_the_per_board_row() {
+        let board = |chip_id: u32, dev: Option<u16>| ProbedIdentity {
+            boot0: 0,
+            boot42: (chip_id << 20) | (0xa << 16) | (0x1 << 12),
+            boot_id: BootId::decode(0, (chip_id << 20) | (0xa << 16) | (0x1 << 12)),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: dev,
+            pci_subsystem_id: dev.map(|_| 0x10b0),
+        };
+        let clocks_at = |out: &[u8]| {
+            (
+                u32::from_le_bytes(out[0x00a8..0x00ac].try_into().unwrap()),
+                u32::from_le_bytes(out[0x00ac..0x00b0].try_into().unwrap()),
+                u32::from_le_bytes(out[0x00b0..0x00b4].try_into().unwrap()),
+            )
+        };
+        let serve = |id: Option<ProbedIdentity>| {
+            let mut out = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(id, 1, 0x0100, &mut out).unwrap();
+            clocks_at(&out)
+        };
+
+        // GB202 / None: byte-identical to the previous hardcoded catch-all.
+        for id in [
+            None,
+            Some(board(0x1b2, None)),
+            Some(board(0x1b2, Some(0x2b85))),
+        ] {
+            assert_eq!(serve(id), (2_407_000, 14_001_000, 1_950_000));
+        }
+        // GB203 boards: pinned GPC [E-pub], serve-less 0 MCLK/VID [A].
+        assert_eq!(serve(Some(board(0x1b3, Some(0x2c05)))), (2_450_000, 0, 0));
+        assert_eq!(serve(Some(board(0x1b3, Some(0x2c02)))), (2_620_000, 0, 0));
+        // Device-id-less GB203 keeps the chip-keyed 5070 Ti row.
+        assert_eq!(serve(Some(board(0x1b3, None))), (2_450_000, 0, 0));
+        // Present-but-unpinned pair and other unpinned chips: 0/0/0 [A].
+        assert_eq!(serve(Some(board(0x1b3, Some(0x9999)))), (0, 0, 0));
+        assert_eq!(serve(Some(board(0x1b7, None))), (0, 0, 0));
     }
 
     fn copy_inventory(ids: &[u32], partners: [u32; 2]) -> engines::EngineInventory {

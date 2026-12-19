@@ -451,6 +451,27 @@ unsafe fn handle_admin_rm_control_nvos54(
             } else if req.cmd == 0x2080_1002 && psize >= 16 {
                 // NV2080_CTRL_CMD_CLK_GET_INFO: +0x00 flags, +0x04 listSize, +0x08 NvP64 list
                 // Each NV2080_CTRL_CLK_INFO entry is 28 bytes (+0x04 domain, +0x08 actualFreq, +0x0c targetFreq).
+                // Register #10 (target/agent-notes/perf-statics.md A9): per-board
+                // via the identity statics table. GPC/SYS domains serve the
+                // table's pinned `gpc_khz` (None/GB202 byte-identical [O];
+                // GB203 boards [E-pub]; unpinned classes 0 [A]). MCLK domains
+                // keep this path's status-quo 14_000_000 kHz only for the
+                // GB202 class and serve 0 [A] otherwise — no GB203 MHz pin
+                // exists, and the table's `mem_khz` column cannot be used
+                // here because its GB202 row must stay 14_001_000 for the
+                // controls.rs catch-all paths' byte-identity (pre-existing
+                // cross-path synthetic split, perf-statics.md §5 item 2).
+                // Other domains keep the status-quo 1_500_000 [A].
+                let identity = if !ctx_ptr.is_null() {
+                    unsafe { (*ctx_ptr).adapter.identity }
+                } else {
+                    None
+                };
+                let statics = nv_win_core::rmapi::identity_statics_for(identity);
+                let gb202_class = matches!(
+                    nv_win_core::rmapi::static_identity_class(identity),
+                    nv_win_core::rmapi::StaticIdentityClass::Gb202
+                );
                 let cnt = u32::from_le_bytes(slice[0x04..0x08].try_into().unwrap()) as usize;
                 let uptr = u64::from_le_bytes(slice[0x08..0x10].try_into().unwrap());
                 if cnt > 0 && cnt <= 32 && uptr != 0 {
@@ -460,8 +481,16 @@ unsafe fn handle_admin_rm_control_nvos54(
                         if unsafe { copy_from_user(ea, &mut entry) } {
                             let dom = u32::from_le_bytes(entry[0x04..0x08].try_into().unwrap());
                             let freq_khz: u32 = match dom {
-                                0x0000_0020 | 0x0000_0040 => 14_000_000, // MCLK (GDDR7)
-                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => 2_407_000, // GPC/SYS
+                                0x0000_0020 | 0x0000_0040 => {
+                                    if gb202_class {
+                                        14_000_000
+                                    } else {
+                                        0
+                                    }
+                                } // MCLK (GDDR7)
+                                0x0000_0001 | 0x0000_0080 | 0x0001_0000 => {
+                                    statics.clk_fallback_khz.gpc_khz
+                                } // GPC/SYS
                                 _ => 1_500_000,
                             };
                             entry[0x08..0x0c].copy_from_slice(&freq_khz.to_le_bytes());

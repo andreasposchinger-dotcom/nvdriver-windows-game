@@ -1,6 +1,8 @@
-//! Per-identity static values served to the UMD/WDDM (clock maxima and the
-//! local-memory ceiling). Audit trail: `target/agent-notes/identity-statics.md`
-//! and `target/agent-notes/identity-deviceid.md` (F12); register items
+//! Per-identity static values served to the UMD/WDDM (clock maxima, the
+//! local-memory ceiling, the CPU-side no-session clock fallbacks and the
+//! memory-bandwidth cap). Audit trail: `target/agent-notes/identity-statics.md`,
+//! `target/agent-notes/identity-deviceid.md` (F12) and
+//! `target/agent-notes/perf-statics.md` (register #10); register items
 //! #9/#10/#15 in `target/agent-notes/rea-backlog.md` §6.
 //!
 //! Keyed by the SAME probed-identity mechanism as [`super::capabilities`]
@@ -91,6 +93,22 @@ pub const fn static_identity_class(identity: Option<ProbedIdentity>) -> StaticId
     }
 }
 
+/// CPU-side no-session RM-control clock fallback (kHz), served by
+/// `handle_clk_info`, `handle_clk_get_info_v2` (`0x2080_9004`),
+/// `0x2080_9064`, `0x2080_2080`, the UMDRIVERPRIVATE `+0xA8` clock cache and
+/// the `admin.rs` `0x2080_1002` marshaling when no live GSP session exists
+/// (register item #10). `0` = serve-less [A]: claim no unverified clock
+/// rather than another board's figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClkFallbackKhz {
+    /// GPC/SM clock fallback (kHz).
+    pub gpc_khz: u32,
+    /// MCLK fallback (kHz).
+    pub mem_khz: u32,
+    /// Video-engine clock fallback (kHz).
+    pub vid_khz: u32,
+}
+
 /// Per-identity static values served to the UMD/WDDM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdentityStatics {
@@ -104,6 +122,12 @@ pub struct IdentityStatics {
     /// on top of the BAR1-derived size and the 30 GiB reservation cap in
     /// `segments::local_bytes`. `u64::MAX` = no additional ceiling.
     pub fb_ceiling_bytes: u64,
+    /// CPU-side no-session RM-control clock fallback (kHz) — see
+    /// [`ClkFallbackKhz`].
+    pub clk_fallback_khz: ClkFallbackKhz,
+    /// `DXGK_ADAPTER_PERFDATACAPS.MaxMemoryBandwidth` (bytes/second).
+    /// `0` = serve-less [A] for unpinned identities.
+    pub max_mem_bandwidth_bps: u64,
 }
 
 /// The static-value table. GB202 keeps its current verified values `[O]`
@@ -124,6 +148,28 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // reservation cap in `segments::local_bytes` still binds first,
             // so GB202 behavior is unchanged.
             fb_ceiling_bytes: 32u64 << 30,
+            clk_fallback_khz: ClkFallbackKhz {
+                // [O] GB202 boost — byte-identical to the previous
+                // hardcoded catch-all arms in controls.rs / rmapi/mod.rs.
+                gpc_khz: 2_407_000,
+                // [A] status-quo RM-path synthetic (perf-plan.md: the port
+                // reports fixed 2407000/14001000/1950000 kHz where stock is
+                // observed-variable). NOTE: `handle_clk_info`'s 0x2b85 arm
+                // and admin.rs serve a different status-quo synthetic
+                // (14_000_000 kHz) on their own paths — that pre-existing
+                // cross-path split is preserved byte-identical, not unified
+                // (resolving it needs a stock capture; see
+                // target/agent-notes/perf-statics.md §5 item 2).
+                mem_khz: 14_001_000,
+                // [A] status-quo synthetic; no VID-clock pin exists for any
+                // board in any allowed source.
+                vid_khz: 1_950_000,
+            },
+            // NVIDIA public spec: RTX 5090 memory bandwidth 1792 GB/s
+            // [E-pub] = 28 Gbps GDDR7 x 512-bit / 8 — byte-identical to the
+            // previous hardcoded `1_792_000_000_000` at dxgk.rs
+            // AdapterPerfDataCaps.
+            max_mem_bandwidth_bps: 1_792_000_000_000,
         },
         StaticIdentityClass::Gb203 => IdentityStatics {
             // NVIDIA public spec: RTX 5070 Ti boost clock 2.45 GHz [E-pub]
@@ -142,6 +188,25 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             max_mem_hz: 14_000_000_000,
             // NVIDIA public spec: RTX 5070 Ti = 16 GB GDDR7 [E-pub].
             fb_ceiling_bytes: 16u64 << 30,
+            clk_fallback_khz: ClkFallbackKhz {
+                // [E-pub] NVIDIA public spec: RTX 5070 Ti boost 2.45 GHz.
+                gpc_khz: 2_450_000,
+                // [A] No GB203 MCLK (MHz) pin exists in any allowed source
+                // (repo / Linux reference / NVIDIA public specs state
+                // transfer rates, not MHz clocks) — serve-less 0 rather
+                // than the GB202 figure or a guess. This session does not
+                // extend the QAI max_mem_hz [A-provisional] carry-over to
+                // current-clock fallbacks. Closing evidence: stock
+                // CLK_GET_INFO_V2 / 0x2080_9064 capture on the 5070 Ti or
+                // an NVIDIA public MCLK (MHz) spec.
+                mem_khz: 0,
+                // [A] No VID-clock pin exists for any board — serve-less 0.
+                vid_khz: 0,
+            },
+            // NVIDIA public spec: RTX 5070 Ti memory bandwidth 896 GB/s
+            // [E-pub] = 28 Gbps GDDR7 x 256-bit / 8 (cross-validated:
+            // rate x width / 8 reproduces the published figure).
+            max_mem_bandwidth_bps: 896_000_000_000,
         },
         StaticIdentityClass::Gb203_5080 => IdentityStatics {
             // NVIDIA public spec: RTX 5080 reference boost clock 2.62 GHz
@@ -150,13 +215,34 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // NVIDIA reference pin used here). No stock capture on the 5080
             // exists in this repo.
             max_gpc_hz: 2_620_000_000,
-            // No independent GB203 MCLK pin exists in any allowed source
-            // (same open item as the 5070 Ti entry above; the 5080 also
-            // uses 28 Gbps GDDR7 [E-pub]). Carries the GB202 [O] value
-            // forward unchanged [A-provisional].
+            // No independent GB203 MCLK pin exists in any allowed source.
+            // Carries the GB202 [O] value forward unchanged
+            // [A-provisional]; context: public specs (two independent
+            // sources, this session) put the desktop RTX 5080 on 30 Gbps
+            // GDDR7 (960 GB/s), FASTER than the 5090/5070 Ti 28 Gbps class
+            // — so the carried-forward 14 GHz is a conservative
+            // UNDER-claim, not a same-technology carry-over (comment
+            // corrected this session; value unchanged). Closing evidence:
+            // stock AdapterPerfData capture on the 5080 or an NVIDIA public
+            // MCLK (MHz) specification.
             max_mem_hz: 14_000_000_000,
             // NVIDIA public spec: RTX 5080 = 16 GB GDDR7 [E-pub].
             fb_ceiling_bytes: 16u64 << 30,
+            clk_fallback_khz: ClkFallbackKhz {
+                // [E-pub] NVIDIA public spec: RTX 5080 reference boost
+                // 2.62 GHz.
+                gpc_khz: 2_620_000,
+                // [A] No GB203 MCLK (MHz) pin — serve-less 0 (same open
+                // item as the 5070 Ti entry above).
+                mem_khz: 0,
+                // [A] No VID-clock pin — serve-less 0.
+                vid_khz: 0,
+            },
+            // NVIDIA public spec: RTX 5080 memory bandwidth 960 GB/s
+            // [E-pub] = 30 Gbps GDDR7 x 256-bit / 8 (two independent public
+            // sources this session; cross-validated by the rate x width / 8
+            // derivation).
+            max_mem_bandwidth_bps: 960_000_000_000,
         },
         StaticIdentityClass::Unpinned => IdentityStatics {
             // [A] Conservative: claim no unverified clock maximum (0 =
@@ -167,6 +253,14 @@ pub const fn identity_statics_info(class: StaticIdentityClass) -> IdentityStatic
             // segment (BAR1 <= physical FB), so the existing
             // `segments::local_bytes` bound is already conservative.
             fb_ceiling_bytes: u64::MAX,
+            clk_fallback_khz: ClkFallbackKhz {
+                // [A] Serve-less: claim no unverified fallback clock.
+                gpc_khz: 0,
+                mem_khz: 0,
+                vid_khz: 0,
+            },
+            // [A] Serve-less: claim no unverified bandwidth.
+            max_mem_bandwidth_bps: 0,
         },
     }
 }
@@ -414,6 +508,129 @@ mod tests {
                 GspAbiVersion::R620
             ))),
             s
+        );
+    }
+
+    #[test]
+    fn clk_fallback_rows_are_per_board() {
+        // GB202: byte-identical to the previous hardcoded catch-all arms
+        // [O gpc / A status-quo mem+vid synthetics].
+        let gb202 = identity_statics_for(Some(gb202()));
+        assert_eq!(
+            gb202.clk_fallback_khz,
+            ClkFallbackKhz {
+                gpc_khz: 2_407_000,
+                mem_khz: 14_001_000,
+                vid_khz: 1_950_000,
+            }
+        );
+        // None (offline default-5090 convention) and the pinned 5090 board
+        // serve the identical row.
+        assert_eq!(
+            identity_statics_for(None).clk_fallback_khz,
+            gb202.clk_fallback_khz
+        );
+        assert_eq!(
+            identity_statics_for(Some(gb202_5090())).clk_fallback_khz,
+            gb202.clk_fallback_khz
+        );
+        // GB203 boards: pinned GPC boost [E-pub]; MCLK/VID serve-less 0 [A]
+        // (no MHz pin exists in any allowed source).
+        let ti = identity_statics_for(Some(gb203_5070ti()));
+        assert_eq!(
+            ti.clk_fallback_khz,
+            ClkFallbackKhz {
+                gpc_khz: 2_450_000,
+                mem_khz: 0,
+                vid_khz: 0,
+            }
+        );
+        let ti80 = identity_statics_for(Some(gb203_5080()));
+        assert_eq!(
+            ti80.clk_fallback_khz,
+            ClkFallbackKhz {
+                gpc_khz: 2_620_000,
+                mem_khz: 0,
+                vid_khz: 0,
+            }
+        );
+        // Device-id-less GB203 keeps the chip-keyed 5070 Ti row (offline
+        // convention, same keying as chip_specs).
+        assert_eq!(
+            identity_statics_for(Some(gb203())).clk_fallback_khz,
+            ti.clk_fallback_khz
+        );
+        // Unpinned classes serve nothing.
+        let unpinned = identity_statics_for(Some(identity(
+            0x1b7,
+            ArchFamily::Blackwell2,
+            GspAbiVersion::R620,
+        )));
+        assert_eq!(
+            unpinned.clk_fallback_khz,
+            ClkFallbackKhz {
+                gpc_khz: 0,
+                mem_khz: 0,
+                vid_khz: 0,
+            }
+        );
+        assert_eq!(
+            identity_statics_for(Some(board(
+                0x1b3,
+                Some(0x9999),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            )))
+            .clk_fallback_khz,
+            unpinned.clk_fallback_khz
+        );
+    }
+
+    #[test]
+    fn bandwidth_rows_are_per_board() {
+        // [E-pub] NVIDIA public specs; GB202 byte-identical to the previous
+        // hardcoded AdapterPerfDataCaps value.
+        assert_eq!(
+            identity_statics_for(Some(gb202())).max_mem_bandwidth_bps,
+            1_792_000_000_000
+        );
+        assert_eq!(
+            identity_statics_for(None).max_mem_bandwidth_bps,
+            1_792_000_000_000
+        );
+        assert_eq!(
+            identity_statics_for(Some(gb202_5090())).max_mem_bandwidth_bps,
+            1_792_000_000_000
+        );
+        // 5070 Ti: 896 GB/s = 28 Gbps x 256-bit / 8 [E-pub].
+        assert_eq!(
+            identity_statics_for(Some(gb203_5070ti())).max_mem_bandwidth_bps,
+            896_000_000_000
+        );
+        // 5080: 960 GB/s = 30 Gbps x 256-bit / 8 [E-pub].
+        assert_eq!(
+            identity_statics_for(Some(gb203_5080())).max_mem_bandwidth_bps,
+            960_000_000_000
+        );
+        // Unpinned: serve-less 0 [A].
+        assert_eq!(
+            identity_statics_for(Some(identity(
+                0x1b7,
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            )))
+            .max_mem_bandwidth_bps,
+            0
+        );
+        assert_eq!(
+            identity_statics_for(Some(board(
+                0x1b3,
+                Some(0x9999),
+                ArchFamily::Blackwell2,
+                GspAbiVersion::R620
+            )))
+            .max_mem_bandwidth_bps,
+            0
         );
     }
 }

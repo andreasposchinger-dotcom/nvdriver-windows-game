@@ -13,6 +13,8 @@ use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::ProbedIdentity;
 use nv_win_abi::{NvStatus, DRIVER_VERSION};
 
+use super::identity_statics_for;
+
 /// Standard NVIDIA RM Control Command IDs (`NV0000`, `NV0080`, `NV2080`).
 pub mod cmd {
     // NV0000_CTRL_SYSTEM_*
@@ -875,19 +877,35 @@ fn handle_thermal_temp(params: &mut [u8]) -> NvStatus {
 }
 
 #[inline(never)]
-fn handle_clk_info(specs: &ChipSpecs, params: &mut [u8]) -> NvStatus {
+fn handle_clk_info(
+    identity: Option<ProbedIdentity>,
+    specs: &ChipSpecs,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return NvStatus::INVALID_ARGUMENT;
     }
-    let sm_khz = if specs.pci_device_id == 0x2b85 {
-        2_407_000
+    // Register #10 (target/agent-notes/perf-statics.md A1): the no-session
+    // fallback is per-board via the identity statics table. The `0x2b85`
+    // arm is the live-verified 5090 entry [O] and is byte-identical to the
+    // previous hardcoded values; GB202-class identities never reach the
+    // else-branch (chip_specs gives them the 0x2b85 entry). V/H/A families
+    // keep their status-quo conservative else figures [A] (out of #10's
+    // named scope); everything else serves the identity table row — GB203
+    // boards get their pinned GPC boost [E-pub] with serve-less 0 MCLK [A]
+    // (no MHz pin exists), unpinned classes get 0/0 [A].
+    let (sm_khz, mem_khz) = if specs.pci_device_id == 0x2b85 {
+        (2_407_000, 14_000_000)
     } else {
-        1_530_000
-    };
-    let mem_khz = if specs.pci_device_id == 0x2b85 {
-        14_000_000
-    } else {
-        877_000
+        match identity.map(|id| id.arch_family) {
+            Some(ArchFamily::Volta) | Some(ArchFamily::Hopper) | Some(ArchFamily::Ada) => {
+                (1_530_000, 877_000)
+            }
+            _ => {
+                let fb = identity_statics_for(identity).clk_fallback_khz;
+                (fb.gpc_khz, fb.mem_khz)
+            }
+        }
     };
     // Preserve params[0x04..0x10] (clkInfoListSize + NvP64 clkInfoList) when called as
     // pointer-bearing NV2080_CTRL_CMD_CLK_GET_INFO (0x2080_1002); admin.rs marshals entries.
@@ -916,7 +934,15 @@ fn handle_clk_get_info_v2(identity: Option<ProbedIdentity>, params: &mut [u8]) -
         Some(ArchFamily::Volta) => (1_530_000u32, 877_000u32),
         Some(ArchFamily::Hopper) => (1_980_000u32, 2_619_000u32),
         Some(ArchFamily::Ada) => (2_520_000u32, 10_501_000u32),
-        _ => (2_407_000u32, 14_001_000u32),
+        // Register #10 (perf-statics.md A2): the catch-all now serves the
+        // per-board identity table row instead of GB202 figures for every
+        // chip. None/GB202 stay byte-identical [O]; GB203 boards get their
+        // pinned GPC boost [E-pub] with serve-less 0 MCLK [A]; unpinned
+        // classes get 0/0 [A]. V/H/A arms above are untouched status quo.
+        _ => {
+            let fb = identity_statics_for(identity).clk_fallback_khz;
+            (fb.gpc_khz, fb.mem_khz)
+        }
     };
     let count = (rd32(params, 0x04) as usize).min(32);
     for i in 0..count {
@@ -1287,7 +1313,7 @@ pub(super) fn dispatch_registered(
             NvStatus::OK
         }
         cmd::NV2080_CTRL_CMD_CLK_GET_INFO | cmd::NV2080_CTRL_CMD_CLK_GET_PSTATES2_INFO => {
-            handle_clk_info(&specs, params)
+            handle_clk_info(identity, &specs, params)
         }
         0x2080_9004 => {
             // NV2080_CTRL_CMD_CLK_GET_INFO_V2 (1544 B): current clock per domain.
@@ -1437,7 +1463,14 @@ pub(super) fn dispatch_registered(
                 Some(ArchFamily::Volta) => (1_530_000u32, 877_000u32, 1_350_000u32),
                 Some(ArchFamily::Hopper) => (1_980_000u32, 2_619_000u32, 1_650_000u32),
                 Some(ArchFamily::Ada) => (2_520_000u32, 10_501_000u32, 1_950_000u32),
-                _ => (2_407_000u32, 14_001_000u32, 1_950_000u32),
+                // Register #10 (perf-statics.md A3): per-board identity
+                // table row (see handle_clk_get_info_v2); None/GB202
+                // byte-identical, GB203 pinned GPC + serve-less 0 MCLK/VID
+                // [A], unpinned 0/0/0 [A].
+                _ => {
+                    let fb = identity_statics_for(identity).clk_fallback_khz;
+                    (fb.gpc_khz, fb.mem_khz, fb.vid_khz)
+                }
             };
             for i in 0..count {
                 let base = 8 + i * 0x18;
@@ -1521,7 +1554,10 @@ pub(super) fn dispatch_registered(
                 Some(ArchFamily::Volta) => 1_530_000u32,
                 Some(ArchFamily::Hopper) => 1_980_000u32,
                 Some(ArchFamily::Ada) => 2_520_000u32,
-                _ => 2_407_000u32,
+                // Register #10 (perf-statics.md A4): per-board identity
+                // table row; None/GB202 byte-identical [O], GB203 boards
+                // pinned [E-pub], unpinned 0 [A].
+                _ => identity_statics_for(identity).clk_fallback_khz.gpc_khz,
             };
             let freq = if vpstate_id == 0x400 || vpstate_id == 0x100 {
                 boost_khz
@@ -1726,18 +1762,53 @@ mod identity_statics_tests {
         }
 
         // Unknown device id: the == 0x2b85-keyed consumers take their
-        // conservative else-branches [A].
+        // conservative else-branches [A] — register #10 (perf-statics.md
+        // A1): the else-branch now serves the identity table row, so a
+        // present-but-unpinned pair gets serve-less 0/0 [A] instead of
+        // another board's figures.
         let mut clk = [0u8; 12];
         assert_eq!(
-            handle_clk_info(&chip_specs(Some(board(0x1b3, 0x9999))), &mut clk),
+            handle_clk_info(
+                Some(board(0x1b3, 0x9999)),
+                &chip_specs(Some(board(0x1b3, 0x9999))),
+                &mut clk
+            ),
             NvStatus::OK
         );
-        assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 1_530_000);
-        assert_eq!(u32::from_le_bytes(clk[8..12].try_into().unwrap()), 877_000);
+        assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(clk[8..12].try_into().unwrap()), 0);
         // ...while the pinned 5090 keeps its verified clocks [O].
         let mut clk = [0u8; 12];
         assert_eq!(
-            handle_clk_info(&chip_specs(Some(board(0x1b2, 0x2b85))), &mut clk),
+            handle_clk_info(
+                Some(board(0x1b2, 0x2b85)),
+                &chip_specs(Some(board(0x1b2, 0x2b85))),
+                &mut clk
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 2_407_000);
+        assert_eq!(
+            u32::from_le_bytes(clk[8..12].try_into().unwrap()),
+            14_000_000
+        );
+        // GB203 boards get their pinned GPC boost [E-pub] with serve-less
+        // 0 MCLK [A] (no MHz pin exists in any allowed source).
+        for (dev, gpc_khz) in [(0x2c05u16, 2_450_000u32), (0x2c02, 2_620_000)] {
+            let id = Some(board(0x1b3, dev));
+            let mut clk = [0u8; 12];
+            assert_eq!(handle_clk_info(id, &chip_specs(id), &mut clk), NvStatus::OK);
+            assert_eq!(
+                u32::from_le_bytes(clk[4..8].try_into().unwrap()),
+                gpc_khz,
+                "GPC fallback for DEV_{dev:04x}"
+            );
+            assert_eq!(u32::from_le_bytes(clk[8..12].try_into().unwrap()), 0);
+        }
+        // Offline None convention: byte-identical 5090 entry [O].
+        let mut clk = [0u8; 12];
+        assert_eq!(
+            handle_clk_info(None, &chip_specs(None), &mut clk),
             NvStatus::OK
         );
         assert_eq!(u32::from_le_bytes(clk[4..8].try_into().unwrap()), 2_407_000);
@@ -1841,5 +1912,153 @@ mod identity_statics_tests {
             NvStatus::OK
         );
         assert_eq!(&long202[4..4 + 24], b"NVIDIA GeForce RTX 5090\0");
+    }
+}
+
+#[cfg(test)]
+mod perf_statics_clk_tests {
+    //! Register #10 CPU-side clock fallback audit [V]
+    //! (target/agent-notes/perf-statics.md A2-A4): the no-session
+    //! `handle_clk_get_info_v2` / `0x2080_9064` / `0x2080_2080` catch-all
+    //! arms must serve the per-board identity table row, not GB202 figures
+    //! for every chip. GB202/`None` stay byte-identical [O] (regression
+    //! guard + offline default-5090 convention); GB203 boards get their
+    //! pinned GPC boost [E-pub] with serve-less 0 MCLK/VID [A] (no MHz pin
+    //! exists in any allowed source); unpinned classes get 0 [A].
+    use super::*;
+    use crate::gpu::chip_arch::{ArchFamily, BootId};
+    use crate::gpu::gsp_rpc::GspAbiVersion;
+
+    fn identity(chip_id: u32) -> ProbedIdentity {
+        let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+        ProbedIdentity {
+            boot0: 0,
+            boot42,
+            boot_id: BootId::decode(0, boot42),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: None,
+            pci_device_id: None,
+            pci_subsystem_id: None,
+        }
+    }
+
+    fn board(chip_id: u32, device_id: u16) -> ProbedIdentity {
+        ProbedIdentity {
+            pci_device_id: Some(device_id),
+            pci_subsystem_id: Some(0x10b0),
+            ..identity(chip_id)
+        }
+    }
+
+    /// `0x2080_9064` with one GPC (0x01) and one MCLK (0x08) domain entry.
+    fn public_domains_info(identity: Option<ProbedIdentity>) -> (u32, u32, u32) {
+        let mut params = [0u8; 0x208];
+        params[4..8].copy_from_slice(&2u32.to_le_bytes()); // count
+        params[8..12].copy_from_slice(&1u32.to_le_bytes()); // domain 0: GPC
+        params[0x20..0x24].copy_from_slice(&8u32.to_le_bytes()); // domain 1: MCLK
+        assert_eq!(
+            dispatch_rm_control(identity, 0x2080_9064, &mut params),
+            NvStatus::OK
+        );
+        (
+            u32::from_le_bytes(params[16..20].try_into().unwrap()), // entry0 freq
+            u32::from_le_bytes(params[40..44].try_into().unwrap()), // entry1 freq
+            u32::from_le_bytes(params[20..24].try_into().unwrap()), // entry0 freq2
+        )
+    }
+
+    #[test]
+    fn clk_get_info_v2_serves_the_per_board_row() {
+        use crate::gpu::gsp_clk_perf as clk;
+        let mut params = [0u8; clk::LEN_CLK_GET_INFO_V2];
+        params[4..8].copy_from_slice(&2u32.to_le_bytes()); // count
+        params[8 + 4..8 + 8].copy_from_slice(&clk::CLK_DOMAIN_GPCCLK.to_le_bytes());
+        params[8 + 48 + 4..8 + 48 + 8].copy_from_slice(&clk::CLK_DOMAIN_MCLK.to_le_bytes());
+
+        // GB202 / None: byte-identical to the previous hardcoded catch-all [O].
+        for id in [None, Some(identity(0x1b2)), Some(board(0x1b2, 0x2b85))] {
+            let mut p = params;
+            assert_eq!(dispatch_rm_control(id, 0x2080_9004, &mut p), NvStatus::OK);
+            assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 2_407_000);
+            assert_eq!(
+                u32::from_le_bytes(p[64..68].try_into().unwrap()),
+                14_001_000
+            );
+        }
+        // GB203 boards: pinned GPC [E-pub], serve-less 0 MCLK [A].
+        for (dev, gpc) in [(0x2c05u16, 2_450_000u32), (0x2c02, 2_620_000)] {
+            let mut p = params;
+            assert_eq!(
+                dispatch_rm_control(Some(board(0x1b3, dev)), 0x2080_9004, &mut p),
+                NvStatus::OK
+            );
+            assert_eq!(
+                u32::from_le_bytes(p[16..20].try_into().unwrap()),
+                gpc,
+                "GPC for DEV_{dev:04x}"
+            );
+            assert_eq!(u32::from_le_bytes(p[64..68].try_into().unwrap()), 0);
+        }
+        // Device-id-less GB203 keeps the chip-keyed 5070 Ti row.
+        let mut p = params;
+        assert_eq!(
+            dispatch_rm_control(Some(identity(0x1b3)), 0x2080_9004, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 2_450_000);
+        // Present-but-unpinned pair and other unpinned chips: 0/0 [A].
+        for id in [Some(board(0x1b3, 0x9999)), Some(identity(0x1b7))] {
+            let mut p = params;
+            assert_eq!(dispatch_rm_control(id, 0x2080_9004, &mut p), NvStatus::OK);
+            assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(p[64..68].try_into().unwrap()), 0);
+        }
+    }
+
+    #[test]
+    fn public_domains_info_serves_the_per_board_row() {
+        // GB202 / None: byte-identical [O].
+        for id in [None, Some(identity(0x1b2)), Some(board(0x1b2, 0x2b85))] {
+            let (gpc, mem, _) = public_domains_info(id);
+            assert_eq!(gpc, 2_407_000);
+            assert_eq!(mem, 14_001_000);
+        }
+        // GB203 boards: pinned GPC [E-pub], serve-less 0 MCLK [A].
+        for (dev, gpc) in [(0x2c05u16, 2_450_000u32), (0x2c02, 2_620_000)] {
+            let (g, m, _) = public_domains_info(Some(board(0x1b3, dev)));
+            assert_eq!(g, gpc, "GPC for DEV_{dev:04x}");
+            assert_eq!(m, 0);
+        }
+        // Unpinned: 0/0 [A].
+        let (g, m, _) = public_domains_info(Some(board(0x1b3, 0x9999)));
+        assert_eq!((g, m), (0, 0));
+        let (g, m, _) = public_domains_info(Some(identity(0x1b7)));
+        assert_eq!((g, m), (0, 0));
+    }
+
+    #[test]
+    fn virtual_pstate_info_serves_the_per_board_boost() {
+        // 0x2080_2080 with vpstate 0x400 (TURBO_BOOST): reply freq at +0x08.
+        let boost = |id: Option<ProbedIdentity>| {
+            let mut params = [0u8; 16];
+            params[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+            assert_eq!(
+                dispatch_rm_control(id, 0x2080_2080, &mut params),
+                NvStatus::OK
+            );
+            u32::from_le_bytes(params[8..12].try_into().unwrap())
+        };
+        // GB202 / None: byte-identical [O].
+        for id in [None, Some(identity(0x1b2)), Some(board(0x1b2, 0x2b85))] {
+            assert_eq!(boost(id), 2_407_000);
+        }
+        // GB203 boards: pinned [E-pub].
+        assert_eq!(boost(Some(board(0x1b3, 0x2c05))), 2_450_000);
+        assert_eq!(boost(Some(board(0x1b3, 0x2c02))), 2_620_000);
+        assert_eq!(boost(Some(identity(0x1b3))), 2_450_000); // chip-keyed
+                                                             // Unpinned: 0 [A].
+        assert_eq!(boost(Some(board(0x1b3, 0x9999))), 0);
+        assert_eq!(boost(Some(identity(0x1b7))), 0);
     }
 }

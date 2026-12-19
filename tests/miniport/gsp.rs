@@ -969,10 +969,24 @@ fn gr_token_failure(stop: usize) {
             };
             (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
         } else {
-            let t = (0x4000_0000 | (object - g)).to_le_bytes();
+            // `t` is the TOKEN submit-token payload and is read ONLY by the
+            // TOKEN arm. It must not be computed eagerly for every
+            // parent==0 packet: the PROMOTE packets carry object = 999 while
+            // `g` (`next_rm_handle`) starts at 0x7700_0001, so `object - g`
+            // underflows and panics under dev-profile overflow checks
+            // (direct `cargo test` in kernel-wddm/). The gate's miniport
+            // workspace (tests/miniport/Cargo.toml, its own workspace root
+            // with no [profile] section) builds release with cargo's default
+            // overflow-checks OFF, where the wrap was silent and the value
+            // unused — which is why only the direct dev-profile run saw it.
+            // Audit trail: target/agent-notes/perf-statics.md §7.
+            let t;
             let p = match op {
                 PROMOTE => &[0; 0x230][..],
-                TOKEN => &t[..],
+                TOKEN => {
+                    t = (0x4000_0000 | (object - g)).to_le_bytes();
+                    &t[..]
+                }
                 ENABLE => &[1, 0, 0][..],
                 _ => unreachable!(),
             };

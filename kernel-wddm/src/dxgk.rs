@@ -4139,11 +4139,34 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 out.fill(0);
-                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
-                out[0x00..0x08].copy_from_slice(&1_792_000_000_000u64.to_le_bytes());
+                // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B). Register #10
+                // (target/agent-notes/perf-statics.md §2b): field names
+                // confirmed against public WDK documentation.
+                // +0x00 MaxMemoryBandwidth (B/s) is pinnable per board
+                // [E-pub] (published bandwidth = transfer rate x bus width
+                // / 8, cross-validated on all three pinned boards) and now
+                // serves from the identity statics table: GB202/None
+                // byte-identical 1792 GB/s [E-pub], 5070 Ti 896 GB/s, 5080
+                // 960 GB/s [E-pub], unpinned 0 [A].
+                let statics = nv_win_core::rmapi::identity_statics_for(ctx.adapter.identity);
+                out[0x00..0x08].copy_from_slice(&statics.max_mem_bandwidth_bps.to_le_bytes());
+                // +0x08 MaxPCIEBandwidth: status quo 64 GB/s [A] round-number
+                // synthetic (PCIe 5.0 x16 theoretical ~63.02 GB/s); all
+                // pinned boards are PCIe 5.0 x16 [E-pub] so no per-board
+                // delta exists; the exact figure is unpinned — left per the
+                // audit rule, closing evidence: stock QAI type-26 capture.
                 out[0x08..0x10].copy_from_slice(&64_000_000_000u64.to_le_bytes());
+                // +0x10 MaxFanRPM: status quo 3200 [A]; no pin exists in any
+                // allowed source (cooler/AIB-specific) — left, closing
+                // evidence: stock QAI type-26 capture per board.
                 out[0x10..0x14].copy_from_slice(&3200u32.to_le_bytes());
+                // +0x14 TemperatureMax: status quo 90.0 C = GB202 TjMax
+                // [A per-chip; register #15 open — GB203 TjMax unpinned] —
+                // left, closing evidence: stock capture or NVIDIA public
+                // thermal spec for GB203.
                 out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
+                // +0x18 TemperatureWarning: status quo 88.0 C [A]; no pin —
+                // left, closing evidence: stock QAI type-26 capture.
                 out[0x18..0x1c].copy_from_slice(&880u32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
             }
@@ -11761,6 +11784,81 @@ mod identity_statics_qai_tests {
                 read_u64(&adapter, 0x10),
                 expected_mem_hz,
                 "AdapterPerfData MaxMemoryFrequencyOC for {id:?}"
+            );
+        }
+        ctx.adapter.identity = None;
+        crate::live_telemetry::reset_for_tests();
+    }
+
+    /// Register #10 (target/agent-notes/perf-statics.md §2b): the
+    /// AdapterPerfDataCaps `MaxMemoryBandwidth` (+0x00) must serve the
+    /// per-board identity table row [E-pub NVIDIA public spec], not the
+    /// GB202 1792 GB/s figure for every board. GB202/`None` stay
+    /// byte-identical (regression guard + offline default-5090 convention);
+    /// unpinned classes serve 0 [A]. The remaining caps fields
+    /// (+0x08/+0x10/+0x14/+0x18) are unpinned status quo [A] and are
+    /// asserted unchanged here as regression guards.
+    #[test]
+    fn perf_data_caps_bandwidth_follows_the_probed_identity() {
+        let _g = lock();
+        let _t = crate::live_telemetry::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::live_telemetry::reset_for_tests();
+
+        let gb202 = identity(0x1b2000a1, 0x1b2a1000);
+        let gb203 = identity(0x1b3000a1, 0x1b3a1000);
+        let gb207 = identity(0x1b7000a1, 0x1b7a1000);
+        let gb202_5090 = board(0x1b2000a1, 0x1b2a1000, 0x2b85);
+        let gb203_5070ti = board(0x1b3000a1, 0x1b3a1000, 0x2c05);
+        let gb203_5080 = board(0x1b3000a1, 0x1b3a1000, 0x2c02);
+        let gb203_unknown_dev = board(0x1b3000a1, 0x1b3a1000, 0x9999);
+
+        let mut ctx = test_ctx();
+        // (identity, expected MaxMemoryBandwidth B/s)
+        let cases: [(Option<ProbedIdentity>, u64); 8] = [
+            (None, 1_792_000_000_000),             // offline default-5090 [E-pub]
+            (Some(gb202), 1_792_000_000_000),      // GB202 regression guard [E-pub]
+            (Some(gb203), 896_000_000_000),        // chip-keyed 5070 Ti row [E-pub]
+            (Some(gb207), 0),                      // unpinned [A]
+            (Some(gb202_5090), 1_792_000_000_000), // pinned 5090 [E-pub]
+            (Some(gb203_5070ti), 896_000_000_000), // 28 Gbps x 256-bit / 8 [E-pub]
+            (Some(gb203_5080), 960_000_000_000),   // 30 Gbps x 256-bit / 8 [E-pub]
+            (Some(gb203_unknown_dev), 0),          // present-but-unpinned [A]
+        ];
+        for (id, expected_bps) in cases {
+            ctx.adapter.identity = id;
+            let mut caps = [0x55u8; 0x1c];
+            assert_eq!(
+                query(
+                    &mut ctx,
+                    QueryAdapterInfoType::AdapterPerfDataCaps,
+                    &mut caps
+                ),
+                NtStatus::SUCCESS.raw(),
+                "AdapterPerfDataCaps status for {id:?}"
+            );
+            assert_eq!(
+                read_u64(&caps, 0x00),
+                expected_bps,
+                "MaxMemoryBandwidth for {id:?}"
+            );
+            // Unpinned status-quo fields: regression guards [A].
+            assert_eq!(read_u64(&caps, 0x08), 64_000_000_000, "MaxPCIEBandwidth");
+            assert_eq!(
+                u32::from_le_bytes(caps[0x10..0x14].try_into().unwrap()),
+                3200,
+                "MaxFanRPM"
+            );
+            assert_eq!(
+                u32::from_le_bytes(caps[0x14..0x18].try_into().unwrap()),
+                900,
+                "TemperatureMax"
+            );
+            assert_eq!(
+                u32::from_le_bytes(caps[0x18..0x1c].try_into().unwrap()),
+                880,
+                "TemperatureWarning"
             );
         }
         ctx.adapter.identity = None;
